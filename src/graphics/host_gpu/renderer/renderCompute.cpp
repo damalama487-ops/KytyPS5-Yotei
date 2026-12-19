@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/memoryAudit.h"
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/host_gpu/renderer/cleanDraws.h"
@@ -7,6 +8,7 @@
 #include "graphics/guest_gpu/chunkLead.h"
 #include "graphics/host_gpu/renderer/twinDispatch.h"
 #include "graphics/host_gpu/renderer/gpuTimer.h"
+#include "graphics/host_gpu/renderer/scaleChainTrace.h"
 #include "graphics/host_gpu/gpuCheckpoints.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -435,11 +437,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	// KYTY_DIAG_TWIN_DISPATCH: the other program of a selected dispatch, before anything of the dispatch is recorded.
 	TwinDispatch::Twin twin;
 	if (TwinDispatch::Enabled()) {
-		ShaderComputeInputInfo twin_info {};
-		twin_info.async_compute              = async_compute;
-		twin_info.dispatch_thread_dimensions = use_thread_dimensions;
-		std::ranges::copy(input_info.workgroup_counts, twin_info.workgroup_counts);
-		twin = TwinDispatch::LookUp(m_context, cs_regs, sh_regs, input_info.stage.program->shader_hash, twin_info);
+		twin = TwinDispatch::LookUp(m_context, cs_regs, sh_regs, input_info.stage.program->shader_hash, input_info);
 	}
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
@@ -778,6 +776,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	const bool twin_open =
 	    twin.program != nullptr &&
 	    TwinDispatch::Begin(m_context, vk_buffer, twin, program, pipeline, bindings, resources,
+	                        input_info.stage.specialization,
 	                        [command = vk_buffer, x = thread_group_x, y = thread_group_y, z = thread_group_z] {
 		                        command.dispatch(x, y, z);
 	                        });
@@ -785,7 +784,16 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	GpuCheckpoints::Mark(vk_buffer, program.shader_hash);
 	if (BarrierEveryCmdEnabled()) FullMemoryBarrier(vk_buffer);
+	if (ScaleChainTrace::Detail()) {
+		const auto& reg = cs_regs.cs_regs;
+		ScaleChainTrace::Dispatch('d', program, resources, bindings, thread_group_x, thread_group_y, thread_group_z,
+		                          reg.num_thread_x, reg.num_thread_y, reg.num_thread_z);
+	}
+	MemoryAudit::SetDispatch(bindings, thread_group_x, thread_group_y, thread_group_z);
+	if (MemoryAudit::Window())
+		MemoryAudit::Bindings(m_context, bindings, 'c', thread_group_x, thread_group_y, thread_group_z);
 	if (GpuTimer::LabelsEnabled()) GpuTimer::LabelBegin(vk_buffer, 'c', program.shader_hash, 0);
+	GpuTimer::ClothDispatch(vk_buffer);
 	const uint32_t gpu_time = GpuTimer::BeginCommand(vk_buffer);
 	// Upstream d4465faa7: an ordered-append (GDS ds_ordered_count) dispatch of one guest wave per group runs its groups in
 	// launch order, one dispatchBase per group with a barrier in between, instead of in any order (the guest workgroup IDs
@@ -895,10 +903,8 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	// KYTY_DIAG_TWIN_DISPATCH: the other program of a selected dispatch, before anything of the dispatch is recorded.
 	TwinDispatch::Twin twin;
 	if (TwinDispatch::Enabled()) {
-		ShaderComputeInputInfo twin_info {};
-		twin_info.async_compute = async_compute;
 		twin = TwinDispatch::LookUp(m_context, cs_regs, buffer.GetRegisters().GetShaderRegisters(),
-		                            input_info.stage.program->shader_hash, twin_info);
+		                            input_info.stage.program->shader_hash, input_info);
 	}
 	if (ComputeTrace::ProxyPhaseOn()) ComputeTrace::ProxyPhaseNote(input_info.stage.program->shader_hash, input_info.stage.resources);
 	census_timer.Mark(2);
@@ -966,13 +972,41 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	const bool twin_open =
 	    twin.program != nullptr &&
 	    TwinDispatch::Begin(m_context, vk_buffer, twin, program, pipeline, bindings, *input_info.stage.resources,
+	                        input_info.stage.specialization,
 	                        [command = vk_buffer, args = args_buffer->Handle(), offset = args_offset] {
 		                        command.dispatchIndirect(args, offset);
 	                        });
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	GpuCheckpoints::Mark(vk_buffer, input_info.stage.program->shader_hash);
 	if (BarrierEveryCmdEnabled()) FullMemoryBarrier(vk_buffer);
+	if (ScaleChainTrace::Detail()) {
+		const auto& reg = cs_regs.cs_regs;
+		ScaleChainTrace::Dispatch('i', program, *input_info.stage.resources, bindings, 0u, 0u, 0u,
+		                          reg.num_thread_x, reg.num_thread_y, reg.num_thread_z);
+	}
+	// This shader did not occur on the three fixed frames in the top-30 capture.
+	// Read only its indirect arguments in this diagnostic build.
+	static const char* probe_args_dir = std::getenv("KYTY_MEMORY_PROBE_ARGS");
+	if (probe_args_dir != nullptr && program.shader_hash == 0x87815a1bd40f15feull) {
+		const auto frame = DebugPresentCount().load(std::memory_order_relaxed);
+		const auto offset = MemoryAudit::Offset(frame);
+		static uint32_t sequence = 0;
+		if (offset < 1100u && sequence < 24u) {
+			char file[112];
+			std::snprintf(file, sizeof(file), "/probe-args-%u-%u-%016llx-%016llx.bin", frame, sequence++,
+			              MemoryAudit::Hex(program.shader_hash), MemoryAudit::Hex(program.audit_module_hash));
+			DebugQueueBufferDump(m_context.GetGraphics(), vk_buffer, args_buffer->Handle(), args_offset,
+			                     sizeof(vk::DispatchIndirectCommand), std::string(probe_args_dir) + file);
+		}
+	}
+	MemoryAudit::SetDispatch(bindings, 0, 0, 0);
+	if (MemoryAudit::Window()) {
+		MemoryAudit::Bindings(m_context, bindings, 'i');
+		MemoryAudit::Buf('i', program.shader_hash, static_cast<unsigned>(program.stage), "indirect", 0, "R",
+		                 args_buffer->Handle(), args_offset, args_addr, sizeof(vk::DispatchIndirectCommand));
+	}
 	if (GpuTimer::LabelsEnabled()) GpuTimer::LabelBegin(vk_buffer, 'c', program.shader_hash, 1);
+	GpuTimer::ClothDispatch(vk_buffer);
 	const uint32_t gpu_time = GpuTimer::BeginCommand(vk_buffer);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);

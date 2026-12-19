@@ -1,0 +1,21 @@
+#version 450 core
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, set = 0) uniform texture2D src_depth;
+layout(binding = 1, set = 0, r32ui) writeonly uniform uimage2D dst_color;
+
+layout(push_constant) uniform Params {
+	uint width;
+	uint height;
+} params;
+
+void main() {
+	uvec2 coord = gl_GlobalInvocationID.xy;
+	if (coord.x >= params.width || coord.y >= params.height) {
+		return;
+	}
+	float d = texelFetch(src_depth, ivec2(coord), 0).r;
+	imageStore(dst_color, ivec2(coord), uvec4(floatBitsToUint(d), 0u, 0u, 0u));
+}

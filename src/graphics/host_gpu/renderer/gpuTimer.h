@@ -22,6 +22,14 @@ class CommandScheduler;
 namespace GpuTimer {
 
 [[nodiscard]] int Mode();
+// Mode 4 records only the outer edges of contiguous CS Cloth passes on the GPU queue.
+[[nodiscard]] bool ClothNeedsEnd(uint16_t next_pass, uint32_t next_queue);
+void ClothEnd(vk::CommandBuffer buffer);
+void ClothDispatch(vk::CommandBuffer buffer);
+void NoteClothGlobalBarrier();
+inline thread_local uint64_t t_cloth_operation = 0;
+[[nodiscard]] bool MarkersEnabled();
+inline thread_local uint16_t t_guest_pass = 0;
 [[nodiscard]] inline bool Enabled() {
 	return Mode() != 0;
 }

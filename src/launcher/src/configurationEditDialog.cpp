@@ -31,6 +31,8 @@
 #include <QVBoxLayout>
 #include <QtAlgorithms>
 
+#include <algorithm>
+
 #if QT_CONFIG(vulkan)
 #include <QVulkanInstance>
 #include <QVulkanWindow>
@@ -126,6 +128,15 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
 	setMinimumWidth(width());
 	InitGameDirectories();
 	m_ui->controller_group->setVisible(false);
+	m_ui->label_shader_optimization->setVisible(false);
+	m_ui->comboBox_shader_optimization_type->setVisible(false);
+	connect(m_ui->checkBox_show_debug_options, &QCheckBox::toggled, this, [this](bool checked) {
+		m_ui->debug_group->setVisible(checked);
+		if (layout() != nullptr) {
+			layout()->activate();
+		}
+		adjustSize();
+	});
 
 	connect(m_ui->ok_button, &QPushButton::clicked, this, &ConfigurationEditDialog::save);
 	connect(m_ui->cancel_button, &QPushButton::clicked, this, &QDialog::reject);
@@ -236,7 +247,15 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 		                    info.audio_input_device);
 	}
 	microphone->setCurrentIndex(microphone->findData(info.audio_input_device));
-	ListInit(m_ui->comboBox_screen_resolution, info.screen_resolution);
+	m_ui->comboBox_screen_resolution->clear();
+	for (const auto& resolution: EnumToList<Configuration::Resolution>()) {
+		const auto label = resolution == QLatin1String("Auto")
+		                       ? tr("Auto (monitor)")
+		                       : QString(resolution).replace(QLatin1Char('x'), QChar(0x00D7));
+		m_ui->comboBox_screen_resolution->addItem(label, resolution);
+	}
+	m_ui->comboBox_screen_resolution->setCurrentIndex(
+	    std::max(0, m_ui->comboBox_screen_resolution->findData(EnumToText(info.screen_resolution))));
 	ListInit(m_ui->comboBox_present_mode, info.present_mode);
 	m_ui->comboBox_gpu->clear();
 	m_ui->comboBox_gpu->addItem(tr("Auto"));
@@ -272,6 +291,8 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	                                                                            : 0);
 	m_ui->checkBox_fullscreen->setChecked(info.fullscreen_enabled);
 	m_ui->checkBox_hide_cursor->setChecked(info.hide_cursor_enabled);
+	m_ui->checkBox_hdr->setChecked(info.hdr_enabled);
+	m_ui->checkBox_skip_notice_screen->setChecked(info.skip_notice_screen);
 	m_ui->checkBox_readback->setChecked(info.readback_linear_images);
 	m_ui->checkBox_tessellation->setChecked(info.tessellation_enabled);
 	m_ui->checkBox_trophy_notifications->setChecked(info.trophy_enabled);
@@ -307,6 +328,13 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->lineEdit_printf_file->setEnabled(info.printf_direction ==
 	                                       Configuration::LogDirection::File);
 	m_ui->checkBox_profiler->setChecked(info.profiler_enabled);
+	const bool has_debug_enabled =
+	    info.vulkan_validation_enabled || info.shader_validation_enabled || info.renderdoc_enabled ||
+	    info.command_buffer_dump_enabled || info.profiler_enabled ||
+	    info.shader_log_direction != Configuration::LogDirection::Silent ||
+	    info.printf_direction != Configuration::LogDirection::Silent;
+	m_ui->checkBox_show_debug_options->setChecked(has_debug_enabled);
+	m_ui->debug_group->setVisible(has_debug_enabled);
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -419,13 +447,20 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 		info.controller.vibration_intensity = ui.slider_controller_vibration->value();
 		info.controller.speaker_volume      = ui.slider_controller_volume->value();
 	}
-	info.screen_resolution =
-	    TextToEnum<Configuration::Resolution>(ui.comboBox_screen_resolution->currentText());
+	const auto selected_resolution = ui.comboBox_screen_resolution->currentData().toString();
+	info.screen_resolution = selected_resolution.isEmpty()
+	                             ? Configuration::Resolution::Auto
+	                             : TextToEnum<Configuration::Resolution>(selected_resolution);
+	if (EnumToText(info.screen_resolution).isEmpty()) {
+		info.screen_resolution = Configuration::Resolution::Auto;
+	}
 	info.present_mode =
 	    TextToEnum<Configuration::PresentMode>(ui.comboBox_present_mode->currentText());
 	info.gpu_index                 = ui.comboBox_gpu->currentIndex() - 1;
 	info.fullscreen_enabled        = ui.checkBox_fullscreen->isChecked();
 	info.hide_cursor_enabled       = ui.checkBox_hide_cursor->isChecked();
+	info.hdr_enabled               = ui.checkBox_hdr->isChecked();
+	info.skip_notice_screen        = ui.checkBox_skip_notice_screen->isChecked();
 	info.readback_linear_images    = ui.checkBox_readback->isChecked();
 	info.tessellation_enabled      = ui.checkBox_tessellation->isChecked();
 	info.trophy_enabled            = ui.checkBox_trophy_notifications->isChecked();

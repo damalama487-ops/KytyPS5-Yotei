@@ -57,6 +57,8 @@ public:
 	void Store(uint64_t key, uint64_t program, std::span<const uint32_t> spirv,
 	           const ShaderRecompiler::IR::CompiledShaderInfo& info, const ShaderRecompiler::IR::ResourcePlan* plan,
 	           double translate_ms, double compile_ms);
+	// Flushes pending bytes to the OS file buffers (called from at_quick_exit).
+	void Flush();
 
 	// The identity of this executable (XXH3 of its file), computed once.
 	[[nodiscard]] static uint64_t ExecutableHash();

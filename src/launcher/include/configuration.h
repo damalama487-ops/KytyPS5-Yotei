@@ -78,6 +78,7 @@ public:
 	static constexpr int MAX_CONSOLE_LANGUAGE     = 29;
 
 	enum class Resolution {
+		Auto,
 		R1280X720,
 		R1920X1080,
 		R2560X1440,
@@ -112,14 +113,16 @@ public:
 	// Controller preferences always come from the global configuration.
 	ControllerSettings controller;
 
-	Resolution             screen_resolution           = Resolution::R1920X1080; // v0.1.6: 1080p by default (the game renders at 1080p; a 720p window only blurs it)
+	Resolution             screen_resolution           = Resolution::Auto; // v0.2.0: Auto matches the primary monitor
 	QString                user_name                   = "Kyty";
 	int                    user_id                     = Config::DEFAULT_USER_ID;
 	QString                audio_input_device;
-	PresentMode            present_mode                = PresentMode::Mailbox;
+	PresentMode            present_mode                = PresentMode::Immediate;
 	int                    gpu_index                   = -1;
 	bool                   fullscreen_enabled          = false;
 	bool                   hide_cursor_enabled         = false;
+	bool                   hdr_enabled                 = false;
+	bool                   skip_notice_screen          = false;
 	bool                   readback_linear_images      = true; // v0.1.6: on by default (see ReadSettings)
 	bool                   tessellation_enabled        = true;
 	// --perf-overlay for the game: the performance panel shown from the start (F2 hides or shows it, Shift+F2 its
@@ -156,6 +159,8 @@ public:
 		gpu_index                   = other.gpu_index;
 		fullscreen_enabled          = other.fullscreen_enabled;
 		hide_cursor_enabled         = other.hide_cursor_enabled;
+		hdr_enabled                 = other.hdr_enabled;
+		skip_notice_screen          = other.skip_notice_screen;
 		readback_linear_images      = other.readback_linear_images;
 		tessellation_enabled        = other.tessellation_enabled;
 		overlay_enabled             = other.overlay_enabled;
@@ -205,6 +210,8 @@ public:
 		KYTY_CFG_SET(gpu_index);
 		KYTY_CFG_SET(fullscreen_enabled);
 		KYTY_CFG_SET(hide_cursor_enabled);
+		KYTY_CFG_SET(hdr_enabled);
+		KYTY_CFG_SET(skip_notice_screen);
 		KYTY_CFG_SET(readback_linear_images);
 		s->setValue("readback_default_v016", true); // the one-time switch below is done
 		KYTY_CFG_SET(tessellation_enabled);
@@ -236,7 +243,17 @@ public:
 		KYTY_CFG_GET(basedir);
 		KYTY_CFG_GET(game_path);
 		KYTY_CFG_GET(custom_settings);
-		KYTY_CFG_GET(screen_resolution);
+		if (s->contains("screen_resolution")) {
+			KYTY_CFG_GET(screen_resolution);
+			if (EnumToText(screen_resolution).isEmpty()) {
+				screen_resolution = TextToEnum<Resolution>(s->value("screen_resolution").toString());
+			}
+			if (EnumToText(screen_resolution).isEmpty()) {
+				screen_resolution = Resolution::Auto;
+			}
+		} else {
+			screen_resolution = Resolution::Auto;
+		}
 		user_name          = s->value("user_name", user_name).toString();
 		bool user_id_ok    = false;
 		auto saved_user_id = s->value("user_id", user_id).toInt(&user_id_ok);
@@ -244,13 +261,19 @@ public:
 		                         ? saved_user_id
 		                         : Config::DEFAULT_USER_ID;
 		audio_input_device = s->value("audio_input_device", audio_input_device).toString();
-		KYTY_CFG_GET(present_mode);
-		gpu_index = s->value("gpu_index", -1).toInt();
-		if (EnumToText(present_mode).isEmpty()) {
-			present_mode = PresentMode::Mailbox;
+		if (s->contains("present_mode")) {
+			KYTY_CFG_GET(present_mode);
+			if (EnumToText(present_mode).isEmpty()) {
+				present_mode = PresentMode::Immediate;
+			}
+		} else {
+			present_mode = PresentMode::Immediate;
 		}
+		gpu_index = s->value("gpu_index", -1).toInt();
 		KYTY_CFG_GET(fullscreen_enabled);
 		KYTY_CFG_GET(hide_cursor_enabled);
+		hdr_enabled        = s->value("hdr_enabled", hdr_enabled).toBool();
+		skip_notice_screen = s->value("skip_notice_screen", skip_notice_screen).toBool();
 		KYTY_CFG_GET(readback_linear_images);
 		// v0.1.6: the read-back of GPU-written linear images is on by default (players: faces that stayed missing appear with
 		// it; the town walk costs ~1.7% fps). Settings saved before keep the old default "false", so it is switched on once;

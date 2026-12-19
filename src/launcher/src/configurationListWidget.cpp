@@ -228,8 +228,26 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	m_ui->global_settings_button->setToolTip(tr("Edit global settings and game folders"));
 	m_ui->input_mapping_button->setToolTip(tr("Edit global input mapping"));
 
-	m_ui->delete_button->setEnabled(false);
+		m_ui->delete_button->setEnabled(false);
 	m_ui->edit_button->setEnabled(false);
+
+	// Yōtei v0.2.1 single-game fork: hide the 7-icon toolbar and search bar on Play;
+	// all settings live in the unified left sidebar (Display / Graphics / Controls / Shaders / Mods / Advanced).
+	for (QWidget* w: std::initializer_list<QWidget*>{
+	         m_ui->refresh_button,
+	         m_ui->add_game_button,
+	         m_ui->global_settings_button,
+	         m_ui->input_mapping_button,
+	         m_ui->edit_button,
+	         m_ui->delete_button,
+	         m_ui->trophy_overview_button,
+	         m_ui->search_line_edit,
+	     }) {
+		w->setVisible(false);
+	}
+	m_ui->horizontalLayout->setContentsMargins(0, 0, 0, 0);
+	m_ui->horizontalLayout->setSpacing(0);
+	m_ui->verticalLayout->setSpacing(0);
 
 	m_ui->cfgs_list->setContextMenuPolicy(Qt::CustomContextMenu);
 	m_ui->cfgs_list->setIconSize(QSize(48, 48));
@@ -343,6 +361,17 @@ static std::unique_ptr<QSettings> OpenSettings() {
 	return std::make_unique<QSettings>(QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(CONF_FILE_NAME),
 	                                   QSettings::IniFormat);
 #endif
+}
+
+void ConfigurationListWidget::SetHostInputMapping(const QStringList& mapping) {
+	m_global_info.host_input_mapping = mapping;
+	WriteSettings();
+}
+
+QStringList ConfigurationListWidget::ReadInputMapping() {
+	auto settings = OpenSettings();
+	settings->beginGroup(CONF_GLOBAL);
+	return settings->value("host_input_mapping").toStringList();
 }
 
 void ConfigurationListWidget::WriteSettings() {
@@ -1140,36 +1169,17 @@ void ConfigurationListWidget::show_context_menu(const QPoint& pos) {
 	QAction* action_remove_save_data =
 	    menu.addAction(style()->standardIcon(QStyle::SP_DialogDiscardButton),
 	                   tr("Remove save data..."), this, SLOT(remove_save_data()));
-	menu.addSeparator();
-	QAction* action_edit =
-	    menu.addAction(style()->standardIcon(QStyle::SP_FileIcon), tr("Edit game settings..."),
-	                   this, SLOT(edit_configuration()));
-	QAction* action_delete =
-	    menu.addAction(style()->standardIcon(QStyle::SP_DialogDiscardButton),
-	                   tr("Clear custom settings"), this, SLOT(delete_configuartion()));
-
-	if (item == nullptr) {
-		menu.addSeparator();
-		/*QAction *action_global = */ menu.addAction(
-		    style()->standardIcon(QStyle::SP_FileDialogDetailedView), tr("Global settings..."),
-		    this, SLOT(edit_global_settings()));
-	}
-
 	if (item != nullptr) {
 		action_run->setDisabled(item->IsRunning());
 		const auto& base = item->GetInfo().basedir;
 		action_open_folder->setDisabled(!QDir(base).exists() && !GameContent::IsArchive(base));
 		action_view_trophies->setDisabled(!has_trophy_data);
 		action_remove_save_data->setDisabled(item->IsRunning() || save_data_dirs.isEmpty());
-		action_edit->setDisabled(item->IsRunning());
-		action_delete->setDisabled(item->IsRunning() || !item->GetInfo().custom_settings);
 	} else {
 		action_run->setDisabled(true);
 		action_open_folder->setDisabled(true);
 		action_view_trophies->setDisabled(true);
 		action_remove_save_data->setDisabled(true);
-		action_edit->setDisabled(true);
-		action_delete->setDisabled(true);
 	}
 
 	if (!m_run_enabled) {

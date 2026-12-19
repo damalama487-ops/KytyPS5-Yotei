@@ -16,6 +16,21 @@ uint32_t UniformDwordBlockType(EmitterState& state, uint32_t dwords) {
 }
 
 uint32_t LoadUniformDword(EmitterState& state, uint32_t variable, uint32_t index) {
+	if (state.hoist_active && (state.hoist_meta_mode & 2u) != 0u) {
+		const uint64_t key = (static_cast<uint64_t>(variable) << 32u) | index;
+		if (const auto it = state.cached_uniform_dwords.find(key); it != state.cached_uniform_dwords.end()) {
+			return it->second;
+		}
+		const auto pointer = state.builder.AllocateId();
+		Builder::EncodeInstruction(state.hoist_words, spv::OpAccessChain,
+		                           TypePointer(state, spv::StorageClassUniform, TypeU32(state)), pointer,
+		                           variable, ConstantU32(state, 0), ConstantU32(state, index >> 2u),
+		                           ConstantU32(state, index & 3u));
+		const auto value = state.builder.AllocateId();
+		Builder::EncodeInstruction(state.hoist_words, spv::OpLoad, TypeU32(state), value, pointer);
+		state.cached_uniform_dwords.emplace(key, value);
+		return value;
+	}
 	const auto pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassUniform, TypeU32(state)), pointer,
 	                          variable, ConstantU32(state, 0), ConstantU32(state, index >> 2u),
@@ -338,11 +353,28 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	MemoryResourceAccess access {
 	    .kind = mem.kind,
 	    .memory_access = mem.coherent ? spv::MemoryAccessVolatileMask : spv::MemoryAccessMaskNone};
+	access.byte_offset = state.memory_byte_offsets[array_index];
+	if (state.hoist_active && (state.hoist_meta_mode & 1u) != 0u) {
+		const uint64_t key = (static_cast<uint64_t>(buffer.variable) << 32u) | array_index;
+		if (const auto it = state.cached_buffer_meta.find(key); it != state.cached_buffer_meta.end()) {
+			access.object_pointer = it->second.object_pointer;
+			access.length         = it->second.length;
+			return access;
+		}
+		access.object_pointer = state.builder.AllocateId();
+		Builder::EncodeInstruction(state.hoist_words, spv::OpAccessChain, buffer.pointer_type,
+		                           access.object_pointer, buffer.variable, ConstantU32(state, array_index));
+		access.length = state.builder.AllocateId();
+		Builder::EncodeInstruction(state.hoist_words, spv::OpArrayLength, TypeU32(state),
+		                           access.length, access.object_pointer, 0u);
+		state.cached_buffer_meta.emplace(
+		    key, EmitterState::CachedBufferMeta {access.object_pointer, access.length});
+		return access;
+	}
 	access.object_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, buffer.pointer_type, access.object_pointer,
 	                          buffer.variable, ConstantU32(state, array_index));
-	access.byte_offset = state.memory_byte_offsets[array_index];
-	access.length      = state.builder.AllocateId();
+	access.length = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpArrayLength, TypeU32(state), access.length,
 	                          access.object_pointer, 0);
 	return access;

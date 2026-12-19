@@ -22,6 +22,7 @@ struct HostInputTouchPadVisualState {
 void               HostInputInit(SDL_Window* window);
 void               HostInputShutdown();
 void               HostInputKey(int key_code, bool down);
+void               HostInputCancelModifierTouch();
 void               HostInputMouseButton(uint8_t mouse_button, bool down);
 void               HostInputMouseTouchPad(bool down, float x, float y);
 void               HostInputMouseMotion(float x, float y);
@@ -32,7 +33,7 @@ void               HostInputSetTouchPadMode(bool enabled);
 void               HostInputToggleTouchPadMode();
 void               HostInputToggleGamepadTouchPad(int id);
 [[nodiscard]] bool HostInputGamepadDrawButton(int id, bool down);
-[[nodiscard]] bool HostInputGamepadAxis(int id, bool horizontal, int value);
+[[nodiscard]] bool HostInputGamepadAxis(int id, bool left, bool horizontal, int value);
 void               HostInputDisconnectGamepadTouchPad(int id);
 [[nodiscard]] HostInputTouchPadVisualState GetHostInputTouchPadVisualState();
 void               HostInputToggleMouseToJoystick();

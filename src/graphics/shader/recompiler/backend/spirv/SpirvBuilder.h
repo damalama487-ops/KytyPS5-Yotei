@@ -82,6 +82,11 @@ public:
 	}
 
 	void        AddFunction(std::span<const uint32_t> words);
+	void        InsertRawFunctionWords(size_t offset, std::span<const uint32_t> raw_words);
+	template <typename... Args>
+	static void EncodeInstruction(std::vector<uint32_t>& words, spv::Op opcode, const Args&... operands) {
+		AppendInstruction(words, opcode, operands...);
+	}
 	[[nodiscard]] size_t FunctionWordCount() const { return m_functions.size(); }
 	[[nodiscard]] const std::vector<uint32_t>& FunctionWords() const { return m_functions; }
 	DeferredPhi AddDeferredPhi(uint32_t type, uint32_t result, size_t incoming_count);
@@ -154,6 +159,9 @@ public:
 		value = it->second;
 		return true;
 	}
+
+	// Intra-block pure SPIR-V value numbering (strictly resets per OpLabel).
+	void RunBlockCse();
 
 private:
 	static void AppendString(std::vector<uint32_t>& words, const char* text);

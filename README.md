@@ -1,3 +1,7 @@
+> **Ghost of Yōtei Fork (`v0.2.1`):** This repository is [damalama487-ops/KytyPS5-Yotei](https://github.com/damalama487-ops/KytyPS5-Yotei), a focused fork of [Erlou93/KytyPS5-Erlou](https://github.com/Erlou93/KytyPS5-Erlou) (itself based on [KytyPS5](https://github.com/KytyPS5/KytyPS5) and [Kyty](https://github.com/InoriRus/Kyty)). See **[README-YOTEI.md](README-YOTEI.md)** and **[CHANGELOG.md](CHANGELOG.md)** for Yōtei-specific changes, benchmarks, shader precompilation (`.kyhints`), and launcher updates. Licensed under **GPL-2.0**.
+
+---
+
 # KytyPS5
 
 [![Build KytyPS5 (Windows)](https://img.shields.io/github/check-runs/KytyPS5/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28Windows%29&label=Build%20KytyPS5%20%28Windows%29)](https://github.com/KytyPS5/KytyPS5/actions/workflows/build.yml)

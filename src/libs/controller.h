@@ -79,9 +79,10 @@ void CycleKeyboardPlayer();
 void SetButton(int id, uint32_t button, bool down);
 void SetAxis(int id, Axis axis, int value);
 void SetRightStick(int id, int x, int y);
-void SetTouchPad(int id, int finger, bool down, float x, float y);
+void SetTouchPad(int id, int finger, bool down, float x, float y, bool presses_button = true);
 void SetSensor(int id, Sensor sensor, const float* data, uint64_t time_us);
 void ToggleGyroEmulation(int id);
+void SetGyroEmulation(int id, bool enabled);
 void ResetInputState();
 int  GetActiveControllerId();
 // True when the player has a keyboard or gamepad assigned.

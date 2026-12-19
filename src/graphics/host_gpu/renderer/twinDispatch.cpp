@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <fmt/format.h>
 #include <utility>
 #include <vector>
 
@@ -36,6 +37,39 @@ struct Spec {
 	bool     all         = false;
 	std::vector<uint64_t> only;
 };
+struct AddrRange {
+	uint64_t lo = 0;
+	uint64_t hi = 0;
+};
+const std::vector<AddrRange>& GetAddressRanges() {
+	static const std::vector<AddrRange> ranges = [] {
+		std::vector<AddrRange> out;
+		const char*            value = std::getenv("KYTY_DIAG_TWIN_ADDRESS_RANGES");
+		if (value == nullptr || *value == '\0') return out;
+		const char* p = value;
+		while (*p != '\0') {
+			while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+			if (*p == '\0') break;
+			char*          end1 = nullptr;
+			const uint64_t lo   = std::strtoull(p, &end1, 16);
+			if (end1 == p || *end1 != '-') {
+				while (*p != '\0' && *p != ',') ++p;
+				continue;
+			}
+			char*          end2 = nullptr;
+			const uint64_t hi   = std::strtoull(end1 + 1, &end2, 16);
+			if (end2 > end1 + 1 && hi > lo) {
+				out.push_back({lo, hi});
+			}
+			p = end2;
+		}
+		if (!out.empty()) {
+			std::fprintf(stderr, "DIAG_TWIN_ADDRESS_RANGES count=%zu\n", out.size());
+		}
+		return out;
+	}();
+	return ranges;
+}
 const Spec& GetSpec() {
 	static const Spec spec = [] {
 		Spec        s;
@@ -99,6 +133,26 @@ struct State {
 	// The priority thread's (one twin in flight at a time).
 	uint64_t                twins = 0, words = 0, differ = 0;
 	std::string             first_diff = "none";
+	uint32_t                last_summary_frame = 0;
+	struct SkipKey {
+		uint64_t    hash = 0;
+		std::string reason;
+		bool        operator==(const SkipKey&) const = default;
+	};
+	struct SkipKeyHash {
+		size_t operator()(const SkipKey& k) const {
+			return std::hash<uint64_t> {}(k.hash) ^ (std::hash<std::string> {}(k.reason) << 1u);
+		}
+	};
+	std::unordered_map<SkipKey, uint64_t, SkipKeyHash> skip_counts;
+	void PrintSummary() {
+		for (const auto& [k, count]: skip_counts) {
+			std::fprintf(stderr, "PERF twin_summary hash=%016llx reason=\"%s\" count=%llu\n",
+			             static_cast<unsigned long long>(k.hash), k.reason.c_str(),
+			             static_cast<unsigned long long>(count));
+		}
+	}
+	~State() { PrintSummary(); }
 };
 State& Get() {
 	static State state;
@@ -120,46 +174,76 @@ bool Due(uint64_t hash) {
 	if (due && spec.rule) rule_twins[hash]++;
 	return due;
 }
-void Skip(uint64_t hash, const char* reason) {
+void Skip(uint64_t hash, const std::string& reason) {
 	auto& s      = Get();
 	s.last_frame = DebugPresentCount().load();
+	s.skip_counts[{hash, reason}]++;
+	if (s.last_summary_frame == 0) s.last_summary_frame = s.last_frame;
+	if (s.last_frame - s.last_summary_frame >= 300u) {
+		s.PrintSummary();
+		s.last_summary_frame = s.last_frame;
+	}
 	static std::atomic<uint32_t> logged {0};
-	if (logged.fetch_add(1) < 32u) {
+	if (logged.fetch_add(1) < 400u) {
 		std::fprintf(stderr, "PERF twin_dispatch hash=%016llx frame=%u skipped: %s\n", static_cast<unsigned long long>(hash),
-		             s.last_frame, reason);
+		             s.last_frame, reason.c_str());
 	}
 }
 Twin LookUp(RenderContext& context, const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh, uint64_t hash,
-            ShaderComputeInputInfo& info) {
+            const ShaderComputeInputInfo& a_info) {
 	if (!Due(hash)) return {};
-	auto&      pipelines = context.GetPipelineCache();
-	const auto program   = pipelines.GetComputeProgramTwin(regs, sh, info, GetSpec().variant_xor);
-	if (info.stage.program == nullptr) return {};
-	return {info.stage.program, &pipelines.GetComputePipeline(info, program)};
+	ShaderComputeInputInfo twin_info = a_info;
+	twin_info.stage                  = {};
+	auto&      pipelines             = context.GetPipelineCache();
+	const auto program               = pipelines.GetComputeProgramTwin(regs, sh, twin_info, GetSpec().variant_xor);
+	if (twin_info.stage.program == nullptr) return {};
+	return {twin_info.stage.program, &pipelines.GetComputePipeline(twin_info, program), twin_info.stage.specialization};
 }
-// Why B cannot run with A's bound descriptors and push data (null: it can).
-const char* Incompatible(const ShaderRecompiler::IR::CompiledShaderInfo& a, const ShaderRecompiler::IR::CompiledShaderInfo& b,
+// Why B cannot run with A's bound descriptors and push data (empty: it can).
+std::string Incompatible(const ShaderRecompiler::IR::CompiledShaderInfo& a, const ShaderRecompiler::IR::CompiledShaderInfo& b,
                          const PipelineCache::Pipeline& pa, const PipelineCache::Pipeline& pb) {
 	const auto& x = a.bindings;
 	const auto& y = b.bindings;
-	if (a.stage != b.stage || a.shader_hash != b.shader_hash) return "other shader";
+	if (a.stage != b.stage || a.shader_hash != b.shader_hash) {
+		return fmt::format("other shader A={:016x} B={:016x}", a.shader_hash, b.shader_hash);
+	}
 	if (x.descriptor_mask != y.descriptor_mask || x.descriptor_counts != y.descriptor_counts ||
-	    pa.uses_bindless != pb.uses_bindless || pa.uses_push_descriptors != pb.uses_push_descriptors)
-		return "descriptor layout differs";
+	    pa.uses_bindless != pb.uses_bindless || pa.uses_push_descriptors != pb.uses_push_descriptors) {
+		std::string diff;
+		if (x.descriptor_mask != y.descriptor_mask)
+			diff += fmt::format(" mask(A=0x{:x},B=0x{:x})", x.descriptor_mask, y.descriptor_mask);
+		for (size_t i = 0; i < x.descriptor_counts.size(); i++) {
+			if (x.descriptor_counts[i] != y.descriptor_counts[i])
+				diff += fmt::format(" cnt[{}](A={},B={})", i, x.descriptor_counts[i], y.descriptor_counts[i]);
+		}
+		if (pa.uses_bindless != pb.uses_bindless)
+			diff += fmt::format(" bindless(A={},B={})", pa.uses_bindless ? 1 : 0, pb.uses_bindless ? 1 : 0);
+		if (pa.uses_push_descriptors != pb.uses_push_descriptors)
+			diff += fmt::format(" push_desc(A={},B={})", pa.uses_push_descriptors ? 1 : 0, pb.uses_push_descriptors ? 1 : 0);
+		return "descriptor layout differs:" + diff;
+	}
 	if (x.push_data_start_dword != y.push_data_start_dword || x.dispatch_thread_dword != y.dispatch_thread_dword ||
-	    x.memory_offset_dword != y.memory_offset_dword || x.memory_stride_dword != y.memory_stride_dword)
-		return "push data layout differs";
-	if (!(a.info.images == b.info.images) || !(a.info.buffers == b.info.buffers) || !(a.info.samplers == b.info.samplers))
-		return "resources differ";
-	return nullptr;
+	    x.memory_offset_dword != y.memory_offset_dword || x.memory_stride_dword != y.memory_stride_dword) {
+		return fmt::format("push data layout differs: start({}/{}) disp({}/{}) off({}/{}) stride({}/{})",
+		                   x.push_data_start_dword, y.push_data_start_dword, x.dispatch_thread_dword,
+		                   y.dispatch_thread_dword, x.memory_offset_dword, y.memory_offset_dword,
+		                   x.memory_stride_dword, y.memory_stride_dword);
+	}
+	if (!(a.info.images == b.info.images) || !(a.info.buffers == b.info.buffers) || !(a.info.samplers == b.info.samplers)) {
+		return fmt::format("resources differ: img({}/{}) buf({}/{}) smp({}/{})",
+		                   a.info.images.size(), b.info.images.size(), a.info.buffers.size(),
+		                   b.info.buffers.size(), a.info.samplers.size(), b.info.samplers.size());
+	}
+	return {};
 }
-// The regions of the dispatch into s.regions / s.total (null) or why they cannot be copied.
-const char* Collect(RenderContext& context, const ShaderRecompiler::IR::CompiledShaderInfo& program,
+// The regions of the dispatch into s.regions / s.total (empty) or why they cannot be copied.
+std::string Collect(RenderContext& context, const ShaderRecompiler::IR::CompiledShaderInfo& program,
                     const PreparedBindings& bindings, const ShaderRecompiler::IR::ResourceSnapshot& resources) {
 	auto& s = Get();
 	s.regions.clear();
 	s.total = 0;
-	if (program.has_address_writes) return "address writes";
+	const auto& bda_ranges = GetAddressRanges();
+	if (program.has_address_writes && bda_ranges.empty()) return "address writes";
 	if (std::ranges::any_of(resources.indirect_ranges, [](const auto& r) { return r.written; })) return "record-keyed writes";
 	const auto add = [&](Region&& region, uint64_t size) {
 		region.scratch = s.total;
@@ -203,11 +287,20 @@ const char* Collect(RenderContext& context, const ShaderRecompiler::IR::Compiled
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		// (Atomic-only buffers too, e.g. an append counter - before they were neither compared nor restored,
 		// so B's atomics stayed and A added to them again.)
-		if (!program.info.buffers[i].written && !program.info.buffers[i].atomic) continue;
-		if (i >= bindings.buffers.size() || bindings.buffers[i].buffer == nullptr || bindings.buffers[i].range == VK_WHOLE_SIZE)
+		const auto& res = program.info.buffers[i];
+		if (!res.written && !res.atomic) continue;
+		const uint32_t index = res.descriptor_index;
+		if (index == UINT32_MAX) continue; // not live: stores do not reach memory
+		if (index >= bindings.buffers.size() || bindings.buffers[index].buffer == nullptr ||
+		    bindings.buffers[index].range == VK_WHOLE_SIZE)
 			return "written buffer binding";
-		const auto& view = bindings.buffers[i];
-		Region      region {.buffer = view.buffer, .offset = view.offset, .binding = i};
+		const auto& view = bindings.buffers[index];
+		if (std::ranges::any_of(s.regions, [&](const Region& r) {
+			    return r.buffer == view.buffer && r.offset == view.offset && !r.spans.empty() &&
+			           r.spans[0].second == view.range;
+		    }))
+			continue;
+		Region region {.buffer = view.buffer, .offset = view.offset, .binding = i};
 		region.spans.emplace_back(0, view.range);
 		add(std::move(region), view.range);
 	}
@@ -217,9 +310,63 @@ const char* Collect(RenderContext& context, const ShaderRecompiler::IR::Compiled
 		region.spans.emplace_back(0, size);
 		add(std::move(region), size);
 	}
+	if (program.has_address_writes && !bda_ranges.empty()) {
+		auto&    buf_cache = context.GetBufferCache();
+		uint32_t idx       = 0;
+		for (const auto& ar: bda_ranges) {
+			const uint64_t total_size = ar.hi - ar.lo;
+			if (const auto [whole_buf, whole_off] = buf_cache.LookupBufferRangeRO(ar.lo, total_size);
+			    whole_buf != nullptr) {
+				const bool dup = std::ranges::any_of(s.regions, [&](const Region& r) {
+					return r.buffer == whole_buf && r.offset == whole_off && !r.spans.empty() &&
+					       r.spans[0].second == total_size;
+				});
+				if (!dup) {
+					Region region {.buffer = whole_buf, .offset = whole_off, .binding = 0x10000u + idx};
+					region.spans.emplace_back(0, total_size);
+					add(std::move(region), total_size);
+				}
+			} else {
+				vk::Buffer cur_buf   = nullptr;
+				uint64_t   cur_off   = 0;
+				uint64_t   cur_len   = 0;
+				const auto flush_cur = [&] {
+					if (cur_buf == nullptr || cur_len == 0) return;
+					const bool dup = std::ranges::any_of(s.regions, [&](const Region& r) {
+						return r.buffer == cur_buf && r.offset == cur_off && !r.spans.empty() &&
+						       r.spans[0].second == cur_len;
+					});
+					if (!dup) {
+						Region region {.buffer = cur_buf, .offset = cur_off, .binding = 0x10000u + idx};
+						region.spans.emplace_back(0, cur_len);
+						add(std::move(region), cur_len);
+					}
+					cur_buf = nullptr;
+					cur_len = 0;
+				};
+				for (uint64_t addr = ar.lo; addr < ar.hi;) {
+					const uint64_t next_page = (addr + 4096u) & ~4095ull;
+					const uint64_t step      = std::min(ar.hi - addr, next_page - addr);
+					const auto [b, off]      = buf_cache.LookupBufferRangeRO(addr, step);
+					if (b == nullptr) return "address range unbacked";
+					if (b == cur_buf && off == cur_off + cur_len) {
+						cur_len += step;
+					} else {
+						flush_cur();
+						cur_buf = b;
+						cur_off = off;
+						cur_len = step;
+					}
+					addr += step;
+				}
+				flush_cur();
+			}
+			idx++;
+		}
+	}
 	if (s.regions.empty()) return "nothing written";
 	if (s.total > MaxBytes) return "over 1 GiB";
-	return nullptr;
+	return {};
 }
 void Barrier(vk::CommandBuffer command, vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
              vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
@@ -263,12 +410,50 @@ void CopyIn(vk::CommandBuffer command, vk::Buffer source) {
 }
 bool Begin(RenderContext& context, vk::CommandBuffer command, const Twin& twin,
            const ShaderRecompiler::IR::CompiledShaderInfo& program, const PipelineCache::Pipeline& pipeline,
-           const PreparedBindings& bindings, const ShaderRecompiler::IR::ResourceSnapshot& resources, const std::function<void()>& dispatch) {
+           const PreparedBindings& bindings, const ShaderRecompiler::IR::ResourceSnapshot& resources,
+           const ShaderRecompiler::IR::ResourceSpecialization* a_specialization,
+           const std::function<void()>& dispatch) {
 	if (twin.program == nullptr) return false;
-	auto&       s      = Get();
-	const char* reason = Incompatible(program, *twin.program, pipeline, *twin.pipeline);
-	if (reason == nullptr) reason = Collect(context, program, bindings, resources);
-	if (reason != nullptr) {
+	auto&       s            = Get();
+	const bool  same_program = (&program == twin.program);
+	bool        spec_equal   = same_program;
+	std::string spec_diff;
+	if (!same_program) {
+		if (a_specialization != nullptr && twin.specialization != nullptr) {
+			spec_equal = (*a_specialization == *twin.specialization);
+			if (!spec_equal) {
+				const auto&  sa = *a_specialization;
+				const auto&  sb = *twin.specialization;
+				const size_t nb = std::max(sa.buffers.size(), sb.buffers.size());
+				for (size_t i = 0; i < nb; i++) {
+					if (i >= sa.buffers.size() || i >= sb.buffers.size() || !(sa.buffers[i] == sb.buffers[i])) {
+						spec_diff += fmt::format("{}buf[{}]", spec_diff.empty() ? "" : ",", i);
+					}
+				}
+				if (sa.images != sb.images) spec_diff += (spec_diff.empty() ? "" : ",") + std::string("images");
+				if (sa.samplers != sb.samplers) spec_diff += (spec_diff.empty() ? "" : ",") + std::string("samplers");
+			}
+		} else {
+			spec_equal = (a_specialization == twin.specialization);
+			if (!spec_equal) spec_diff = "missing_ptr";
+		}
+	}
+	static std::atomic<uint32_t> spec_logged {0};
+	if (!spec_equal || spec_logged.fetch_add(1) < 256u) {
+		std::fprintf(stderr,
+		             "TWIN_SPEC hash=%016llx frame=%u same_program=%d spec_equal=%d has_address_writes=%d%s\n",
+		             static_cast<unsigned long long>(program.shader_hash), DebugPresentCount().load(),
+		             same_program ? 1 : 0, spec_equal ? 1 : 0, program.has_address_writes ? 1 : 0,
+		             spec_diff.empty() ? "" : (" diff=" + spec_diff).c_str());
+	}
+	std::string reason;
+	if (!spec_equal) {
+		reason = "specialization differs (" + spec_diff + ")";
+	} else {
+		reason = Incompatible(program, *twin.program, pipeline, *twin.pipeline);
+	}
+	if (reason.empty()) reason = Collect(context, program, bindings, resources);
+	if (!reason.empty()) {
 		Skip(program.shader_hash, reason);
 		return false;
 	}

@@ -15,9 +15,11 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/renderer/debugSample.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/frameReadiness.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
@@ -35,6 +37,7 @@
 #include <fmt/format.h>
 #include <list>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -46,6 +49,7 @@ namespace Libs::VideoOut {
 LIB_NAME("VideoOut", "VideoOut");
 
 namespace EventQueue = LibKernel::EventQueue;
+namespace FrameReadiness = Graphics::FrameReadiness;
 
 constexpr int      VIDEO_OUT_EVENT_FLIP                                 = 0;
 constexpr int      VIDEO_OUT_EVENT_VBLANK                               = 1;
@@ -224,6 +228,8 @@ public:
 	void Complete(uint64_t request_id);
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
 	bool Flip(uint32_t micros);
+	bool FlipImmediateWait(uint32_t max_wait_us, bool& waiting_for_vblank);
+	void WakeForShutdown();
 	void GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out);
 	// Default waitUntilSafeForRendering: blocks the caller until no flip of the buffer is pending.
 	void Wait(VideoOutConfig& cfg, int index);
@@ -246,8 +252,15 @@ private:
 		RequestState                state;
 		Graphics::Presenter::Frame* frame;
 		bool                        premultiplied_alpha;
+		uint64_t                    prepared_qpc = 0;
+		uint64_t                    gpu_observed_qpc = 0;
+		uint64_t                    publish_qpc = 0;
 	};
 	void SignalDoneLocked();
+	void RecordReadyGroupLocked(uint64_t group);
+	std::pair<size_t, size_t> ReadinessDepthLocked() const;
+	bool HasReadyOwnerGroupLocked(uint64_t& ready_group) const;
+	bool PresentReadyOwnerLocked(uint64_t group, bool& not_due);
 
 	Graphics::Presenter& m_presenter;
 	Common::Mutex        m_mutex;
@@ -638,6 +651,7 @@ void VideoOutShutdown() {
 VideoOutDriver::Impl::~Impl() {
 	if (m_present_thread.joinable()) {
 		m_present_thread.request_stop();
+		m_flip_queue.WakeForShutdown();
 		m_present_thread.join();
 	}
 	for (int handle = 1; handle < VIDEO_OUT_NUM_MAX; handle++) {
@@ -868,6 +882,109 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	const auto frequency = Common::Timer::QueryPerformanceFrequency();
 	EXIT_IF(frequency == 0);
 
+	if (VrrImmediateFlipMode() >= 1) {
+		const auto init_refresh = std::max(Config::GetVblankFrequency(), 1u);
+		const auto init_period  = std::max(frequency / init_refresh, uint64_t {1});
+		auto       next_vblank  = Common::Timer::QueryPerformanceCounter() + init_period;
+		while (!token.stop_requested()) {
+			bool presented_since_vblank = false;
+			bool waiting_vblank         = false;
+			while (!token.stop_requested()) {
+				const auto now = Common::Timer::QueryPerformanceCounter();
+				if (now >= next_vblank) {
+					break;
+				}
+				const uint64_t remaining_ticks = next_vblank - now;
+				const uint32_t remaining_us    = static_cast<uint32_t>(std::clamp<uint64_t>(
+				    (remaining_ticks * 1000000u + frequency - 1) / frequency, 1, 20000));
+				if (m_presenter.IsGuestPaused() || waiting_vblank) {
+					Common::Thread::SleepMicro(std::min<uint32_t>(remaining_us, 1000u));
+					continue;
+				}
+				bool not_due = false;
+				if (m_flip_queue.FlipImmediateWait(remaining_us, not_due)) {
+					presented_since_vblank = true;
+					FrameReadiness::ArmAfterGameplay(
+					    Graphics::DebugPresentCount().load(std::memory_order_relaxed),
+					    Graphics::GameplayStartNs().load(std::memory_order_relaxed) != 0);
+					FrameReadiness::Drain();
+					continue;
+				}
+				if (not_due) {
+					waiting_vblank = true;
+				}
+			}
+			if (token.stop_requested()) {
+				break;
+			}
+			const auto frame_begin = Common::Timer::QueryPerformanceCounter();
+			const auto refresh     = std::max(Config::GetVblankFrequency(), 1u);
+			const auto period      = std::max(frequency / refresh, uint64_t {1});
+
+			if (m_presenter.IsGuestPaused()) {
+				(void)m_presenter.PresentLastFrame();
+				FrameReadiness::Drain();
+				next_vblank += period;
+				if (frame_begin > next_vblank + period * 4u) {
+					next_vblank = frame_begin + period;
+				}
+				continue;
+			}
+
+			VblankBegin();
+			bool presented = m_flip_queue.Flip(0) || presented_since_vblank;
+			if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
+				if (m_presenter.PresentLastFrame()) {
+					presented = true;
+				} else {
+					uint32_t width  = 0;
+					uint32_t height = 0;
+					{
+						Common::LockGuard lock(m_mutex);
+						width  = m_video_out_ctx[0].width;
+						height = m_video_out_ctx[0].height;
+					}
+					auto& blank = m_presenter.PrepareBlankFrame(width, height, true);
+					m_presenter.Present(blank);
+					presented = true;
+				}
+			}
+			if (!presented && frame_begin > next_vblank) {
+				bool     any_open = false;
+				uint32_t width    = 0;
+				uint32_t height   = 0;
+				{
+					Common::LockGuard lock(m_mutex);
+					width  = m_video_out_ctx[0].width;
+					height = m_video_out_ctx[0].height;
+					for (int handle = 1; handle < VIDEO_OUT_NUM_MAX; handle++) {
+						any_open |= m_video_out_ctx[handle].opened;
+					}
+				}
+				if (!any_open) {
+					auto& blank = m_presenter.PrepareBlankFrame(width, height, true);
+					m_presenter.Present(blank);
+				}
+			}
+			VblankEnd();
+			FrameReadiness::ArmAfterGameplay(
+			    Graphics::DebugPresentCount().load(std::memory_order_relaxed),
+			    Graphics::GameplayStartNs().load(std::memory_order_relaxed) != 0);
+			FrameReadiness::Drain();
+
+			const auto frame_end = Common::Timer::QueryPerformanceCounter();
+			next_vblank += period;
+			if (frame_end > next_vblank) {
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::LateVblanks);
+				if (frame_end > next_vblank + period * 4u) {
+					next_vblank = frame_end + period;
+				}
+			}
+		}
+		FrameReadiness::Drain(true);
+		return;
+	}
+
 	int64_t total_wait = 0;
 	while (!token.stop_requested()) {
 		const auto sleep_begin = Common::Timer::QueryPerformanceCounter();
@@ -888,6 +1005,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 
 		if (m_presenter.IsGuestPaused()) {
 			(void)m_presenter.PresentLastFrame();
+			FrameReadiness::Drain();
 			const auto frame_end = Common::Timer::QueryPerformanceCounter();
 			total_wait +=
 			    static_cast<int64_t>(period) - static_cast<int64_t>(frame_end - frame_begin);
@@ -930,6 +1048,9 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			}
 		}
 		VblankEnd();
+		FrameReadiness::ArmAfterGameplay(Graphics::DebugPresentCount().load(std::memory_order_relaxed),
+		                                 Graphics::GameplayStartNs().load(std::memory_order_relaxed) != 0);
+		FrameReadiness::Drain();
 
 		const auto frame_end = Common::Timer::QueryPerformanceCounter();
 		total_wait += static_cast<int64_t>(period) - static_cast<int64_t>(frame_end - frame_begin);
@@ -938,6 +1059,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::LateVblanks);
 		}
 	}
+	FrameReadiness::Drain(true);
 }
 
 bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRequestSource source,
@@ -1179,6 +1301,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		}
 	}
 
+	const auto prepared_qpc = FrameReadiness::Stamp();
 	Common::LockGuard lock(m_mutex);
 	Request*          prepared = nullptr;
 	if (const auto request =
@@ -1198,9 +1321,41 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	}
 	prepared->frame = frame;
 	prepared->premultiplied_alpha = premultiplied_alpha;
+	prepared->prepared_qpc = prepared_qpc;
+}
+
+std::pair<size_t, size_t> FlipQueue::ReadinessDepthLocked() const {
+	const auto master = [](const Request& request) { return request.id == request.group; };
+	const auto ready = [](const Request& request) {
+		return request.id == request.group && request.publish_qpc != 0 && request.state == RequestState::Ready;
+	};
+	return {std::count_if(m_requests.begin(), m_requests.end(), master) +
+	            std::count_if(m_cpu_requests.begin(), m_cpu_requests.end(), master),
+	        std::count_if(m_requests.begin(), m_requests.end(), ready)};
+}
+
+void FlipQueue::RecordReadyGroupLocked(uint64_t group) {
+	if (group == 0 || std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(),
+	                             [group](const Request& r) { return r.group == group; })) return;
+	Request* owner = nullptr;
+	uint64_t prepared = 0, gpu_observed = 0;
+	for (auto& request: m_requests) {
+		if (request.group != group) continue;
+		if (request.state != RequestState::Ready || request.prepared_qpc == 0 ||
+		    request.gpu_observed_qpc == 0) return;
+		if (request.id == group) owner = &request;
+		prepared = std::max(prepared, request.prepared_qpc);
+		gpu_observed = std::max(gpu_observed, request.gpu_observed_qpc);
+	}
+	if (owner == nullptr || owner->publish_qpc != 0) return;
+	owner->publish_qpc = FrameReadiness::Stamp();
+	const auto [pending, ready] = ReadinessDepthLocked();
+	FrameReadiness::Record({"publish", group, owner->publish_qpc, prepared, gpu_observed, pending, ready});
 }
 
 void FlipQueue::Complete(uint64_t request_id) {
+	// The scheduler calls Complete after its existing wait for the producer timeline tick.
+	const auto gpu_observed_qpc = FrameReadiness::Stamp();
 	m_mutex.Lock();
 	auto request = std::find_if(m_requests.begin(), m_requests.end(),
 	                            [request_id](const auto& r) { return r.id == request_id; });
@@ -1210,6 +1365,10 @@ void FlipQueue::Complete(uint64_t request_id) {
 			EXIT("completed GPU flip has no prepared recording, id=%" PRIu64 "\n", request_id);
 		}
 		request->state = RequestState::Ready;
+		if (gpu_observed_qpc != 0) {
+			request->gpu_observed_qpc = gpu_observed_qpc;
+			RecordReadyGroupLocked(request->group);
+		}
 		m_submit_cond_var.Signal();
 		m_mutex.Unlock();
 		return;
@@ -1275,21 +1434,15 @@ bool FlipQueue::IsSafeForRendering(VideoOutConfig& cfg, int index) {
 	return safe;
 }
 
-bool FlipQueue::Flip(uint32_t micros) {
-	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
-	if (tracy::ProfilerAvailable()) {
-		FrameMark;
-	}
+void FlipQueue::WakeForShutdown() {
+	Common::LockGuard lock(m_mutex);
+	m_submit_cond_var.SignalAll();
+}
 
-	m_mutex.Lock();
-	if (m_requests.empty()) {
-		m_submit_cond_var.WaitFor(&m_mutex, micros);
-	}
-	EXIT_IF(m_processing);
+bool FlipQueue::HasReadyOwnerGroupLocked(uint64_t& ready_group) const {
 	const auto owner = std::find_if(m_requests.begin(), m_requests.end(),
-	                               [](const auto& r) { return r.group == r.id; });
+	                                [](const auto& r) { return r.group == r.id; });
 	if (owner == m_requests.end()) {
-		m_mutex.Unlock();
 		return false;
 	}
 	const uint64_t group = owner->id;
@@ -1298,9 +1451,14 @@ bool FlipQueue::Flip(uint32_t micros) {
 	    std::any_of(m_requests.begin(), m_requests.end(), [group](const auto& r) {
 		    return r.group == group && r.state != RequestState::Ready;
 	    })) {
-		m_mutex.Unlock();
 		return false;
 	}
+	ready_group = group;
+	return true;
+}
+
+bool FlipQueue::PresentReadyOwnerLocked(uint64_t group, bool& not_due) {
+	EXIT_IF(m_processing);
 	std::array<Request, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> requests {};
 	size_t count = 0;
 	for (auto& request: m_requests) {
@@ -1311,9 +1469,10 @@ bool FlipQueue::Flip(uint32_t micros) {
 		}
 	}
 	m_processing = true;
+	const auto consume_qpc = FrameReadiness::Stamp();
 	m_mutex.Unlock();
 
-	// Lock each port in bus order, then present and complete the whole group at one Vblank.
+	// Lock each port in bus order, then present and complete the whole group.
 	std::sort(requests.begin(), requests.begin() + count,
 	          [](const auto& a, const auto& b) { return a.cfg->bus < b.cfg->bus; });
 	bool due = true;
@@ -1341,7 +1500,13 @@ bool FlipQueue::Flip(uint32_t micros) {
 			m_presenter.Discard(*hidden);
 		}
 		if (layer_count != 0) {
-			m_presenter.Present(std::span(layers.data(), layer_count));
+			if (consume_qpc != 0) {
+				FrameReadiness::Record({"consume", group, consume_qpc});
+				const FrameReadiness::PresentScope scope(group);
+				m_presenter.Present(std::span(layers.data(), layer_count));
+			} else {
+				m_presenter.Present(std::span(layers.data(), layer_count));
+			}
 		}
 		if (requests[0].cfg->bus == 0) {
 			Graphics::PerformanceOverlayRecordFlip(requests[0].cfg->width, requests[0].cfg->height);
@@ -1383,8 +1548,47 @@ bool FlipQueue::Flip(uint32_t micros) {
 		    Config::GetPrintfDirection() != Config::LogDirection::Silent) {
 			LOGF("Flip done: %d\n", requests[0].index);
 		}
+	} else {
+		not_due = true;
 	}
 	return due;
+}
+
+bool FlipQueue::FlipImmediateWait(uint32_t max_wait_us, bool& waiting_for_vblank) {
+	KYTY_PROFILER_BLOCK("FlipQueue::FlipImmediateWait");
+	waiting_for_vblank = false;
+	m_mutex.Lock();
+	uint64_t group = 0;
+	if (!HasReadyOwnerGroupLocked(group) && max_wait_us > 0) {
+		m_submit_cond_var.WaitFor(&m_mutex, max_wait_us);
+	}
+	if (!HasReadyOwnerGroupLocked(group)) {
+		m_mutex.Unlock();
+		return false;
+	}
+	if (tracy::ProfilerAvailable()) {
+		FrameMark;
+	}
+	return PresentReadyOwnerLocked(group, waiting_for_vblank);
+}
+
+bool FlipQueue::Flip(uint32_t micros) {
+	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
+	if (tracy::ProfilerAvailable()) {
+		FrameMark;
+	}
+
+	m_mutex.Lock();
+	if (m_requests.empty()) {
+		m_submit_cond_var.WaitFor(&m_mutex, micros);
+	}
+	uint64_t group = 0;
+	if (!HasReadyOwnerGroupLocked(group)) {
+		m_mutex.Unlock();
+		return false;
+	}
+	bool not_due = false;
+	return PresentReadyOwnerLocked(group, not_due);
 }
 
 void FlipQueue::GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out) {
@@ -1468,6 +1672,12 @@ KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
 
 	Common::LockGuard lock(ctx->mutex);
 	ctx->flip_rate = rate;
+	if (VrrImmediateFlipMode() >= 1) {
+		static std::atomic_int last_rate {-1};
+		if (last_rate.exchange(rate, std::memory_order_relaxed) != rate) {
+			std::fprintf(stderr, "VRR_DIAG set_flip_rate handle=%d rate=%d\n", handle, rate);
+		}
+	}
 
 	return OK;
 }
@@ -1922,6 +2132,7 @@ KYTY_SYSV_ABI int VideoOutWaitVblank(int handle) {
 
 KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* status) {
 	PRINT_NAME();
+	if (std::getenv("KYTY_SCALE_CHAIN")) std::fprintf(stderr, "SCALE_VIDEOOUT_GET handle=%d\n", handle);
 
 	if (status == nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_ADDRESS;
@@ -1954,16 +2165,20 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || Config::GetVblankFrequency() >= 119
 	         ? VIDEO_OUT_REFRESH_RATE_119_88HZ
 	         : VIDEO_OUT_REFRESH_RATE_59_94HZ);
-	status->flags       = 0;
+	status->flags       = (VrrImmediateFlipMode() >= 2) ? (1ULL << 4) : 0ULL;
 	status->reserved[0] = 0;
 	status->reserved[1] = 0;
 	status->reserved[2] = 0;
+	if (std::getenv("KYTY_SCALE_CHAIN"))
+		std::fprintf(stderr, "SCALE_VIDEOOUT_STATUS handle=%d resolution=%u attribute3=%d ctx=%ux%u\n",
+		             handle, status->resolution, attribute3, ctx->width, ctx->height);
 	ctx->mutex.Unlock();
 
 	return OK;
 }
 
 KYTY_SYSV_ABI int VideoOutAllowOutputResolutionWqhdDetection(int handle) {
+	if (std::getenv("KYTY_SCALE_CHAIN")) std::fprintf(stderr, "SCALE_VIDEOOUT_WQHD handle=%d\n", handle);
 	if (!DriverState().IsOpened(handle)) {
 		return VIDEO_OUT_ERROR_INVALID_HANDLE;
 	}
@@ -1979,6 +2194,10 @@ KYTY_SYSV_ABI int VideoOutVrrPegToFixedRate(int handle, uint64_t arg1, uint64_t 
 		     "\t arg1   = 0x%016" PRIx64 "\n"
 		     "\t arg2   = 0x%016" PRIx64 "\n",
 		     handle, arg1, arg2);
+		if (VrrImmediateFlipMode() >= 1) {
+			std::fprintf(stderr, "VRR_DIAG peg_to_fixed_rate handle=%d arg1=0x%llx arg2=0x%llx\n",
+			             handle, static_cast<unsigned long long>(arg1), static_cast<unsigned long long>(arg2));
+		}
 	}
 
 	return OK;
@@ -1990,9 +2209,30 @@ KYTY_SYSV_ABI int VideoOutVrrUnpegFromFixedRate(int handle) {
 	static std::atomic_bool logged {false};
 	if (!logged.exchange(true, std::memory_order_relaxed)) {
 		LOGF("\t handle = %d\n", handle);
+		if (VrrImmediateFlipMode() >= 1) {
+			std::fprintf(stderr, "VRR_DIAG unpeg_from_fixed_rate handle=%d\n", handle);
+		}
 	}
 
 	return OK;
+}
+
+int VrrImmediateFlipMode() noexcept {
+	static const int mode = [] {
+		const char* value = std::getenv("KYTY_PERF_VRR_IMMEDIATE_FLIP");
+		int         m     = 0;
+		if (value != nullptr && value[0] != '\0') {
+			const int parsed = std::atoi(value);
+			if (parsed == 1 || parsed == 2) {
+				m = parsed;
+			}
+		}
+		if (m != 0) {
+			std::fprintf(stderr, "PERF_VRR_IMMEDIATE_FLIP mode=%d\n", m);
+		}
+		return m;
+	}();
+	return mode;
 }
 
 static int ValidateOutputConfig(int handle, uint64_t mode, const VideoOutOutputOptions* options,

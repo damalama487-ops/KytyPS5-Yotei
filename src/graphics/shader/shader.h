@@ -8,6 +8,7 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <array>
+#include <cstdlib>
 #include <span>
 #include <string>
 #include <string_view>
@@ -47,6 +48,7 @@ enum class ShaderType {
 
 namespace ShaderRecompiler::IR {
 struct CompiledShaderInfo;
+struct ResourceSpecialization;
 } // namespace ShaderRecompiler::IR
 
 namespace StageF {
@@ -54,11 +56,12 @@ struct ResolveRecord;
 } // namespace StageF
 
 struct ShaderStageRuntime {
-	const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr;
-	const ShaderRecompiler::IR::ResourceSnapshot*   resources = nullptr;
+	const ShaderRecompiler::IR::CompiledShaderInfo*     program        = nullptr;
+	const ShaderRecompiler::IR::ResourceSnapshot*       resources      = nullptr;
 	// The resolve thread's lookups (stageFLookup.h): what the resolve thread already found for `resources` when ProgramCache::Get
 	// adopted the resolve thread's snapshot for this draw (null otherwise). Only FindBuffers of the same draw reads it.
-	const StageF::ResolveRecord*                    stagef_record = nullptr;
+	const StageF::ResolveRecord*                        stagef_record  = nullptr;
+	const ShaderRecompiler::IR::ResourceSpecialization* specialization = nullptr;
 
 	[[nodiscard]] explicit operator bool() const {
 		return program != nullptr && resources != nullptr;
@@ -210,6 +213,13 @@ struct ShaderVertexInputInfo {
 
 inline constexpr uint8_t ComputeVariantPairOff     = 2u;
 inline constexpr uint8_t ComputeVariantPairSpin    = 4u; // KYTY_DIAG_TWIN_DISPATCH: spin exchanges
+inline constexpr uint8_t ComputeVariantBallotReuse = 8u;
+inline constexpr uint8_t ComputeVariantPairForce   = 16u;
+inline constexpr uint8_t ComputeVariantSpirvOpt     = 32u;
+inline constexpr uint8_t ComputeVariantWave32       = 64u;
+inline constexpr uint8_t ComputeVariantSubwordStore = 128u;
+
+[[nodiscard]] uint8_t DefaultComputeVariant(uint64_t shader_hash);
 
 struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 	bool               async_compute              = false;
@@ -303,6 +313,12 @@ inline const ShaderWorkgroupInputInfo* ShaderWorkgroupInput(ShaderType          
 		case ShaderType::Mesh: return &input.vertex->mesh;
 		default: return nullptr;
 	}
+}
+
+[[nodiscard]] inline bool Ir4EnabledForTwin(ShaderStageInputInfo input_info) {
+	static const bool twin_mode = (std::getenv("KYTY_DIAG_TWIN_DISPATCH") != nullptr);
+	if (!twin_mode || input_info.compute == nullptr) return true;
+	return (input_info.compute->compute_variant & ComputeVariantSubwordStore) != 0u;
 }
 
 uint32_t ShaderPixelParameterMappedLocation(const ShaderPixelInputInfo& info, uint32_t input);

@@ -1,4 +1,6 @@
+#include "graphics/host_gpu/renderer/memoryAudit.h"
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
+#include "graphics/host_gpu/renderer/scaleChainTrace.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/stallWatch.h"
 #include "graphics/guest_gpu/chunkCensus.h"
@@ -921,7 +923,19 @@ void GuestGpu::ExecutionThread() {
 	uint32_t                               in_batch  = 0;
 	std::optional<PerfScope>               perf_process;
 	std::optional<Common::LiveAb::BusyScope> live_busy; // KYTY_LIVE_AB: GPU-thread busy time of the phase
+	const bool audit_cpu = std::getenv("KYTY_MEMORY_CPU") != nullptr;
+	uint32_t cpu_sample = 0;
+	uint64_t exec_idle_ns = 0;
 	for (;;) {
+		if (audit_cpu) {
+			const auto frame = DebugPresentCount().load(std::memory_order_relaxed);
+			if (frame >= cpu_sample + 16u && MemoryAudit::Offset(frame) < 1400u) {
+				cpu_sample = frame;
+				std::fprintf(stderr, "MEMCPU frame=%u active_ns=%llu idle_ns=%llu wall_ns=%llu\n",
+				             frame, MemoryAudit::Hex(Common::CurrentThreadCpuNs()), MemoryAudit::Hex(exec_idle_ns),
+				             MemoryAudit::Hex(std::chrono::steady_clock::now().time_since_epoch().count()));
+			}
+		}
 		auto operation = m_resolved.TryPop();
 		if (!operation) {
 			live_busy.reset();
@@ -949,7 +963,10 @@ void GuestGpu::ExecutionThread() {
 				const Common::SlowFrame::Scope slow_idle(Common::SlowFrame::ExecIdle); // KYTY_TRACE_SLOW_FRAMES
 				StallWatch::g_exec_idle_since.store(std::chrono::steady_clock::now().time_since_epoch().count(),
 				                                    std::memory_order_release); // KYTY_DIAG_STALL_WATCH_IDLE_MS
+				const auto audit_idle_start = audit_cpu ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 				have_operations = WaitForOperations();
+				if (audit_cpu) exec_idle_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+				    std::chrono::steady_clock::now() - audit_idle_start).count();
 				StallWatch::g_exec_idle_since.store(0, std::memory_order_release);
 			}
 			if (!have_operations) {
@@ -1298,6 +1315,8 @@ void GuestGpu::ExecutionThread() {
 				last_present   = present;
 				if (frames_in_row == 8u && GameplayStartNs().load(std::memory_order_relaxed) == 0) {
 					GameplayStartNs().store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
+					if (ScaleChainTrace::Enabled()) ScaleChainTrace::world_frame.store(present, std::memory_order_relaxed);
+					MemoryAudit::world_frame.store(present, std::memory_order_relaxed);
 					std::fprintf(stderr, "GAMEPLAY_START frame=%u\n", present);
 				}
 			}
@@ -2139,7 +2158,19 @@ void CommandProcessor::PublishDirtyRegions() {
 
 void CommandProcessor::Execute(GpuOperation& operation) {
 	EXIT_IF(operation.processor != this);
+	if (GpuTimer::ClothNeedsEnd(operation.pass_id, static_cast<uint32_t>(m_interrupt_event_id)))
+		GpuTimer::ClothEnd(CurrentBuffer().Handle());
 	GpuTimer::t_guest_queue = static_cast<uint32_t>(m_interrupt_event_id); // KYTY_TRACE_GPU_TIMELINE
+	if (GpuTimer::MarkersEnabled()) {
+		GpuTimer::t_guest_pass = operation.pass_id;
+		ScaleChainTrace::pass_id = operation.pass_id;
+	}
+	GpuTimer::t_cloth_operation = 0;
+	if (MemoryAudit::Enabled() && MemoryAudit::Full(DebugPresentCount().load(std::memory_order_relaxed)) &&
+	    MemoryAudit::Pass() == "CS Cloth") {
+		static uint64_t next_cloth_operation = 0;
+		GpuTimer::t_cloth_operation = ++next_cloth_operation;
+	}
 	if (g_gpu_stage_stats) {
 		g_stage_stats.operations.fetch_add(1, std::memory_order_relaxed);
 		const auto kind = operation.kind;
@@ -2550,7 +2581,7 @@ void GuestGpu::Enqueue(Submission submission) {
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	// The game frame whose data-ring half each submission writes (DropDeadRingBytes). Frame F ends with its
-	// SuspendPoint, then the context kicks and the graphics submission of frame F;
+	// SuspendPoint, then the context kicks and the graphics submission of frame F (YOTEI-ENGINE 7.6 steps 4-7);
 	// everything after that graphics submission is frame F+1. Counted under the queue lock, so a kick another thread
 	// enqueues right after the SuspendPoint sees the new count. The execution thread runs the compute queues out of
 	// order with the graphics queue, so a frame boundary in its ticks would not separate the game's frames.
@@ -4104,6 +4135,8 @@ void CommandProcessor::RecordGlobalBarrier() {
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &barrier;
 	GetScheduler().EndRendering();
+	if (GpuTimer::t_cloth_operation != 0)
+		GpuTimer::NoteClothGlobalBarrier();
 	CurrentBuffer().Handle().pipelineBarrier2(dependency);
 }
 

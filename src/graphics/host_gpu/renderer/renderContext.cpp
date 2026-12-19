@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/syncTimeline.h"
+#include "graphics/host_gpu/renderer/waitBreakdown.h"
 
 #include "common/assert.h"
 #include "common/envRead.h"
@@ -82,7 +83,8 @@ void RenderContext::ShutdownGpu() {
 	}
 	if (m_video_out != nullptr) {
 		if (m_command_scheduler.Active()) {
-			m_command_scheduler.Finish();
+			WaitBreakdown::Scope wb_scope(WaitBreakdown::Site::UploadSync, true);
+	m_command_scheduler.Finish();
 		}
 		m_command_scheduler.DrainPriorityOperations();
 		m_video_out = nullptr;
@@ -162,6 +164,7 @@ void RenderContext::ServeImageRead(uint64_t vaddr) {
 	}
 	const auto start = std::chrono::steady_clock::now();
 	if (serve.tick != 0) {
+		WaitBreakdown::Scope wb_scope(WaitBreakdown::Site::HiZ_ServeImageRead);
 		m_command_scheduler.GetMasterSemaphore().Wait(serve.tick);
 		// An older publication of the same bytes (an eviction's download) must not land after this one.
 		m_command_scheduler.WaitPriorityOperations(serve.tick);
@@ -249,6 +252,7 @@ void ReportUnmapDefer(BindlessTable::UnmapDeferStats& stats) {
 // Returns whether the unmap's table slot drops wait for the GPU to finish the current tick (BindlessTable::SetUnmapDeferred).
 bool UnmapWait(CommandScheduler& scheduler, BufferCache& buffers, TextureCache& textures, BindlessTable& bindless,
                uint64_t vaddr, uint64_t size, uint64_t tick) {
+	WaitBreakdown::Scope wb_scope(WaitBreakdown::Site::Unmap);
 	const bool images = textures.IsRegionRegistered(vaddr, size);
 	if (images && textures.AnyUnmapImage(vaddr, size, [&](ImageId id) { return bindless.HasImageKeys(id); })) {
 		scheduler.Finish();

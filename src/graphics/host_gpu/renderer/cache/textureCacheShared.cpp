@@ -2182,7 +2182,7 @@ bool TextureCache::SyncSharedImageMemory(ImageId id, uint32_t bind) {
 		}
 		auto& scratch = *m_alias_scratch;
 		if (own_gpu) {
-			DownloadImage(image, scratch, own, sz, image.info.resources.levels);
+			DownloadImage(image, scratch, own, sz, image.info.resources.levels, "SharedOwner");
 		} else {
 			const auto [source, source_offset] = m_buffer_cache.ObtainBufferForImage(image.info.data.address, sz);
 			if (source == nullptr) {
@@ -2196,7 +2196,7 @@ bool TextureCache::SyncSharedImageMemory(ImageId id, uint32_t bind) {
 		before->CopyFrom(m_scheduler.Current(), scratch, own, 0, sz);
 		for (const auto other_id: newer) {
 			auto& other = m_slot_images[other_id];
-			DownloadImage(other, scratch, other.info.data.address - lo, other.info.data.size, other.info.resources.levels);
+			DownloadImage(other, scratch, other.info.data.address - lo, other.info.data.size, other.info.resources.levels, "SharedOwner");
 		}
 		after->CopyFrom(m_scheduler.Current(), scratch, own, 0, sz);
 		{
@@ -2333,7 +2333,7 @@ bool TextureCache::SyncSharedImageMemory(ImageId id, uint32_t bind) {
         }
         auto& scratch = *m_alias_scratch;
         if (own_gpu) {
-            DownloadImage(image, scratch, own_offset, image.info.data.size, image.info.resources.levels);
+            DownloadImage(image, scratch, own_offset, image.info.data.size, image.info.resources.levels, "SharedOwner");
         } else {
             const auto [source, source_offset] =
                 m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
@@ -2343,7 +2343,7 @@ bool TextureCache::SyncSharedImageMemory(ImageId id, uint32_t bind) {
         for (const auto other_id: newer) {
             auto& other = m_slot_images[other_id];
             DownloadImage(other, scratch, other.info.data.address - begin, other.info.data.size,
-                          other.info.resources.levels);
+                          other.info.resources.levels, "SharedOwner");
         }
         return true;
 	};
@@ -2418,7 +2418,7 @@ bool TextureCache::SyncSharedImageMemory(ImageId id, uint32_t bind) {
 	image.content_serial      = newest;
 	image.alias_synced_serial = newest;
 	if (check) {
-		DownloadImage(image, *actual, 0, image.info.data.size, image.info.resources.levels);
+		DownloadImage(image, *actual, 0, image.info.data.size, image.info.resources.levels, "SharedOwner");
 		auto              command = m_scheduler.Current().Handle();
 		vk::MemoryBarrier host {};
 		host.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;

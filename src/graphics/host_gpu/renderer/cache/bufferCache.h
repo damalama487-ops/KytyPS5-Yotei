@@ -193,6 +193,9 @@ public:
 	// FindBuffer's and ObtainBuffer's first question, asked as they ask it (KYTY_PERF_DIRECT_RANGES: the direct range's
 	// buffer holding the range, activating or growing it): a null id when none does.
 	[[nodiscard]] BufferId DirectBufferAt(uint64_t vaddr, uint64_t size) { return DirectBufferFor(vaddr, size); }
+	// Read-only lookup for TwinDispatch BDA mode: returns (VkBuffer, offset) only if an active direct range or cached
+	// buffer already covers [vaddr, vaddr + size), without activating, growing or creating any buffer.
+	[[nodiscard]] std::pair<vk::Buffer, uint64_t> LookupBufferRangeRO(uint64_t vaddr, uint64_t size) const;
 	// Record-keyed V#s: [vaddr, vaddr + size) as a shader reaches it through buffer device addresses: held by
 	// a cached buffer (found or created; never the stream shortcut of ObtainBuffer, whose copies the BDA
 	// page table does not map), its CPU-modified bytes uploaded, and when written GPU-modified from now on, like a
@@ -433,6 +436,7 @@ public:
 	static constexpr uint64_t BdaMapTimePoolSize  = uint64_t {16} << 30u; // the allocator holds ~3.9 GiB on a base PS5
 	static constexpr uint64_t MapTimeImportBytes  = uint64_t {256} << 20u; // one import per piece of the pool's backing
 	static constexpr size_t   MapTimeGranuleItem  = size_t {1} << 62u;     // a worker queue item: one granule, not a piece
+	static constexpr size_t   MapTimeUpfrontItem  = size_t {1} << 61u;     // a worker queue item: upfront span import
 	void NoteBdaMapTimeZero() { m_maptime.zero.fetch_add(1, std::memory_order_relaxed); }
 
 	// KYTY_TRACE_PERF: the PERF fault_wait_on_caller line (the caller wait's counters).
@@ -831,6 +835,7 @@ private:
 	void MapTimeInstall();                            // GPU thread (ApplyFallbackMaps)
 	void MapTimeRequestGranule(size_t granule, uint64_t vaddr); // GPU thread: a download or a read as 0 wants it
 	void MapTimeSize(uint64_t total);                           // under m_maptime.mutex: the tables' first sizing
+	void MapTimeUpfrontEnqueueLocked(uint64_t total);           // under m_maptime.mutex: queue upfront spans
 	void MapTimeWorker();
 	struct MapTimeState {
 		std::mutex                                           mutex;
@@ -843,8 +848,10 @@ private:
 		std::vector<std::pair<size_t, std::unique_ptr<Buffer>>> ready;
 		std::thread                                          worker;
 		bool                                                 stop = false;
+		bool                                                 upfront_queued = false;
 		std::atomic<uint64_t>                                zero {0};
 		uint64_t imports = 0, granule_imports = 0, imported_bytes = 0, import_us = 0, refused = 0, installed = 0, dropped = 0;
+		uint64_t upfront_imports = 0, upfront_refused = 0;
 	} m_maptime;
 	std::vector<std::unique_ptr<Buffer>>              m_fallback_chunks; // imported backing per granule, null: not yet
 	bool                                              m_fallback_sized = false;
@@ -990,7 +997,9 @@ private:
 	// The GPU-written bytes a read takes from the host mapping (BAR, uncached PCIe reads, ~0.66 GB/s measured 18.10 with PERF
 	// bar_copy) at most; more go through the GPU copy into cached host memory (the copy path), which is faster for them.
 	// Only how the same bytes are copied changes.
-	static constexpr uint64_t BarMaxBytes = uint64_t {1024} << 10u;
+	static constexpr uint64_t DefaultBarMaxBytes = uint64_t {1024} << 10u;
+	// Runtime-configurable BAR read limit via KYTY_PERF_BAR_LIMIT_KIB (default 1024 KiB, clamped [4, 4096] KiB).
+	[[nodiscard]] static uint64_t BarMaxBytes() noexcept;
 	// Writable ranges obtained since the last recorded draw/dispatch (write tick not final yet).
 	std::vector<std::pair<uint64_t, uint64_t>> m_bar_pending_writes;
 	static constexpr uint64_t WriteTickKey(uint64_t address) noexcept { return address >> 16u; }

@@ -1,8 +1,4 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Layout of the Figma launcher design v1 (docs/launcher/DESIGN-SPEC.md): sidebar 248 px + pages Play, Display, Graphics, Shaders,
-     Advanced, First start. Widgets with a "textStyle" property get their font from styles/tokens.json (LauncherTheme).
-     Brush style v08 (design mockup): headings are BrushHeading (gold brush underline), the Play bar
-     is a BrushBar, and its ArtButtons have a "brush" look ("swipe" for PLAY, "underline" for Precompile shaders). -->
 <ui version="4.0">
  <class>MainDialog</class>
  <widget class="QDialog" name="MainDialog">
@@ -24,7 +20,7 @@
    <string>KytyPS5 · Yōtei fork</string>
   </property>
   <property name="locale">
-   <locale language="English" country="UnitedStates"/>
+   <locale language="English" country="UnitedStates" />
   </property>
   <layout class="QHBoxLayout" name="rootLayout">
    <property name="spacing">
@@ -130,10 +126,81 @@
         </property>
        </widget>
       </item>
-<item><widget class="NavButton" name="nav_display"><property name="minimumSize"><size><width>0</width><height>46</height></size></property>
-<property name="maximumSize"><size><width>16777215</width><height>46</height></size></property><property name="text"><string>Display</string></property><property name="accent" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Label/Nav</string></property></widget></item>
-<item><widget class="NavButton" name="nav_graphics"><property name="minimumSize"><size><width>0</width><height>46</height></size></property>
-<property name="maximumSize"><size><width>16777215</width><height>46</height></size></property><property name="text"><string>Graphics</string></property><property name="accent" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Label/Nav</string></property></widget></item>
+      <item>
+       <widget class="NavButton" name="nav_display">
+        <property name="minimumSize">
+         <size>
+          <width>0</width>
+          <height>46</height>
+         </size>
+        </property>
+        <property name="maximumSize">
+         <size>
+          <width>16777215</width>
+          <height>46</height>
+         </size>
+        </property>
+        <property name="text">
+         <string>Display</string>
+        </property>
+        <property name="accent" stdset="0">
+         <bool>true</bool>
+        </property>
+        <property name="textStyle" stdset="0">
+         <string notr="true">Label/Nav</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="NavButton" name="nav_graphics">
+        <property name="minimumSize">
+         <size>
+          <width>0</width>
+          <height>46</height>
+         </size>
+        </property>
+        <property name="maximumSize">
+         <size>
+          <width>16777215</width>
+          <height>46</height>
+         </size>
+        </property>
+        <property name="text">
+         <string>Graphics</string>
+        </property>
+        <property name="accent" stdset="0">
+         <bool>true</bool>
+        </property>
+        <property name="textStyle" stdset="0">
+         <string notr="true">Label/Nav</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="NavButton" name="nav_controls">
+        <property name="minimumSize">
+         <size>
+          <width>0</width>
+          <height>46</height>
+         </size>
+        </property>
+        <property name="maximumSize">
+         <size>
+          <width>16777215</width>
+          <height>46</height>
+         </size>
+        </property>
+        <property name="text">
+         <string>Controls</string>
+        </property>
+        <property name="accent" stdset="0">
+         <bool>true</bool>
+        </property>
+        <property name="textStyle" stdset="0">
+         <string notr="true">Label/Nav</string>
+        </property>
+       </widget>
+      </item>
       <item>
        <widget class="NavButton" name="nav_shaders">
         <property name="minimumSize">
@@ -154,8 +221,30 @@
        </widget>
       </item>
       <item>
-<widget class="NavButton" name="nav_mods"><property name="minimumSize"><size><width>0</width><height>46</height></size></property>
-<property name="maximumSize"><size><width>16777215</width><height>46</height></size></property><property name="text"><string>Mods</string></property><property name="accent" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Label/Nav</string></property></widget></item>
+       <widget class="NavButton" name="nav_mods">
+        <property name="minimumSize">
+         <size>
+          <width>0</width>
+          <height>46</height>
+         </size>
+        </property>
+        <property name="maximumSize">
+         <size>
+          <width>16777215</width>
+          <height>46</height>
+         </size>
+        </property>
+        <property name="text">
+         <string>Mods</string>
+        </property>
+        <property name="accent" stdset="0">
+         <bool>true</bool>
+        </property>
+        <property name="textStyle" stdset="0">
+         <string notr="true">Label/Nav</string>
+        </property>
+       </widget>
+      </item>
       <item>
        <widget class="NavButton" name="nav_advanced">
         <property name="minimumSize">
@@ -202,7 +291,7 @@
         <item>
          <widget class="QLabel" name="footer_author">
           <property name="text">
-           <string notr="true">by Erlou</string>
+           <string notr="true">by damaLama487</string>
           </property>
           <property name="textStyle" stdset="0">
            <string notr="true">Label/Caption</string>
@@ -212,7 +301,7 @@
         <item>
          <widget class="QLabel" name="footer_version">
           <property name="text">
-           <string notr="true"/>
+           <string notr="true" />
           </property>
           <property name="textStyle" stdset="0">
            <string notr="true">Label/Caption</string>
@@ -371,84 +460,336 @@
              </widget>
             </item>
             <item alignment="Qt::AlignTop">
-<widget class="QFrame" name="card_checks"><property name="minimumSize"><size><width>320</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>320</width><height>16777215</height></size></property><property name="card" stdset="0"><bool>true</bool></property>
-<layout class="QVBoxLayout" name="card_checksLayout"><property name="spacing"><number>16</number></property><property name="leftMargin"><number>24</number></property><property name="topMargin"><number>24</number></property><property name="rightMargin"><number>24</number></property><property name="bottomMargin"><number>24</number></property>
-<item><widget class="BrushHeading" name="card_checks_title"><property name="text"><string>Checks</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Heading/Section</string></property>
-</widget></item>
-<item><widget class="QWidget" name="check_emulator_row"><layout class="QHBoxLayout" name="check_emulatorRow"><property name="spacing"><number>12</number></property><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
-<item alignment="Qt::AlignTop"><widget class="StatusIcon" name="check_emulator_status" native="true"/></item>
-<item><layout class="QVBoxLayout" name="check_emulatorText"><property name="spacing"><number>2</number></property>
-<item><widget class="QLabel" name="check_emulator"><property name="text"><string>Emulator not found</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property>
-</widget></item>
-<item><widget class="QLabel" name="check_emulator_description"><property name="text"><string></string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></widget></item>
-<item><layout class="QHBoxLayout" name="check_folderRow"><property name="spacing"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="StatusIcon" name="check_folder_status" native="true"/></item>
-<item><layout class="QVBoxLayout" name="check_folderText"><property name="spacing"><number>2</number></property>
-<item><widget class="QLabel" name="check_folder"><property name="text"><string>—</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property>
-</widget></item>
-<item><widget class="QLabel" name="check_folder_description"><property name="text"><string></string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><widget class="QWidget" name="check_version_row"><layout class="QHBoxLayout" name="check_versionRow"><property name="spacing"><number>12</number></property><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
-<item alignment="Qt::AlignTop"><widget class="StatusIcon" name="check_version_status" native="true"/></item>
-<item><layout class="QVBoxLayout" name="check_versionText"><property name="spacing"><number>2</number></property>
-<item><widget class="QLabel" name="check_version"><property name="text"><string>—</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property>
-</widget></item>
-<item><widget class="QLabel" name="check_version_description"><property name="text"><string></string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></widget></item>
-<item><layout class="QHBoxLayout" name="check_gpuRow"><property name="spacing"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="StatusIcon" name="check_gpu_status" native="true"/></item>
-<item><layout class="QVBoxLayout" name="check_gpuText"><property name="spacing"><number>2</number></property>
-<item><widget class="QLabel" name="check_gpu"><property name="text"><string>—</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property>
-</widget></item>
-<item><widget class="QLabel" name="check_gpu_description"><property name="text"><string></string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><layout class="QHBoxLayout" name="check_ramRow"><property name="spacing"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="StatusIcon" name="check_ram_status" native="true"/></item>
-<item><layout class="QVBoxLayout" name="check_ramText"><property name="spacing"><number>2</number></property>
-<item><widget class="QLabel" name="check_ram"><property name="text"><string>—</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property>
-</widget></item>
-<item><widget class="QLabel" name="check_ram_description"><property name="text"><string></string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><layout class="QHBoxLayout" name="check_cacheRow"><property name="spacing"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="StatusIcon" name="check_cache_status" native="true"/></item>
-<item><layout class="QVBoxLayout" name="check_cacheText"><property name="spacing"><number>2</number></property>
-<item><widget class="QLabel" name="check_cache"><property name="text"><string>—</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property>
-</widget></item>
-<item><widget class="QLabel" name="check_cache_description"><property name="text"><string></string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item></layout></widget>
+             <widget class="QFrame" name="card_checks">
+              <property name="minimumSize">
+               <size>
+                <width>320</width>
+                <height>0</height>
+               </size>
+              </property>
+              <property name="maximumSize">
+               <size>
+                <width>320</width>
+                <height>16777215</height>
+               </size>
+              </property>
+              <property name="card" stdset="0">
+               <bool>true</bool>
+              </property>
+              <layout class="QVBoxLayout" name="card_checksLayout">
+               <property name="spacing">
+                <number>16</number>
+               </property>
+               <property name="leftMargin">
+                <number>24</number>
+               </property>
+               <property name="topMargin">
+                <number>24</number>
+               </property>
+               <property name="rightMargin">
+                <number>24</number>
+               </property>
+               <property name="bottomMargin">
+                <number>24</number>
+               </property>
+               <item>
+                <widget class="BrushHeading" name="card_checks_title">
+                 <property name="text">
+                  <string>Checks</string>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Heading/Section</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QWidget" name="check_emulator_row">
+                 <layout class="QHBoxLayout" name="check_emulatorRow">
+                  <property name="spacing">
+                   <number>12</number>
+                  </property>
+                  <property name="leftMargin">
+                   <number>0</number>
+                  </property>
+                  <property name="topMargin">
+                   <number>0</number>
+                  </property>
+                  <property name="rightMargin">
+                   <number>0</number>
+                  </property>
+                  <property name="bottomMargin">
+                   <number>0</number>
+                  </property>
+                  <item alignment="Qt::AlignTop">
+                   <widget class="StatusIcon" name="check_emulator_status" native="true" />
+                  </item>
+                  <item>
+                   <layout class="QVBoxLayout" name="check_emulatorText">
+                    <property name="spacing">
+                     <number>2</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="check_emulator">
+                      <property name="text">
+                       <string>Emulator not found</string>
+                      </property>
+                      <property name="textStyle" stdset="0">
+                       <string notr="true">Body/Default</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="check_emulator_description">
+                      <property name="text">
+                       <string />
+                      </property>
+                      <property name="wordWrap">
+                       <bool>true</bool>
+                      </property>
+                      <property name="textStyle" stdset="0">
+                       <string notr="true">Body/Description</string>
+                      </property>
+                      <property name="tone" stdset="0">
+                       <string notr="true">secondary</string>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                 </layout>
+                </widget>
+               </item>
+               <item>
+                <layout class="QHBoxLayout" name="check_folderRow">
+                 <property name="spacing">
+                  <number>12</number>
+                 </property>
+                 <item alignment="Qt::AlignTop">
+                  <widget class="StatusIcon" name="check_folder_status" native="true" />
+                 </item>
+                 <item>
+                  <layout class="QVBoxLayout" name="check_folderText">
+                   <property name="spacing">
+                    <number>2</number>
+                   </property>
+                   <item>
+                    <widget class="QLabel" name="check_folder">
+                     <property name="text">
+                      <string>—</string>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Default</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item>
+                    <widget class="QLabel" name="check_folder_description">
+                     <property name="text">
+                      <string />
+                     </property>
+                     <property name="wordWrap">
+                      <bool>true</bool>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Description</string>
+                     </property>
+                     <property name="tone" stdset="0">
+                      <string notr="true">secondary</string>
+                     </property>
+                    </widget>
+                   </item>
+                  </layout>
+                 </item>
+                </layout>
+               </item>
+               <item>
+                <widget class="QWidget" name="check_version_row">
+                 <layout class="QHBoxLayout" name="check_versionRow">
+                  <property name="spacing">
+                   <number>12</number>
+                  </property>
+                  <property name="leftMargin">
+                   <number>0</number>
+                  </property>
+                  <property name="topMargin">
+                   <number>0</number>
+                  </property>
+                  <property name="rightMargin">
+                   <number>0</number>
+                  </property>
+                  <property name="bottomMargin">
+                   <number>0</number>
+                  </property>
+                  <item alignment="Qt::AlignTop">
+                   <widget class="StatusIcon" name="check_version_status" native="true" />
+                  </item>
+                  <item>
+                   <layout class="QVBoxLayout" name="check_versionText">
+                    <property name="spacing">
+                     <number>2</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="check_version">
+                      <property name="text">
+                       <string>—</string>
+                      </property>
+                      <property name="textStyle" stdset="0">
+                       <string notr="true">Body/Default</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="check_version_description">
+                      <property name="text">
+                       <string />
+                      </property>
+                      <property name="wordWrap">
+                       <bool>true</bool>
+                      </property>
+                      <property name="textStyle" stdset="0">
+                       <string notr="true">Body/Description</string>
+                      </property>
+                      <property name="tone" stdset="0">
+                       <string notr="true">secondary</string>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                 </layout>
+                </widget>
+               </item>
+               <item>
+                <layout class="QHBoxLayout" name="check_gpuRow">
+                 <property name="spacing">
+                  <number>12</number>
+                 </property>
+                 <item alignment="Qt::AlignTop">
+                  <widget class="StatusIcon" name="check_gpu_status" native="true" />
+                 </item>
+                 <item>
+                  <layout class="QVBoxLayout" name="check_gpuText">
+                   <property name="spacing">
+                    <number>2</number>
+                   </property>
+                   <item>
+                    <widget class="QLabel" name="check_gpu">
+                     <property name="text">
+                      <string>—</string>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Default</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item>
+                    <widget class="QLabel" name="check_gpu_description">
+                     <property name="text">
+                      <string />
+                     </property>
+                     <property name="wordWrap">
+                      <bool>true</bool>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Description</string>
+                     </property>
+                     <property name="tone" stdset="0">
+                      <string notr="true">secondary</string>
+                     </property>
+                    </widget>
+                   </item>
+                  </layout>
+                 </item>
+                </layout>
+               </item>
+               <item>
+                <layout class="QHBoxLayout" name="check_ramRow">
+                 <property name="spacing">
+                  <number>12</number>
+                 </property>
+                 <item alignment="Qt::AlignTop">
+                  <widget class="StatusIcon" name="check_ram_status" native="true" />
+                 </item>
+                 <item>
+                  <layout class="QVBoxLayout" name="check_ramText">
+                   <property name="spacing">
+                    <number>2</number>
+                   </property>
+                   <item>
+                    <widget class="QLabel" name="check_ram">
+                     <property name="text">
+                      <string>—</string>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Default</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item>
+                    <widget class="QLabel" name="check_ram_description">
+                     <property name="text">
+                      <string />
+                     </property>
+                     <property name="wordWrap">
+                      <bool>true</bool>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Description</string>
+                     </property>
+                     <property name="tone" stdset="0">
+                      <string notr="true">secondary</string>
+                     </property>
+                    </widget>
+                   </item>
+                  </layout>
+                 </item>
+                </layout>
+               </item>
+               <item>
+                <layout class="QHBoxLayout" name="check_cacheRow">
+                 <property name="spacing">
+                  <number>12</number>
+                 </property>
+                 <item alignment="Qt::AlignTop">
+                  <widget class="StatusIcon" name="check_cache_status" native="true" />
+                 </item>
+                 <item>
+                  <layout class="QVBoxLayout" name="check_cacheText">
+                   <property name="spacing">
+                    <number>2</number>
+                   </property>
+                   <item>
+                    <widget class="QLabel" name="check_cache">
+                     <property name="text">
+                      <string>—</string>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Default</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item>
+                    <widget class="QLabel" name="check_cache_description">
+                     <property name="text">
+                      <string />
+                     </property>
+                     <property name="wordWrap">
+                      <bool>true</bool>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Description</string>
+                     </property>
+                     <property name="tone" stdset="0">
+                      <string notr="true">secondary</string>
+                     </property>
+                    </widget>
+                   </item>
+                  </layout>
+                 </item>
+                </layout>
+               </item>
+              </layout>
+             </widget>
             </item>
            </layout>
           </item>
@@ -582,118 +923,948 @@
        </item>
       </layout>
      </widget>
-<widget class="QWidget" name="page_display"><layout class="QVBoxLayout" name="displayPageLayout"><property name="spacing"><number>0</number></property><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
-<item><widget class="ArtBackground" name="display_banner" native="true"><property name="minimumSize"><size><width>0</width><height>200</height></size></property>
-<property name="maximumSize"><size><width>16777215</width><height>200</height></size></property>
-<layout class="QVBoxLayout" name="displayBannerLayout"><property name="spacing"><number>12</number></property><property name="leftMargin"><number>48</number></property><property name="topMargin"><number>48</number></property><property name="rightMargin"><number>48</number></property><property name="bottomMargin"><number>0</number></property>
-<item><widget class="QLabel" name="display_eyebrow"><property name="text"><string>Settings</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Label/Eyebrow</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
-<item><widget class="BrushHeading" name="display_title"><property name="text"><string>Display</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Heading/Title</string></property>
-</widget></item>
-<item><spacer name="displayBannerSpacer"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>0</height></size></property></spacer></item>
-</layout></widget></item>
-<item><widget class="QScrollArea" name="display_scroll"><property name="frameShape"><enum>QFrame::NoFrame</enum></property><property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarAlwaysOff</enum></property><property name="widgetResizable"><bool>true</bool></property>
-<widget class="QWidget" name="display_body"><layout class="QVBoxLayout" name="displayBodyLayout"><property name="spacing"><number>0</number></property><property name="leftMargin"><number>48</number></property><property name="topMargin"><number>16</number></property><property name="rightMargin"><number>48</number></property><property name="bottomMargin"><number>32</number></property>
-<item><layout class="QHBoxLayout" name="rowResolution"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowResolution_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Resolution</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="rowResolutionControl"><property name="spacing"><number>8</number></property>
-<item><widget class="QComboBox" name="display_resolution"><property name="minimumSize"><size><width>240</width><height>40</height></size></property>
-<property name="maximumSize"><size><width>240</width><height>40</height></size></property>
-<property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
-<item><widget class="QLabel" name="row_resolution_description"><property name="text"><string>Size of the game image. Higher costs more GPU time.</string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><widget class="QFrame" name="row_resolution_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
-<item><layout class="QHBoxLayout" name="rowFullscreen"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowFullscreen_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Full screen</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="rowFullscreenControl"><property name="spacing"><number>8</number></property>
-<item><widget class="QCheckBox" name="display_fullscreen"><property name="toggle" stdset="0"><bool>true</bool></property></widget></item>
-<item><widget class="QLabel" name="row_fullscreen_description"><property name="text"><string>Off keeps the game in a window.</string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><widget class="QFrame" name="row_fullscreen_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
-<item><layout class="QHBoxLayout" name="rowPresent"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowPresent_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Present mode</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="rowPresentControl"><property name="spacing"><number>8</number></property>
-<item><widget class="QComboBox" name="display_present"><property name="minimumSize"><size><width>240</width><height>40</height></size></property>
-<property name="maximumSize"><size><width>240</width><height>40</height></size></property>
-<property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
-<item><widget class="QLabel" name="row_present_description"><property name="text"><string>Fifo waits for the display (no tearing). Mailbox shows the newest frame without tearing. Immediate shows frames at once and can tear.</string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><widget class="QFrame" name="row_present_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
-<item><layout class="QHBoxLayout" name="rowOverlay"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowOverlay_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Overlay</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="rowOverlayControl"><property name="spacing"><number>8</number></property>
-<item><widget class="QComboBox" name="display_overlay"><property name="minimumSize"><size><width>240</width><height>40</height></size></property>
-<property name="maximumSize"><size><width>240</width><height>40</height></size></property>
-<property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
-<item><widget class="QLabel" name="row_overlay_description"><property name="text"><string>Shows the performance panel from the start. In the game F2 shows or hides it, Shift+F2 shows its details.</string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><spacer name="displayBodySpacer"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>0</height></size></property></spacer></item>
-</layout></widget></widget></item>
-</layout></widget>
-<widget class="QWidget" name="page_graphics"><layout class="QVBoxLayout" name="graphicsPageLayout"><property name="spacing"><number>0</number></property><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
-<item><widget class="ArtBackground" name="graphics_banner" native="true"><property name="minimumSize"><size><width>0</width><height>200</height></size></property>
-<property name="maximumSize"><size><width>16777215</width><height>200</height></size></property>
-<layout class="QVBoxLayout" name="graphicsBannerLayout"><property name="spacing"><number>12</number></property><property name="leftMargin"><number>48</number></property><property name="topMargin"><number>48</number></property><property name="rightMargin"><number>48</number></property><property name="bottomMargin"><number>0</number></property>
-<item><widget class="QLabel" name="graphics_eyebrow"><property name="text"><string>Settings</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Label/Eyebrow</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
-<item><widget class="BrushHeading" name="graphics_title"><property name="text"><string>Graphics</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Heading/Title</string></property>
-</widget></item>
-<item><spacer name="graphicsBannerSpacer"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>0</height></size></property></spacer></item>
-</layout></widget></item>
-<item><widget class="QScrollArea" name="graphics_scroll"><property name="frameShape"><enum>QFrame::NoFrame</enum></property><property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarAlwaysOff</enum></property><property name="widgetResizable"><bool>true</bool></property>
-<widget class="QWidget" name="graphics_body"><layout class="QVBoxLayout" name="graphicsBodyLayout"><property name="spacing"><number>0</number></property><property name="leftMargin"><number>48</number></property><property name="topMargin"><number>16</number></property><property name="rightMargin"><number>48</number></property><property name="bottomMargin"><number>32</number></property>
-<item><layout class="QHBoxLayout" name="rowTessellation"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowTessellation_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Tessellation</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="rowTessellationControl"><property name="spacing"><number>8</number></property>
-<item><widget class="QCheckBox" name="graphics_tessellation"><property name="toggle" stdset="0"><bool>true</bool></property></widget></item>
-<item><widget class="QLabel" name="row_tessellation_description"><property name="text"><string>Adds surface detail to terrain, water and fog. Turning it off breaks fog and water.</string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><widget class="QFrame" name="row_tessellation_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
-<item><layout class="QHBoxLayout" name="rowGpu"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowGpu_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Graphics card</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="rowGpuControl"><property name="spacing"><number>8</number></property>
-<item><widget class="QComboBox" name="graphics_gpu"><property name="minimumSize"><size><width>400</width><height>40</height></size></property>
-<property name="maximumSize"><size><width>400</width><height>40</height></size></property>
-<property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
-<item><widget class="QLabel" name="row_gpu_description"><property name="text"><string>The card the game runs on.</string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><spacer name="graphicsBodySpacer"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>0</height></size></property></spacer></item>
-</layout></widget></widget></item>
-</layout></widget>
+     <widget class="QWidget" name="page_display">
+      <layout class="QVBoxLayout" name="displayPageLayout">
+       <property name="spacing">
+        <number>0</number>
+       </property>
+       <property name="leftMargin">
+        <number>0</number>
+       </property>
+       <property name="topMargin">
+        <number>0</number>
+       </property>
+       <property name="rightMargin">
+        <number>0</number>
+       </property>
+       <property name="bottomMargin">
+        <number>0</number>
+       </property>
+       <item>
+        <widget class="ArtBackground" name="display_banner" native="true">
+         <property name="minimumSize">
+          <size>
+           <width>0</width>
+           <height>200</height>
+          </size>
+         </property>
+         <property name="maximumSize">
+          <size>
+           <width>16777215</width>
+           <height>200</height>
+          </size>
+         </property>
+         <layout class="QVBoxLayout" name="displayBannerLayout">
+          <property name="spacing">
+           <number>12</number>
+          </property>
+          <property name="leftMargin">
+           <number>48</number>
+          </property>
+          <property name="topMargin">
+           <number>48</number>
+          </property>
+          <property name="rightMargin">
+           <number>48</number>
+          </property>
+          <property name="bottomMargin">
+           <number>0</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="display_eyebrow">
+            <property name="text">
+             <string>Settings</string>
+            </property>
+            <property name="textStyle" stdset="0">
+             <string notr="true">Label/Eyebrow</string>
+            </property>
+            <property name="tone" stdset="0">
+             <string notr="true">secondary</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="BrushHeading" name="display_title">
+            <property name="text">
+             <string>Display</string>
+            </property>
+            <property name="textStyle" stdset="0">
+             <string notr="true">Heading/Title</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer name="displayBannerSpacer">
+            <property name="orientation">
+             <enum>Qt::Vertical</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>20</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="QScrollArea" name="display_scroll">
+         <property name="frameShape">
+          <enum>QFrame::NoFrame</enum>
+         </property>
+         <property name="horizontalScrollBarPolicy">
+          <enum>Qt::ScrollBarAlwaysOff</enum>
+         </property>
+         <property name="widgetResizable">
+          <bool>true</bool>
+         </property>
+         <widget class="QWidget" name="display_body">
+          <layout class="QVBoxLayout" name="displayBodyLayout">
+           <property name="spacing">
+            <number>0</number>
+           </property>
+           <property name="leftMargin">
+            <number>48</number>
+           </property>
+           <property name="topMargin">
+            <number>16</number>
+           </property>
+           <property name="rightMargin">
+            <number>48</number>
+           </property>
+           <property name="bottomMargin">
+            <number>32</number>
+           </property>
+           <item>
+            <layout class="QHBoxLayout" name="rowResolution">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowResolution_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Window / output size</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowResolutionControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QComboBox" name="display_resolution">
+                 <property name="minimumSize">
+                  <size>
+                   <width>240</width>
+                   <height>40</height>
+                  </size>
+                 </property>
+                 <property name="maximumSize">
+                  <size>
+                   <width>240</width>
+                   <height>40</height>
+                  </size>
+                 </property>
+                 <property name="select" stdset="0">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Default</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_resolution_description">
+                 <property name="text">
+                  <string>Window / output size (does not change the game's internal render resolution). Auto matches your monitor.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="row_resolution_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowFullscreen">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowFullscreen_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Full screen</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowFullscreenControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QCheckBox" name="display_fullscreen">
+                 <property name="toggle" stdset="0">
+                  <bool>true</bool>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_fullscreen_description">
+                 <property name="text">
+                  <string>Off keeps the game in a window.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="row_fullscreen_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowPresent">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowPresent_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Present mode</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowPresentControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QComboBox" name="display_present">
+                 <property name="minimumSize">
+                  <size>
+                   <width>240</width>
+                   <height>40</height>
+                  </size>
+                 </property>
+                 <property name="maximumSize">
+                  <size>
+                   <width>240</width>
+                   <height>40</height>
+                  </size>
+                 </property>
+                 <property name="select" stdset="0">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Default</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_present_description">
+                 <property name="text">
+                  <string>Fifo waits for the display (no tearing). Mailbox shows the newest frame without tearing. Immediate shows frames at once and can tear.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="row_present_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowOverlay">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowOverlay_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Overlay</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowOverlayControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QComboBox" name="display_overlay">
+                 <property name="minimumSize">
+                  <size>
+                   <width>240</width>
+                   <height>40</height>
+                  </size>
+                 </property>
+                 <property name="maximumSize">
+                  <size>
+                   <width>240</width>
+                   <height>40</height>
+                  </size>
+                 </property>
+                 <property name="select" stdset="0">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Default</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_overlay_description">
+                 <property name="text">
+                  <string>Shows the performance panel from the start. In the game F2 shows or hides it, Shift+F2 shows its details.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="rowHdr_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowHdr">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowHdr_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Enable HDR10 output</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowHdrControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QCheckBox" name="display_hdr">
+                 <property name="text">
+                  <string />
+                 </property>
+                 <property name="toggle" stdset="0">
+                  <bool>true</bool>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="rowHdr_description">
+                 <property name="text">
+                  <string>Outputs HDR10 when your monitor and Windows HDR mode are enabled.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="rowHideCursor_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowHideCursor">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowHideCursor_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Auto-hide cursor</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowHideCursorControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QCheckBox" name="display_hide_cursor">
+                 <property name="text">
+                  <string />
+                 </property>
+                 <property name="toggle" stdset="0">
+                  <bool>true</bool>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="rowHideCursor_description">
+                 <property name="text">
+                  <string>Hides the mouse pointer over the game window.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="rowSkipNotice_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowSkipNotice">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowSkipNotice_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Skip startup notice screens</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowSkipNoticeControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QCheckBox" name="display_skip_notice">
+                 <property name="text">
+                  <string />
+                 </property>
+                 <property name="toggle" stdset="0">
+                  <bool>true</bool>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="rowSkipNotice_description">
+                 <property name="text">
+                  <string>Skips the opening health/notice splash screens at game boot.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <spacer name="displayBodySpacer">
+             <property name="orientation">
+              <enum>Qt::Vertical</enum>
+             </property>
+             <property name="sizeHint" stdset="0">
+              <size>
+               <width>20</width>
+               <height>0</height>
+              </size>
+             </property>
+            </spacer>
+           </item>
+          </layout>
+         </widget>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+     <widget class="QWidget" name="page_graphics">
+      <layout class="QVBoxLayout" name="graphicsPageLayout">
+       <property name="spacing">
+        <number>0</number>
+       </property>
+       <property name="leftMargin">
+        <number>0</number>
+       </property>
+       <property name="topMargin">
+        <number>0</number>
+       </property>
+       <property name="rightMargin">
+        <number>0</number>
+       </property>
+       <property name="bottomMargin">
+        <number>0</number>
+       </property>
+       <item>
+        <widget class="ArtBackground" name="graphics_banner" native="true">
+         <property name="minimumSize">
+          <size>
+           <width>0</width>
+           <height>200</height>
+          </size>
+         </property>
+         <property name="maximumSize">
+          <size>
+           <width>16777215</width>
+           <height>200</height>
+          </size>
+         </property>
+         <layout class="QVBoxLayout" name="graphicsBannerLayout">
+          <property name="spacing">
+           <number>12</number>
+          </property>
+          <property name="leftMargin">
+           <number>48</number>
+          </property>
+          <property name="topMargin">
+           <number>48</number>
+          </property>
+          <property name="rightMargin">
+           <number>48</number>
+          </property>
+          <property name="bottomMargin">
+           <number>0</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="graphics_eyebrow">
+            <property name="text">
+             <string>Settings</string>
+            </property>
+            <property name="textStyle" stdset="0">
+             <string notr="true">Label/Eyebrow</string>
+            </property>
+            <property name="tone" stdset="0">
+             <string notr="true">secondary</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="BrushHeading" name="graphics_title">
+            <property name="text">
+             <string>Graphics</string>
+            </property>
+            <property name="textStyle" stdset="0">
+             <string notr="true">Heading/Title</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer name="graphicsBannerSpacer">
+            <property name="orientation">
+             <enum>Qt::Vertical</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>20</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="QScrollArea" name="graphics_scroll">
+         <property name="frameShape">
+          <enum>QFrame::NoFrame</enum>
+         </property>
+         <property name="horizontalScrollBarPolicy">
+          <enum>Qt::ScrollBarAlwaysOff</enum>
+         </property>
+         <property name="widgetResizable">
+          <bool>true</bool>
+         </property>
+         <widget class="QWidget" name="graphics_body">
+          <layout class="QVBoxLayout" name="graphicsBodyLayout">
+           <property name="spacing">
+            <number>0</number>
+           </property>
+           <property name="leftMargin">
+            <number>48</number>
+           </property>
+           <property name="topMargin">
+            <number>16</number>
+           </property>
+           <property name="rightMargin">
+            <number>48</number>
+           </property>
+           <property name="bottomMargin">
+            <number>32</number>
+           </property>
+           <item>
+            <layout class="QHBoxLayout" name="rowTessellation">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowTessellation_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Tessellation</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowTessellationControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QCheckBox" name="graphics_tessellation">
+                 <property name="toggle" stdset="0">
+                  <bool>true</bool>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_tessellation_description">
+                 <property name="text">
+                  <string>Adds surface detail to terrain, water and fog. Turning it off breaks fog and water.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="row_tessellation_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowGpu">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowGpu_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Graphics card</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowGpuControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QComboBox" name="graphics_gpu">
+                 <property name="minimumSize">
+                  <size>
+                   <width>400</width>
+                   <height>40</height>
+                  </size>
+                 </property>
+                 <property name="maximumSize">
+                  <size>
+                   <width>400</width>
+                   <height>40</height>
+                  </size>
+                 </property>
+                 <property name="select" stdset="0">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Default</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_gpu_description">
+                 <property name="text">
+                  <string>The card the game runs on.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <spacer name="graphicsBodySpacer">
+             <property name="orientation">
+              <enum>Qt::Vertical</enum>
+             </property>
+             <property name="sizeHint" stdset="0">
+              <size>
+               <width>20</width>
+               <height>0</height>
+              </size>
+             </property>
+            </spacer>
+           </item>
+          </layout>
+         </widget>
+        </widget>
+       </item>
+      </layout>
+     </widget>
      <widget class="QWidget" name="page_shaders">
       <layout class="QVBoxLayout" name="shadersPageLayout">
        <property name="spacing">
@@ -967,7 +2138,7 @@
                  <item>
                   <widget class="QLabel" name="precompile_count">
                    <property name="text">
-                    <string notr="true"/>
+                    <string notr="true" />
                    </property>
                    <property name="textStyle" stdset="0">
                     <string notr="true">Mono/Path</string>
@@ -993,7 +2164,7 @@
                  <item>
                   <widget class="QLabel" name="precompile_eta">
                    <property name="text">
-                    <string notr="true"/>
+                    <string notr="true" />
                    </property>
                    <property name="textStyle" stdset="0">
                     <string notr="true">Mono/Path</string>
@@ -1008,7 +2179,7 @@
                <item>
                 <widget class="QLabel" name="precompile_status">
                  <property name="text">
-                  <string/>
+                  <string />
                  </property>
                  <property name="wordWrap">
                   <bool>true</bool>
@@ -1048,18 +2219,75 @@
              </property>
             </widget>
            </item>
-<item><layout class="QHBoxLayout" name="rowPrecompileOnStart"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowPrecompileOnStart_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Precompile on start</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="rowPrecompileOnStartControl"><property name="spacing"><number>8</number></property>
-<item><widget class="QCheckBox" name="precompile_on_start"><property name="toggle" stdset="0"><bool>true</bool></property></widget></item>
-<item><widget class="QLabel" name="row_precompile_on_start_description"><property name="text"><string>Shaders seen in earlier sessions are prepared in the background while the game loads. Off also stops recording new shaders for precompiling.</string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><widget class="QFrame" name="row_precompile_on_start_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
+           <item>
+            <layout class="QHBoxLayout" name="rowPrecompileOnStart">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowPrecompileOnStart_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Precompile on start</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowPrecompileOnStartControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QCheckBox" name="precompile_on_start">
+                 <property name="toggle" stdset="0">
+                  <bool>true</bool>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_precompile_on_start_description">
+                 <property name="text">
+                  <string>Shaders seen in earlier sessions are prepared in the background while the game loads. Off also stops recording new shaders for precompiling.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="row_precompile_on_start_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
            <item>
             <layout class="QHBoxLayout" name="rowThreads">
              <property name="spacing">
@@ -1452,30 +2680,214 @@
              </property>
             </widget>
            </item>
-<item><layout class="QHBoxLayout" name="rowGameFolder"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowGameFolder_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Game folder</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="rowGameFolderControl"><property name="spacing"><number>8</number></property>
-<item><layout class="QHBoxLayout" name="gameFolderLine"><property name="spacing"><number>8</number></property><item><widget class="QLabel" name="label_game_folder"><property name="sizePolicy"><sizepolicy hsizetype="Expanding" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy></property><property name="text"><string></string></property><property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property><property name="textStyle" stdset="0"><string notr="true">Mono/Path</string></property><property name="field" stdset="0"><bool>true</bool></property></widget></item><item><widget class="QPushButton" name="game_folder_button"><property name="text"><string>Change…</string></property><property name="kind" stdset="0"><string notr="true">secondary</string></property><property name="textStyle" stdset="0"><string notr="true">Label/Button</string></property></widget></item></layout></item>
-<item><widget class="QLabel" name="row_game_folder_description"><property name="text"><string>The folder that contains eboot.bin and sce_sys.</string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><widget class="QFrame" name="row_game_folder_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
-<item><layout class="QHBoxLayout" name="rowLogFolder"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowLogFolder_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Log folder</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="rowLogFolderControl"><property name="spacing"><number>8</number></property>
-<item><layout class="QHBoxLayout" name="logFolderLine"><property name="spacing"><number>8</number></property><item><widget class="QLabel" name="label_log_folder"><property name="sizePolicy"><sizepolicy hsizetype="Expanding" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy></property><property name="text"><string></string></property><property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property><property name="textStyle" stdset="0"><string notr="true">Mono/Path</string></property><property name="field" stdset="0"><bool>true</bool></property></widget></item><item><widget class="QPushButton" name="log_folder_button"><property name="text"><string>Open</string></property><property name="kind" stdset="0"><string notr="true">secondary</string></property><property name="textStyle" stdset="0"><string notr="true">Label/Button</string></property></widget></item></layout></item>
-<item><widget class="QLabel" name="row_log_folder_description"><property name="text"><string>A log is written here on every run (the last 10 are kept).</string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><widget class="QFrame" name="row_log_folder_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
+           <item>
+            <layout class="QHBoxLayout" name="rowGameFolder">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowGameFolder_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Game folder</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowGameFolderControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <layout class="QHBoxLayout" name="gameFolderLine">
+                 <property name="spacing">
+                  <number>8</number>
+                 </property>
+                 <item>
+                  <widget class="QLabel" name="label_game_folder">
+                   <property name="sizePolicy">
+                    <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
+                     <horstretch>1</horstretch>
+                     <verstretch>0</verstretch>
+                    </sizepolicy>
+                   </property>
+                   <property name="text">
+                    <string />
+                   </property>
+                   <property name="textInteractionFlags">
+                    <set>Qt::TextSelectableByMouse</set>
+                   </property>
+                   <property name="textStyle" stdset="0">
+                    <string notr="true">Mono/Path</string>
+                   </property>
+                   <property name="field" stdset="0">
+                    <bool>true</bool>
+                   </property>
+                  </widget>
+                 </item>
+                 <item>
+                  <widget class="QPushButton" name="game_folder_button">
+                   <property name="text">
+                    <string>Change…</string>
+                   </property>
+                   <property name="kind" stdset="0">
+                    <string notr="true">secondary</string>
+                   </property>
+                   <property name="textStyle" stdset="0">
+                    <string notr="true">Label/Button</string>
+                   </property>
+                  </widget>
+                 </item>
+                </layout>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_game_folder_description">
+                 <property name="text">
+                  <string>The folder that contains eboot.bin and sce_sys.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="row_game_folder_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowLogFolder">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowLogFolder_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Log folder</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowLogFolderControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <layout class="QHBoxLayout" name="logFolderLine">
+                 <property name="spacing">
+                  <number>8</number>
+                 </property>
+                 <item>
+                  <widget class="QLabel" name="label_log_folder">
+                   <property name="sizePolicy">
+                    <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
+                     <horstretch>1</horstretch>
+                     <verstretch>0</verstretch>
+                    </sizepolicy>
+                   </property>
+                   <property name="text">
+                    <string />
+                   </property>
+                   <property name="textInteractionFlags">
+                    <set>Qt::TextSelectableByMouse</set>
+                   </property>
+                   <property name="textStyle" stdset="0">
+                    <string notr="true">Mono/Path</string>
+                   </property>
+                   <property name="field" stdset="0">
+                    <bool>true</bool>
+                   </property>
+                  </widget>
+                 </item>
+                 <item>
+                  <widget class="QPushButton" name="log_folder_button">
+                   <property name="text">
+                    <string>Open</string>
+                   </property>
+                   <property name="kind" stdset="0">
+                    <string notr="true">secondary</string>
+                   </property>
+                   <property name="textStyle" stdset="0">
+                    <string notr="true">Label/Button</string>
+                   </property>
+                  </widget>
+                 </item>
+                </layout>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_log_folder_description">
+                 <property name="text">
+                  <string>A log is written here on every run (the last 10 are kept).</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="row_log_folder_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
            <item>
             <layout class="QHBoxLayout" name="rowEmulator">
              <property name="spacing">
@@ -1514,7 +2926,7 @@
                <item>
                 <widget class="QLabel" name="label_Interpreter">
                  <property name="text">
-                  <string notr="true"/>
+                  <string notr="true" />
                  </property>
                  <property name="textInteractionFlags">
                   <set>Qt::TextSelectableByMouse</set>
@@ -1592,7 +3004,7 @@
                <item>
                 <widget class="QLabel" name="label_settings_file">
                  <property name="text">
-                  <string notr="true"/>
+                  <string notr="true" />
                  </property>
                  <property name="textInteractionFlags">
                   <set>Qt::TextSelectableByMouse</set>
@@ -1625,22 +3037,107 @@
              </item>
             </layout>
            </item>
-<item><widget class="BrushHeading" name="advanced_section_support"><property name="text"><string>Support</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Heading/Section</string></property>
-<property name="spaced" stdset="0"><bool>true</bool></property></widget></item>
-<item><layout class="QHBoxLayout" name="rowBugReport"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowBugReport_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Bug report</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="rowBugReportControl"><property name="spacing"><number>8</number></property>
-<item><layout class="QHBoxLayout" name="bugReportButtons"><property name="spacing"><number>8</number></property>
-<item><widget class="QPushButton" name="bug_report_button"><property name="text"><string>Export bug report</string></property><property name="kind" stdset="0"><string notr="true">secondary</string></property><property name="textStyle" stdset="0"><string notr="true">Label/Button</string></property></widget></item>
-<item><spacer name="bugReportButtonsSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property></spacer></item></layout></item>
-<item><widget class="QLabel" name="row_bug_report_description"><property name="text"><string>Saves logs, settings and system info into one zip on this PC. Nothing is sent: you attach it to a GitHub issue yourself.</string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
+           <item>
+            <widget class="BrushHeading" name="advanced_section_support">
+             <property name="text">
+              <string>Support</string>
+             </property>
+             <property name="textStyle" stdset="0">
+              <string notr="true">Heading/Section</string>
+             </property>
+             <property name="spaced" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowBugReport">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowBugReport_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Bug report</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowBugReportControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <layout class="QHBoxLayout" name="bugReportButtons">
+                 <property name="spacing">
+                  <number>8</number>
+                 </property>
+                 <item>
+                  <widget class="QPushButton" name="bug_report_button">
+                   <property name="text">
+                    <string>Export bug report</string>
+                   </property>
+                   <property name="kind" stdset="0">
+                    <string notr="true">secondary</string>
+                   </property>
+                   <property name="textStyle" stdset="0">
+                    <string notr="true">Label/Button</string>
+                   </property>
+                  </widget>
+                 </item>
+                 <item>
+                  <spacer name="bugReportButtonsSpacer">
+                   <property name="orientation">
+                    <enum>Qt::Horizontal</enum>
+                   </property>
+                   <property name="sizeHint" stdset="0">
+                    <size>
+                     <width>40</width>
+                     <height>20</height>
+                    </size>
+                   </property>
+                  </spacer>
+                 </item>
+                </layout>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_bug_report_description">
+                 <property name="text">
+                  <string>Saves logs, settings and system info into one zip on this PC. Nothing is sent: you attach it to a GitHub issue yourself.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
            <item>
             <widget class="QWidget" name="updates_section" native="true">
              <layout class="QVBoxLayout" name="updatesSectionLayout">
@@ -1710,7 +3207,7 @@
                   <item>
                    <widget class="QLabel" name="check_updates_link">
                     <property name="text">
-                     <string>&lt;a href=&quot;check&quot;&gt;Check for updates&lt;/a&gt;</string>
+                     <string>&lt;a href="check"&gt;Check for updates&lt;/a&gt;</string>
                     </property>
                     <property name="textFormat">
                      <enum>Qt::RichText</enum>
@@ -1721,19 +3218,9 @@
                    </widget>
                   </item>
                   <item>
-                   <widget class="QCheckBox" name="check_updates_on_startup">
-                    <property name="text">
-                     <string>Check for updates on startup</string>
-                    </property>
-                    <property name="textStyle" stdset="0">
-                     <string notr="true">Body/Default</string>
-                    </property>
-                   </widget>
-                  </item>
-                  <item>
                    <widget class="QLabel" name="row_updates_description">
                     <property name="text">
-                     <string>Looks for a newer KytyPS5 release on GitHub.</string>
+                     <string>Looks for a newer KytyPS5-Yotei release on GitHub (damalama487-ops/KytyPS5-Yotei).</string>
                     </property>
                     <property name="wordWrap">
                      <bool>true</bool>
@@ -1817,7 +3304,7 @@
                <item>
                 <widget class="QLabel" name="row_version_description">
                  <property name="text">
-                  <string notr="true">by Erlou</string>
+                  <string notr="true">by damaLama487</string>
                  </property>
                  <property name="textStyle" stdset="0">
                   <string notr="true">Body/Description</string>
@@ -1878,7 +3365,32 @@
                </property>
               </widget>
              </item>
-<item><widget class="QPushButton" name="source_code_button"><property name="text"><string>Source code</string></property><property name="kind" stdset="0"><string notr="true">secondary</string></property><property name="textStyle" stdset="0"><string notr="true">Label/Button</string></property></widget></item><item><spacer name="licenceSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property></spacer></item>
+             <item>
+              <widget class="QPushButton" name="source_code_button">
+               <property name="text">
+                <string>Source code</string>
+               </property>
+               <property name="kind" stdset="0">
+                <string notr="true">secondary</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Label/Button</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <spacer name="licenceSpacer">
+               <property name="orientation">
+                <enum>Qt::Horizontal</enum>
+               </property>
+               <property name="sizeHint" stdset="0">
+                <size>
+                 <width>40</width>
+                 <height>20</height>
+                </size>
+               </property>
+              </spacer>
+             </item>
             </layout>
            </item>
            <item>
@@ -1921,7 +3433,7 @@
              <item>
               <widget class="QLabel" name="credits_text">
                <property name="text">
-                <string notr="true">Based on Kyty (InoriRus) and KytyPS5; parts based on chenxiao07's fork</string>
+                <string notr="true">KytyPS5 Yōtei fork by damaLama487 — based on KytyPS5-Erlou (Erlou93), KytyPS5, and Kyty (InoriRus); GPL-2.0</string>
                </property>
                <property name="wordWrap">
                 <bool>true</bool>
@@ -1955,108 +3467,1148 @@
        </item>
       </layout>
      </widget>
-<widget class="QWidget" name="page_mods"><layout class="QVBoxLayout" name="modsPageLayout"><property name="spacing"><number>0</number></property><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
-<item><widget class="ArtBackground" name="mods_banner" native="true"><property name="minimumSize"><size><width>0</width><height>200</height></size></property>
-<property name="maximumSize"><size><width>16777215</width><height>200</height></size></property>
-<layout class="QVBoxLayout" name="modsBannerLayout"><property name="spacing"><number>12</number></property><property name="leftMargin"><number>48</number></property><property name="topMargin"><number>48</number></property><property name="rightMargin"><number>48</number></property><property name="bottomMargin"><number>0</number></property>
-<item><widget class="QLabel" name="mods_eyebrow"><property name="text"><string>Game</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Label/Eyebrow</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
-<item><widget class="BrushHeading" name="mods_title"><property name="text"><string>Mods</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Heading/Title</string></property>
-</widget></item>
-<item><spacer name="modsBannerSpacer"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>0</height></size></property></spacer></item>
-</layout></widget></item>
-<item><widget class="QScrollArea" name="mods_scroll"><property name="frameShape"><enum>QFrame::NoFrame</enum></property><property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarAlwaysOff</enum></property><property name="widgetResizable"><bool>true</bool></property>
-<widget class="QWidget" name="mods_body"><layout class="QVBoxLayout" name="modsBodyLayout"><property name="spacing"><number>0</number></property><property name="leftMargin"><number>48</number></property><property name="topMargin"><number>16</number></property><property name="rightMargin"><number>48</number></property><property name="bottomMargin"><number>32</number></property>
-<item><widget class="QLabel" name="mods_intro"><property name="text"><string>Game patches that trade a little picture quality for speed. Each one shows the frame-rate gain we measured on our test route. Changes apply on the next Play.</string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="modsRows"><property name="spacing"><number>0</number></property></layout></item>
-<item><spacer name="modsBodySpacer"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>0</height></size></property></spacer></item>
-</layout></widget></widget></item>
-</layout></widget>
-<widget class="QWidget" name="page_first_start"><layout class="QVBoxLayout" name="firstStartPageLayout"><property name="spacing"><number>0</number></property><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
-<item><widget class="ArtBackground" name="first_start_art" native="true">
-<layout class="QVBoxLayout" name="firstStartContentLayout"><property name="spacing"><number>12</number></property><property name="leftMargin"><number>48</number></property><property name="topMargin"><number>48</number></property><property name="rightMargin"><number>48</number></property><property name="bottomMargin"><number>32</number></property>
-<item><widget class="QLabel" name="first_start_eyebrow"><property name="sizePolicy"><sizepolicy hsizetype="Preferred" vsizetype="Maximum"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property><property name="text"><string>First start</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Label/Eyebrow</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
-<item><widget class="BrushHeading" name="first_start_title"><property name="sizePolicy"><sizepolicy hsizetype="Preferred" vsizetype="Maximum"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property><property name="text"><string>Select your game</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Heading/Title</string></property>
-</widget></item>
-<item><widget class="QLabel" name="first_start_lead"><property name="sizePolicy"><sizepolicy hsizetype="Preferred" vsizetype="Maximum"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property><property name="minimumSize"><size><width>0</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>520</width><height>16777215</height></size></property><property name="text"><string>The launcher needs the folder with your game's files. It only reads them; nothing is changed or uploaded.</string></property><property name="wordWrap"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Lead</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
-<item><spacer name="firstStartGap"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeType"><enum>QSizePolicy::Fixed</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>12</height></size></property></spacer></item>
-<item><layout class="QHBoxLayout" name="firstStartCards"><property name="spacing"><number>24</number></property>
-<item alignment="Qt::AlignTop"><widget class="QFrame" name="card_game_folder"><property name="minimumSize"><size><width>540</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>540</width><height>16777215</height></size></property><property name="card" stdset="0"><bool>true</bool></property>
-<layout class="QVBoxLayout" name="card_game_folderLayout"><property name="spacing"><number>16</number></property><property name="leftMargin"><number>24</number></property><property name="topMargin"><number>24</number></property><property name="rightMargin"><number>24</number></property><property name="bottomMargin"><number>24</number></property>
-<item><widget class="BrushHeading" name="card_game_folder_title"><property name="text"><string>Game folder</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Heading/Section</string></property>
-</widget></item><item><layout class="QHBoxLayout" name="first_folder_checkRow"><property name="spacing"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="StatusIcon" name="first_folder_check_status" native="true"/></item>
-<item><layout class="QVBoxLayout" name="first_folder_checkText"><property name="spacing"><number>2</number></property>
-<item><widget class="QLabel" name="first_folder_check"><property name="text"><string>—</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property>
-</widget></item>
-<item><widget class="QLabel" name="first_folder_check_description"><property name="text"><string></string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><widget class="QLabel" name="first_folder_path"><property name="text"><string>No folder selected</string></property><property name="field" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Mono/Path</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
-<item alignment="Qt::AlignLeft"><widget class="ArtButton" name="first_folder_button"><property name="minimumSize"><size><width>0</width><height>40</height></size></property>
-<property name="maximumSize"><size><width>16777215</width><height>40</height></size></property><property name="toolTip"><string>Pick the folder of your game (or a folder with several games).</string></property><property name="text"><string>Choose game folder</string></property><property name="textStyle" stdset="0"><string notr="true">Label/Button</string></property></widget></item></layout></widget></item>
-<item alignment="Qt::AlignTop"><widget class="QFrame" name="card_system"><property name="minimumSize"><size><width>372</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>372</width><height>16777215</height></size></property><property name="card" stdset="0"><bool>true</bool></property>
-<layout class="QVBoxLayout" name="card_systemLayout"><property name="spacing"><number>16</number></property><property name="leftMargin"><number>24</number></property><property name="topMargin"><number>24</number></property><property name="rightMargin"><number>24</number></property><property name="bottomMargin"><number>24</number></property>
-<item><widget class="BrushHeading" name="card_system_title"><property name="text"><string>System</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Heading/Section</string></property>
-</widget></item>
-<item><widget class="QWidget" name="system_emulator_row"><layout class="QHBoxLayout" name="system_emulatorRow"><property name="spacing"><number>12</number></property><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
-<item alignment="Qt::AlignTop"><widget class="StatusIcon" name="system_emulator_status" native="true"/></item>
-<item><layout class="QVBoxLayout" name="system_emulatorText"><property name="spacing"><number>2</number></property>
-<item><widget class="QLabel" name="system_emulator"><property name="text"><string>Emulator not found</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property>
-</widget></item>
-<item><widget class="QLabel" name="system_emulator_description"><property name="text"><string></string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></widget></item>
-<item><layout class="QHBoxLayout" name="system_gpuRow"><property name="spacing"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="StatusIcon" name="system_gpu_status" native="true"/></item>
-<item><layout class="QVBoxLayout" name="system_gpuText"><property name="spacing"><number>2</number></property>
-<item><widget class="QLabel" name="system_gpu"><property name="text"><string>—</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property>
-</widget></item>
-<item><widget class="QLabel" name="system_gpu_description"><property name="text"><string></string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item>
-<item><layout class="QHBoxLayout" name="system_ramRow"><property name="spacing"><number>12</number></property>
-<item alignment="Qt::AlignTop"><widget class="StatusIcon" name="system_ram_status" native="true"/></item>
-<item><layout class="QVBoxLayout" name="system_ramText"><property name="spacing"><number>2</number></property>
-<item><widget class="QLabel" name="system_ram"><property name="text"><string>—</string></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property>
-</widget></item>
-<item><widget class="QLabel" name="system_ram_description"><property name="text"><string></string></property>
-<property name="wordWrap"><bool>true</bool></property>
-<property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-<property name="tone" stdset="0"><string notr="true">secondary</string></property>
-</widget></item>
-</layout></item></layout></item></layout></widget></item>
-<item><spacer name="firstStartCardsSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property></spacer></item>
-</layout></item>
-<item><spacer name="firstStartSpacer"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>40</height></size></property></spacer></item>
-</layout></widget></item>
-</layout></widget>
+     <widget class="QWidget" name="page_mods">
+      <layout class="QVBoxLayout" name="modsPageLayout">
+       <property name="spacing">
+        <number>0</number>
+       </property>
+       <property name="leftMargin">
+        <number>0</number>
+       </property>
+       <property name="topMargin">
+        <number>0</number>
+       </property>
+       <property name="rightMargin">
+        <number>0</number>
+       </property>
+       <property name="bottomMargin">
+        <number>0</number>
+       </property>
+       <item>
+        <widget class="ArtBackground" name="mods_banner" native="true">
+         <property name="minimumSize">
+          <size>
+           <width>0</width>
+           <height>200</height>
+          </size>
+         </property>
+         <property name="maximumSize">
+          <size>
+           <width>16777215</width>
+           <height>200</height>
+          </size>
+         </property>
+         <layout class="QVBoxLayout" name="modsBannerLayout">
+          <property name="spacing">
+           <number>12</number>
+          </property>
+          <property name="leftMargin">
+           <number>48</number>
+          </property>
+          <property name="topMargin">
+           <number>48</number>
+          </property>
+          <property name="rightMargin">
+           <number>48</number>
+          </property>
+          <property name="bottomMargin">
+           <number>0</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="mods_eyebrow">
+            <property name="text">
+             <string>Game</string>
+            </property>
+            <property name="textStyle" stdset="0">
+             <string notr="true">Label/Eyebrow</string>
+            </property>
+            <property name="tone" stdset="0">
+             <string notr="true">secondary</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="BrushHeading" name="mods_title">
+            <property name="text">
+             <string>Mods</string>
+            </property>
+            <property name="textStyle" stdset="0">
+             <string notr="true">Heading/Title</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer name="modsBannerSpacer">
+            <property name="orientation">
+             <enum>Qt::Vertical</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>20</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="QScrollArea" name="mods_scroll">
+         <property name="frameShape">
+          <enum>QFrame::NoFrame</enum>
+         </property>
+         <property name="horizontalScrollBarPolicy">
+          <enum>Qt::ScrollBarAlwaysOff</enum>
+         </property>
+         <property name="widgetResizable">
+          <bool>true</bool>
+         </property>
+         <widget class="QWidget" name="mods_body">
+          <layout class="QVBoxLayout" name="modsBodyLayout">
+           <property name="spacing">
+            <number>0</number>
+           </property>
+           <property name="leftMargin">
+            <number>48</number>
+           </property>
+           <property name="topMargin">
+            <number>16</number>
+           </property>
+           <property name="rightMargin">
+            <number>48</number>
+           </property>
+           <property name="bottomMargin">
+            <number>32</number>
+           </property>
+           <item>
+            <widget class="QLabel" name="mods_intro">
+             <property name="text">
+              <string>Game patches that trade a little picture quality for speed. Each one shows the frame-rate gain we measured on our test route. Changes apply on the next Play.</string>
+             </property>
+             <property name="wordWrap">
+              <bool>true</bool>
+             </property>
+             <property name="textStyle" stdset="0">
+              <string notr="true">Body/Description</string>
+             </property>
+             <property name="tone" stdset="0">
+              <string notr="true">secondary</string>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QVBoxLayout" name="modsRows">
+             <property name="spacing">
+              <number>0</number>
+             </property>
+            </layout>
+           </item>
+           <item>
+            <spacer name="modsBodySpacer">
+             <property name="orientation">
+              <enum>Qt::Vertical</enum>
+             </property>
+             <property name="sizeHint" stdset="0">
+              <size>
+               <width>20</width>
+               <height>0</height>
+              </size>
+             </property>
+            </spacer>
+           </item>
+          </layout>
+         </widget>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+     <widget class="QWidget" name="page_first_start">
+      <layout class="QVBoxLayout" name="firstStartPageLayout">
+       <property name="spacing">
+        <number>0</number>
+       </property>
+       <property name="leftMargin">
+        <number>0</number>
+       </property>
+       <property name="topMargin">
+        <number>0</number>
+       </property>
+       <property name="rightMargin">
+        <number>0</number>
+       </property>
+       <property name="bottomMargin">
+        <number>0</number>
+       </property>
+       <item>
+        <widget class="ArtBackground" name="first_start_art" native="true">
+         <layout class="QVBoxLayout" name="firstStartContentLayout">
+          <property name="spacing">
+           <number>12</number>
+          </property>
+          <property name="leftMargin">
+           <number>48</number>
+          </property>
+          <property name="topMargin">
+           <number>48</number>
+          </property>
+          <property name="rightMargin">
+           <number>48</number>
+          </property>
+          <property name="bottomMargin">
+           <number>32</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="first_start_eyebrow">
+            <property name="sizePolicy">
+             <sizepolicy hsizetype="Preferred" vsizetype="Maximum">
+              <horstretch>0</horstretch>
+              <verstretch>0</verstretch>
+             </sizepolicy>
+            </property>
+            <property name="text">
+             <string>First start</string>
+            </property>
+            <property name="textStyle" stdset="0">
+             <string notr="true">Label/Eyebrow</string>
+            </property>
+            <property name="tone" stdset="0">
+             <string notr="true">secondary</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="BrushHeading" name="first_start_title">
+            <property name="sizePolicy">
+             <sizepolicy hsizetype="Preferred" vsizetype="Maximum">
+              <horstretch>0</horstretch>
+              <verstretch>0</verstretch>
+             </sizepolicy>
+            </property>
+            <property name="text">
+             <string>Select your game</string>
+            </property>
+            <property name="textStyle" stdset="0">
+             <string notr="true">Heading/Title</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="first_start_lead">
+            <property name="sizePolicy">
+             <sizepolicy hsizetype="Preferred" vsizetype="Maximum">
+              <horstretch>0</horstretch>
+              <verstretch>0</verstretch>
+             </sizepolicy>
+            </property>
+            <property name="minimumSize">
+             <size>
+              <width>0</width>
+              <height>0</height>
+             </size>
+            </property>
+            <property name="maximumSize">
+             <size>
+              <width>520</width>
+              <height>16777215</height>
+             </size>
+            </property>
+            <property name="text">
+             <string>The launcher needs the folder with your game's files. It only reads them; nothing is changed or uploaded.</string>
+            </property>
+            <property name="wordWrap">
+             <bool>true</bool>
+            </property>
+            <property name="textStyle" stdset="0">
+             <string notr="true">Body/Lead</string>
+            </property>
+            <property name="tone" stdset="0">
+             <string notr="true">secondary</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer name="firstStartGap">
+            <property name="orientation">
+             <enum>Qt::Vertical</enum>
+            </property>
+            <property name="sizeType">
+             <enum>QSizePolicy::Fixed</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>20</width>
+              <height>12</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+          <item>
+           <layout class="QHBoxLayout" name="firstStartCards">
+            <property name="spacing">
+             <number>24</number>
+            </property>
+            <item alignment="Qt::AlignTop">
+             <widget class="QFrame" name="card_game_folder">
+              <property name="minimumSize">
+               <size>
+                <width>540</width>
+                <height>0</height>
+               </size>
+              </property>
+              <property name="maximumSize">
+               <size>
+                <width>540</width>
+                <height>16777215</height>
+               </size>
+              </property>
+              <property name="card" stdset="0">
+               <bool>true</bool>
+              </property>
+              <layout class="QVBoxLayout" name="card_game_folderLayout">
+               <property name="spacing">
+                <number>16</number>
+               </property>
+               <property name="leftMargin">
+                <number>24</number>
+               </property>
+               <property name="topMargin">
+                <number>24</number>
+               </property>
+               <property name="rightMargin">
+                <number>24</number>
+               </property>
+               <property name="bottomMargin">
+                <number>24</number>
+               </property>
+               <item>
+                <widget class="BrushHeading" name="card_game_folder_title">
+                 <property name="text">
+                  <string>Game folder</string>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Heading/Section</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <layout class="QHBoxLayout" name="first_folder_checkRow">
+                 <property name="spacing">
+                  <number>12</number>
+                 </property>
+                 <item alignment="Qt::AlignTop">
+                  <widget class="StatusIcon" name="first_folder_check_status" native="true" />
+                 </item>
+                 <item>
+                  <layout class="QVBoxLayout" name="first_folder_checkText">
+                   <property name="spacing">
+                    <number>2</number>
+                   </property>
+                   <item>
+                    <widget class="QLabel" name="first_folder_check">
+                     <property name="text">
+                      <string>—</string>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Default</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item>
+                    <widget class="QLabel" name="first_folder_check_description">
+                     <property name="text">
+                      <string />
+                     </property>
+                     <property name="wordWrap">
+                      <bool>true</bool>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Description</string>
+                     </property>
+                     <property name="tone" stdset="0">
+                      <string notr="true">secondary</string>
+                     </property>
+                    </widget>
+                   </item>
+                  </layout>
+                 </item>
+                </layout>
+               </item>
+               <item>
+                <widget class="QLabel" name="first_folder_path">
+                 <property name="text">
+                  <string>No folder selected</string>
+                 </property>
+                 <property name="field" stdset="0">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Mono/Path</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+               <item alignment="Qt::AlignLeft">
+                <widget class="ArtButton" name="first_folder_button">
+                 <property name="minimumSize">
+                  <size>
+                   <width>0</width>
+                   <height>40</height>
+                  </size>
+                 </property>
+                 <property name="maximumSize">
+                  <size>
+                   <width>16777215</width>
+                   <height>40</height>
+                  </size>
+                 </property>
+                 <property name="toolTip">
+                  <string>Pick the folder of your game (or a folder with several games).</string>
+                 </property>
+                 <property name="text">
+                  <string>Choose game folder</string>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Label/Button</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </widget>
+            </item>
+            <item alignment="Qt::AlignTop">
+             <widget class="QFrame" name="card_system">
+              <property name="minimumSize">
+               <size>
+                <width>372</width>
+                <height>0</height>
+               </size>
+              </property>
+              <property name="maximumSize">
+               <size>
+                <width>372</width>
+                <height>16777215</height>
+               </size>
+              </property>
+              <property name="card" stdset="0">
+               <bool>true</bool>
+              </property>
+              <layout class="QVBoxLayout" name="card_systemLayout">
+               <property name="spacing">
+                <number>16</number>
+               </property>
+               <property name="leftMargin">
+                <number>24</number>
+               </property>
+               <property name="topMargin">
+                <number>24</number>
+               </property>
+               <property name="rightMargin">
+                <number>24</number>
+               </property>
+               <property name="bottomMargin">
+                <number>24</number>
+               </property>
+               <item>
+                <widget class="BrushHeading" name="card_system_title">
+                 <property name="text">
+                  <string>System</string>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Heading/Section</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QWidget" name="system_emulator_row">
+                 <layout class="QHBoxLayout" name="system_emulatorRow">
+                  <property name="spacing">
+                   <number>12</number>
+                  </property>
+                  <property name="leftMargin">
+                   <number>0</number>
+                  </property>
+                  <property name="topMargin">
+                   <number>0</number>
+                  </property>
+                  <property name="rightMargin">
+                   <number>0</number>
+                  </property>
+                  <property name="bottomMargin">
+                   <number>0</number>
+                  </property>
+                  <item alignment="Qt::AlignTop">
+                   <widget class="StatusIcon" name="system_emulator_status" native="true" />
+                  </item>
+                  <item>
+                   <layout class="QVBoxLayout" name="system_emulatorText">
+                    <property name="spacing">
+                     <number>2</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="system_emulator">
+                      <property name="text">
+                       <string>Emulator not found</string>
+                      </property>
+                      <property name="textStyle" stdset="0">
+                       <string notr="true">Body/Default</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="system_emulator_description">
+                      <property name="text">
+                       <string />
+                      </property>
+                      <property name="wordWrap">
+                       <bool>true</bool>
+                      </property>
+                      <property name="textStyle" stdset="0">
+                       <string notr="true">Body/Description</string>
+                      </property>
+                      <property name="tone" stdset="0">
+                       <string notr="true">secondary</string>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                 </layout>
+                </widget>
+               </item>
+               <item>
+                <layout class="QHBoxLayout" name="system_gpuRow">
+                 <property name="spacing">
+                  <number>12</number>
+                 </property>
+                 <item alignment="Qt::AlignTop">
+                  <widget class="StatusIcon" name="system_gpu_status" native="true" />
+                 </item>
+                 <item>
+                  <layout class="QVBoxLayout" name="system_gpuText">
+                   <property name="spacing">
+                    <number>2</number>
+                   </property>
+                   <item>
+                    <widget class="QLabel" name="system_gpu">
+                     <property name="text">
+                      <string>—</string>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Default</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item>
+                    <widget class="QLabel" name="system_gpu_description">
+                     <property name="text">
+                      <string />
+                     </property>
+                     <property name="wordWrap">
+                      <bool>true</bool>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Description</string>
+                     </property>
+                     <property name="tone" stdset="0">
+                      <string notr="true">secondary</string>
+                     </property>
+                    </widget>
+                   </item>
+                  </layout>
+                 </item>
+                </layout>
+               </item>
+               <item>
+                <layout class="QHBoxLayout" name="system_ramRow">
+                 <property name="spacing">
+                  <number>12</number>
+                 </property>
+                 <item alignment="Qt::AlignTop">
+                  <widget class="StatusIcon" name="system_ram_status" native="true" />
+                 </item>
+                 <item>
+                  <layout class="QVBoxLayout" name="system_ramText">
+                   <property name="spacing">
+                    <number>2</number>
+                   </property>
+                   <item>
+                    <widget class="QLabel" name="system_ram">
+                     <property name="text">
+                      <string>—</string>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Default</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item>
+                    <widget class="QLabel" name="system_ram_description">
+                     <property name="text">
+                      <string />
+                     </property>
+                     <property name="wordWrap">
+                      <bool>true</bool>
+                     </property>
+                     <property name="textStyle" stdset="0">
+                      <string notr="true">Body/Description</string>
+                     </property>
+                     <property name="tone" stdset="0">
+                      <string notr="true">secondary</string>
+                     </property>
+                    </widget>
+                   </item>
+                  </layout>
+                 </item>
+                </layout>
+               </item>
+              </layout>
+             </widget>
+            </item>
+            <item>
+             <spacer name="firstStartCardsSpacer">
+              <property name="orientation">
+               <enum>Qt::Horizontal</enum>
+              </property>
+              <property name="sizeHint" stdset="0">
+               <size>
+                <width>40</width>
+                <height>20</height>
+               </size>
+              </property>
+             </spacer>
+            </item>
+           </layout>
+          </item>
+          <item>
+           <spacer name="firstStartSpacer">
+            <property name="orientation">
+             <enum>Qt::Vertical</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>20</width>
+              <height>40</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+     <widget class="QWidget" name="page_controls">
+      <layout class="QVBoxLayout" name="controlsPageLayout">
+       <property name="spacing">
+        <number>0</number>
+       </property>
+       <property name="leftMargin">
+        <number>0</number>
+       </property>
+       <property name="topMargin">
+        <number>0</number>
+       </property>
+       <property name="rightMargin">
+        <number>0</number>
+       </property>
+       <property name="bottomMargin">
+        <number>0</number>
+       </property>
+       <item>
+        <widget class="ArtBackground" name="controls_banner" native="true">
+         <property name="minimumSize">
+          <size>
+           <width>0</width>
+           <height>200</height>
+          </size>
+         </property>
+         <property name="maximumSize">
+          <size>
+           <width>16777215</width>
+           <height>200</height>
+          </size>
+         </property>
+         <layout class="QVBoxLayout" name="controlsBannerLayout">
+          <property name="spacing">
+           <number>12</number>
+          </property>
+          <property name="leftMargin">
+           <number>48</number>
+          </property>
+          <property name="topMargin">
+           <number>48</number>
+          </property>
+          <property name="rightMargin">
+           <number>48</number>
+          </property>
+          <property name="bottomMargin">
+           <number>0</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="controls_eyebrow">
+            <property name="text">
+             <string>Settings</string>
+            </property>
+            <property name="textStyle" stdset="0">
+             <string notr="true">Label/Eyebrow</string>
+            </property>
+            <property name="tone" stdset="0">
+             <string notr="true">secondary</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="BrushHeading" name="controls_title">
+            <property name="text">
+             <string>Controls</string>
+            </property>
+            <property name="textStyle" stdset="0">
+             <string notr="true">Heading/Title</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer name="controlsBannerSpacer">
+            <property name="orientation">
+             <enum>Qt::Vertical</enum>
+            </property>
+            <property name="sizeHint" stdset="0">
+             <size>
+              <width>20</width>
+              <height>0</height>
+             </size>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="QScrollArea" name="controls_scroll">
+         <property name="frameShape">
+          <enum>QFrame::NoFrame</enum>
+         </property>
+         <property name="horizontalScrollBarPolicy">
+          <enum>Qt::ScrollBarAlwaysOff</enum>
+         </property>
+         <property name="widgetResizable">
+          <bool>true</bool>
+         </property>
+         <widget class="QWidget" name="controls_body">
+          <layout class="QVBoxLayout" name="controlsBodyLayout">
+           <property name="spacing">
+            <number>0</number>
+           </property>
+           <property name="leftMargin">
+            <number>48</number>
+           </property>
+           <property name="topMargin">
+            <number>16</number>
+           </property>
+           <property name="rightMargin">
+            <number>48</number>
+           </property>
+           <property name="bottomMargin">
+            <number>32</number>
+           </property>
+           <item>
+            <layout class="QHBoxLayout" name="rowVibration">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowVibration_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Vibration intensity</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowVibrationControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <layout class="QHBoxLayout" name="rowVibrationSliderRow">
+                 <property name="spacing">
+                  <number>12</number>
+                 </property>
+                 <item>
+                  <widget class="QSlider" name="controls_vibration">
+                   <property name="minimum">
+                    <number>0</number>
+                   </property>
+                   <property name="maximum">
+                    <number>100</number>
+                   </property>
+                   <property name="singleStep">
+                    <number>5</number>
+                   </property>
+                   <property name="pageStep">
+                    <number>10</number>
+                   </property>
+                   <property name="orientation">
+                    <enum>Qt::Horizontal</enum>
+                   </property>
+                  </widget>
+                 </item>
+                 <item>
+                  <widget class="QLabel" name="controls_vibration_value">
+                   <property name="minimumSize">
+                    <size>
+                     <width>56</width>
+                     <height>0</height>
+                    </size>
+                   </property>
+                   <property name="text">
+                    <string>100%</string>
+                   </property>
+                   <property name="textStyle" stdset="0">
+                    <string notr="true">Mono/Value</string>
+                   </property>
+                  </widget>
+                 </item>
+                </layout>
+               </item>
+               <item>
+                <widget class="QLabel" name="rowVibration_description">
+                 <property name="text">
+                  <string>Scales rumble intensity for both DualSense and Xbox/SDL controllers (0–100%, saved as controller_vibration_intensity).</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="rowVibration_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowSpeaker">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowSpeaker_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Controller speaker volume</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowSpeakerControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <layout class="QHBoxLayout" name="rowSpeakerSliderRow">
+                 <property name="spacing">
+                  <number>12</number>
+                 </property>
+                 <item>
+                  <widget class="QSlider" name="controls_speaker_volume">
+                   <property name="minimum">
+                    <number>0</number>
+                   </property>
+                   <property name="maximum">
+                    <number>100</number>
+                   </property>
+                   <property name="singleStep">
+                    <number>5</number>
+                   </property>
+                   <property name="pageStep">
+                    <number>10</number>
+                   </property>
+                   <property name="orientation">
+                    <enum>Qt::Horizontal</enum>
+                   </property>
+                  </widget>
+                 </item>
+                 <item>
+                  <widget class="QLabel" name="controls_speaker_volume_value">
+                   <property name="minimumSize">
+                    <size>
+                     <width>56</width>
+                     <height>0</height>
+                    </size>
+                   </property>
+                   <property name="text">
+                    <string>100%</string>
+                   </property>
+                   <property name="textStyle" stdset="0">
+                    <string notr="true">Mono/Value</string>
+                   </property>
+                  </widget>
+                 </item>
+                </layout>
+               </item>
+               <item>
+                <widget class="QLabel" name="rowSpeaker_description">
+                 <property name="text">
+                  <string>Scales DualSense built-in speaker volume (0–100%, saved as controller_speaker_volume).</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="rowSpeaker_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowLightbar">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowLightbar_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Lightbar color</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowLightbarControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QLineEdit" name="controls_lightbar_color">
+                 <property name="placeholderText">
+                  <string>#1E90FF (empty = default)</string>
+                 </property>
+                 <property name="maximumSize">
+                  <size>
+                   <width>280</width>
+                   <height>16777215</height>
+                  </size>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="rowLightbar_description">
+                 <property name="text">
+                  <string>Optional DualSense lightbar hex color (#RRGGBB). Leave empty for game default.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="rowLightbar_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowMic">
+             <property name="spacing">
+              <number>24</number>
+             </property>
+             <property name="topMargin">
+              <number>12</number>
+             </property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="rowMic_label">
+               <property name="minimumSize">
+                <size>
+                 <width>280</width>
+                 <height>0</height>
+                </size>
+               </property>
+               <property name="maximumSize">
+                <size>
+                 <width>280</width>
+                 <height>16777215</height>
+                </size>
+               </property>
+               <property name="text">
+                <string>Audio input (microphone)</string>
+               </property>
+               <property name="textStyle" stdset="0">
+                <string notr="true">Body/Strong</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowMicControl">
+               <property name="spacing">
+                <number>8</number>
+               </property>
+               <item>
+                <widget class="QLineEdit" name="controls_mic_device">
+                 <property name="placeholderText">
+                  <string>Default system microphone</string>
+                 </property>
+                 <property name="maximumSize">
+                  <size>
+                   <width>280</width>
+                   <height>16777215</height>
+                  </size>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QLabel" name="rowMic_description">
+                 <property name="text">
+                  <string>Optional microphone device name passed via --mic.</string>
+                 </property>
+                 <property name="wordWrap">
+                  <bool>true</bool>
+                 </property>
+                 <property name="textStyle" stdset="0">
+                  <string notr="true">Body/Description</string>
+                 </property>
+                 <property name="tone" stdset="0">
+                  <string notr="true">secondary</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="rowMappings_divider">
+             <property name="divider" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="BrushHeading" name="controls_section_bindings">
+             <property name="text">
+              <string>Button &amp; Key Bindings</string>
+             </property>
+             <property name="textStyle" stdset="0">
+              <string notr="true">Heading/Section</string>
+             </property>
+             <property name="spaced" stdset="0">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QWidget" name="controls_mapping_host">
+             <layout class="QVBoxLayout" name="controlsMappingHostLayout">
+              <property name="leftMargin">
+               <number>0</number>
+              </property>
+              <property name="rightMargin">
+               <number>0</number>
+              </property>
+              <property name="bottomMargin">
+               <number>0</number>
+              </property>
+              <property name="topMargin">
+               <number>12</number>
+              </property>
+             </layout>
+            </widget>
+           </item>
+          </layout>
+         </widget>
+        </widget>
+       </item>
+      </layout>
+     </widget>
     </widget>
    </item>
   </layout>
@@ -2102,6 +4654,6 @@
    <container>0</container>
   </customwidget>
  </customwidgets>
- <resources/>
- <connections/>
+ <resources />
+ <connections />
 </ui>

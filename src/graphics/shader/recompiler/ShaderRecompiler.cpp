@@ -1,9 +1,12 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include <set>
+#include <spirv-tools/libspirv.hpp>
+#include <spirv-tools/optimizer.hpp>
 #include "graphics/shader/recompiler/Tessellation.h"
 
 #include "common/assert.h"
 #include "common/envRead.h"
+#include "common/pipelineCacheDir.h"
 #include "common/logging/log.h"
 #include "common/startupTrace.h"
 #include "common/threads.h"
@@ -25,7 +28,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <thread>
 #include <fmt/format.h>
 #include <functional>
 #include <map>
@@ -873,10 +883,14 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	const uint32_t threads = workgroup == nullptr ? 0u
 	                         : std::max(workgroup->threads_num[0], 1u) * std::max(workgroup->threads_num[1], 1u) *
 	                               std::max(workgroup->threads_num[2], 1u);
-	ir.pair_by_rule = !IR::WavePairPlanned(options.shader_hash, 0u, 0u) &&
-	                  IR::WavePairPlanned(options.shader_hash, threads, decoded.code.size());
+	const uint8_t cvar =
+	    options.input_info.compute != nullptr ? options.input_info.compute->compute_variant : 0u;
+	const bool pair_off     = (cvar & ComputeVariantPairOff) != 0;
+	const bool pair_force   = (cvar & ComputeVariantPairForce) != 0 && threads != 0u && threads % 64u == 0u && threads <= 512u;
+	const bool pair_planned = !pair_off && (IR::WavePairPlanned(options.shader_hash, threads, decoded.code.size()) || pair_force);
+	ir.pair_by_rule = !pair_off && !IR::WavePairPlanned(options.shader_hash, 0u, 0u) && pair_planned;
 	const auto read_lane_stats =
-	    IR::EliminateReadLane(ir, ir.wave_size, !IR::WavePairPlanned(options.shader_hash, threads, decoded.code.size()));
+	    IR::EliminateReadLane(ir, ir.wave_size, !pair_planned);
 	if (read_lane_stats.rewritten_reads != 0 || read_lane_stats.rewritten_reductions != 0) {
 		LOGF("%s read-lane elimination: reads=%" PRIu32 " reductions=%" PRIu32 "\n",
 		     GetDumpLabel(options), read_lane_stats.rewritten_reads, read_lane_stats.rewritten_reductions);
@@ -974,6 +988,12 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
 	}
+	if (const char* bc_cleanup = Common::ShaderEnv::Read("KYTY_PERF_BC_PHI_CLEANUP");
+	    Ir4EnabledForTwin(options.input_info) && bc_cleanup != nullptr && bc_cleanup[0] == '1' && bc_cleanup[1] == '\0') {
+		IR::CleanupPostElideBitCastsAndPhis(ir.blocks);
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
 	mark(5);
 
 	// KYTY_TRACE_STARTUP: where a slow compile goes (prepare = specialization, identities, dead code, exec-select
@@ -1039,6 +1059,189 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
 	                               std::chrono::steady_clock::now() - emit_begin)
 	                               .count()));
+	if (ir.stage == ShaderType::Compute && options.input_info.compute != nullptr &&
+	    (options.input_info.compute->compute_variant & ComputeVariantSpirvOpt) != 0) {
+		struct SpirvOptDiskHeader {
+			uint32_t magic;
+			uint32_t version;
+			uint64_t key_hash;
+			uint32_t word_count;
+			uint32_t reserved;
+			uint64_t payload_checksum;
+		};
+		static_assert(sizeof(SpirvOptDiskHeader) == 32u);
+		constexpr uint32_t kCacheMagic     = 0x5350564Fu;
+		constexpr uint32_t kCacheVersion   = 1u;
+		constexpr uint32_t kSpirvMagic     = 0x07230203u;
+		constexpr uint32_t kMaxCacheWords  = 32u << 20u;
+		constexpr char     kPassesTag[]    = "spv_opt_vk13_perf_v1";
+		const auto fnv1a64 = [](const void* data, size_t bytes, uint64_t seed) noexcept -> uint64_t {
+			const auto* p = static_cast<const uint8_t*>(data);
+			uint64_t    h = seed;
+			for (size_t i = 0; i < bytes; ++i) {
+				h ^= static_cast<uint64_t>(p[i]);
+				h *= 1099511628211ull;
+			}
+			return h;
+		};
+		static const bool disk_cache_on = [] {
+			const char* v = std::getenv("KYTY_PERF_SPIRV_OPT_DISK_CACHE");
+			return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+		}();
+		static const bool diag_cache_on = [] {
+			const char* v = std::getenv("KYTY_DIAG_SPIRV_OPT_CACHE");
+			return v != nullptr && v[0] == '1' && v[1] == '\0';
+		}();
+		static std::atomic<uint64_t> s_cache_hits {0};
+		static std::atomic<uint64_t> s_cache_misses {0};
+		static std::atomic<uint64_t> s_cache_opt_us {0};
+		static std::atomic<uint64_t> s_tmp_seq {0};
+		static std::once_flag        s_summary_once;
+		std::call_once(s_summary_once, [] {
+			std::at_quick_exit([] {
+				const uint64_t h = s_cache_hits.load(std::memory_order_relaxed);
+				const uint64_t m = s_cache_misses.load(std::memory_order_relaxed);
+				if (h + m > 0u) {
+					const uint64_t us = s_cache_opt_us.load(std::memory_order_relaxed);
+					std::fprintf(stderr, "SPIRV_OPT_CACHE_SUMMARY hits=%llu misses=%llu opt_ms=%.1f\n",
+					             static_cast<unsigned long long>(h),
+					             static_cast<unsigned long long>(m),
+					             static_cast<double>(us) / 1000.0);
+					std::fflush(stderr);
+				}
+			});
+		});
+
+		const auto     opt_begin    = std::chrono::steady_clock::now();
+		const size_t   words_before = spirv.size();
+		const uint8_t  cvar         = options.input_info.compute->compute_variant;
+		const uint8_t  maint8       = (options.profile != nullptr && options.profile->maintenance8) ? 1u : 0u;
+		uint64_t       key_hash     = 14695981039346656037ull;
+		key_hash = fnv1a64(&ir.shader_hash, sizeof(ir.shader_hash), key_hash);
+		key_hash = fnv1a64(&cvar, sizeof(cvar), key_hash);
+		key_hash = fnv1a64(&maint8, sizeof(maint8), key_hash);
+		key_hash = fnv1a64(&kCacheVersion, sizeof(kCacheVersion), key_hash);
+		key_hash = fnv1a64(kPassesTag, sizeof(kPassesTag) - 1u, key_hash);
+		key_hash = fnv1a64(spirv.data(), spirv.size() * sizeof(uint32_t), key_hash);
+
+		const auto cache_dir  = Common::PipelineCacheDirectory() / "spirv_opt_cache";
+		const auto cache_name = fmt::format("{:016x}_c{:02x}_{:016x}.spvopt", ir.shader_hash, cvar, key_hash);
+		const auto cache_path = cache_dir / cache_name;
+
+		bool cache_hit = false;
+		if (disk_cache_on) {
+			std::FILE* f = std::fopen(cache_path.string().c_str(), "rb");
+			if (f != nullptr) {
+				SpirvOptDiskHeader hdr {};
+				if (std::fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == kCacheMagic &&
+				    hdr.version == kCacheVersion && hdr.key_hash == key_hash &&
+				    hdr.word_count >= 5u && hdr.word_count <= kMaxCacheWords && hdr.reserved == 0u) {
+					std::vector<uint32_t> cached(hdr.word_count);
+					const size_t got = std::fread(cached.data(), sizeof(uint32_t), hdr.word_count, f);
+					const int    eof = std::fgetc(f);
+					if (got == hdr.word_count && eof == EOF && cached[0] == kSpirvMagic) {
+						const uint64_t sum = fnv1a64(cached.data(), cached.size() * sizeof(uint32_t), 14695981039346656037ull);
+						if (sum == hdr.payload_checksum) {
+							spirv     = std::move(cached);
+							cache_hit = true;
+						}
+					}
+				}
+				std::fclose(f);
+				if (!cache_hit && diag_cache_on) {
+					std::fprintf(stderr, "SPIRV_OPT_CACHE corrupt hash=%016llx key=%016llx\n",
+					             static_cast<unsigned long long>(ir.shader_hash),
+					             static_cast<unsigned long long>(key_hash));
+				}
+			}
+		}
+
+		if (cache_hit) {
+			s_cache_hits.fetch_add(1, std::memory_order_relaxed);
+			const double opt_ms =
+			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opt_begin).count();
+			if (diag_cache_on) {
+				std::fprintf(stderr, "SPIRV_OPT_CACHE hit hash=%016llx key=%016llx words=%zu ms=%.2f\n",
+				             static_cast<unsigned long long>(ir.shader_hash),
+				             static_cast<unsigned long long>(key_hash), spirv.size(), opt_ms);
+			}
+			std::fprintf(stderr, "SPIRV_OPT hash=%016llx stage=%s words_before=%zu words_after=%zu ms=%.1f result=cache_hit\n",
+			             static_cast<unsigned long long>(ir.shader_hash), StageName(ir.stage),
+			             words_before, spirv.size(), opt_ms);
+		} else {
+			s_cache_misses.fetch_add(1, std::memory_order_relaxed);
+			spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
+			std::string         opt_msgs;
+			optimizer.SetMessageConsumer([&opt_msgs](spv_message_level_t, const char*,
+			                                         const spv_position_t& pos, const char* msg) {
+				if (opt_msgs.size() < 256u) {
+					opt_msgs += fmt::format("{}:{}:{};", pos.line, pos.column, msg != nullptr ? msg : "");
+				}
+			});
+			optimizer.RegisterPerformancePasses();
+			std::vector<uint32_t> optimized;
+			const char*           opt_result = "failed";
+			bool                  opt_applied = false;
+			if (optimizer.Run(spirv.data(), spirv.size(), &optimized) && !optimized.empty()) {
+				spvtools::SpirvTools       tools(SPV_ENV_VULKAN_1_3);
+				spvtools::ValidatorOptions val_opts;
+				val_opts.SetAllowOffsetTextureOperand(maint8 != 0u);
+				if (tools.Validate(optimized.data(), optimized.size(), val_opts)) {
+					spirv       = std::move(optimized);
+					opt_result  = "applied";
+					opt_applied = true;
+				} else {
+					opt_result = "invalid";
+				}
+			}
+			if (disk_cache_on && opt_applied && spirv.size() >= 5u && spirv.size() <= kMaxCacheWords &&
+			    spirv[0] == kSpirvMagic) {
+				std::error_code ec;
+				std::filesystem::create_directories(cache_dir, ec);
+				const uint64_t seq      = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+				const auto     tid_hash = std::hash<std::thread::id> {}(std::this_thread::get_id());
+				const auto     tmp_path = cache_dir / fmt::format("{}.tmp.{:x}.{}", cache_name, tid_hash, seq);
+				SpirvOptDiskHeader hdr {};
+				hdr.magic            = kCacheMagic;
+				hdr.version          = kCacheVersion;
+				hdr.key_hash         = key_hash;
+				hdr.word_count       = static_cast<uint32_t>(spirv.size());
+				hdr.reserved         = 0u;
+				hdr.payload_checksum = fnv1a64(spirv.data(), spirv.size() * sizeof(uint32_t), 14695981039346656037ull);
+				if (std::FILE* out = std::fopen(tmp_path.string().c_str(), "wb")) {
+					const bool ok = std::fwrite(&hdr, sizeof(hdr), 1, out) == 1 &&
+					                std::fwrite(spirv.data(), sizeof(uint32_t), spirv.size(), out) == spirv.size() &&
+					                std::fflush(out) == 0 && std::ferror(out) == 0;
+					std::fclose(out);
+					if (ok) {
+						const bool replaced = Common::AtomicReplaceFile(tmp_path, cache_path);
+						if (!replaced) {
+							std::filesystem::remove(tmp_path, ec);
+						} else if (diag_cache_on) {
+							std::fprintf(stderr, "SPIRV_OPT_CACHE store hash=%016llx key=%016llx words=%zu\n",
+							             static_cast<unsigned long long>(ir.shader_hash),
+							             static_cast<unsigned long long>(key_hash), spirv.size());
+						}
+					} else {
+						std::filesystem::remove(tmp_path, ec);
+					}
+				}
+			}
+			const auto   elapsed_us = static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - opt_begin).count());
+			s_cache_opt_us.fetch_add(elapsed_us, std::memory_order_relaxed);
+			const double opt_ms = static_cast<double>(elapsed_us) / 1000.0;
+			if (diag_cache_on) {
+				std::fprintf(stderr, "SPIRV_OPT_CACHE miss hash=%016llx key=%016llx ms=%.1f result=%s\n",
+				             static_cast<unsigned long long>(ir.shader_hash),
+				             static_cast<unsigned long long>(key_hash), opt_ms, opt_result);
+			}
+			std::fprintf(stderr, "SPIRV_OPT hash=%016llx stage=%s words_before=%zu words_after=%zu ms=%.1f result=%s%s\n",
+			             static_cast<unsigned long long>(ir.shader_hash), StageName(ir.stage),
+			             words_before, spirv.size(), opt_ms, opt_result,
+			             opt_msgs.empty() ? "" : (" msg=" + opt_msgs).c_str());
+		}
+	}
 	if (code_stats) {
 		uint32_t any = 0, all = 0, ballot = 0, barrier = 0, select = 0, phi = 0, atomic_store = 0;
 		for (size_t i = 5; i < spirv.size();) {

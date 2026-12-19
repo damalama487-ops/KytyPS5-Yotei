@@ -178,6 +178,109 @@ private:
 	const char*  m_previous;
 };
 
+[[nodiscard]] bool ZeroStagingDepthCopyEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PERF_ZERO_STAGING_DEPTH");
+		const bool  on    = value != nullptr && value[0] == '1';
+		if (on) {
+			std::fprintf(stderr, "PERF_ZERO_STAGING_DEPTH enabled\n");
+		}
+		return on;
+	}();
+	return enabled;
+}
+
+[[nodiscard]] bool DiagHizDownloadEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DIAG_HIZ_DL");
+		const bool  on    = value != nullptr && value[0] == '1';
+		if (on) {
+			std::fprintf(stderr, "DIAG_HIZ_DL enabled\n");
+		}
+		return on;
+	}();
+	return enabled;
+}
+
+struct HizDlKey {
+	std::string caller;
+	uint32_t    format;
+	uint32_t    width;
+	uint32_t    height;
+	uint32_t    levels;
+	uint64_t    address;
+	auto        operator<=>(const HizDlKey&) const = default;
+};
+
+struct HizDlTracker {
+	std::mutex                mutex;
+	std::map<HizDlKey, uint64_t> counts;
+	uint64_t                  total_calls   = 0;
+	uint64_t                  hiz_events    = 0;
+	uint64_t                  last_dump_frame = 0;
+
+	static HizDlTracker& Get() {
+		static HizDlTracker tracker;
+		return tracker;
+	}
+
+	void DumpLocked(const char* reason) {
+		if (counts.empty()) {
+			return;
+		}
+		std::fprintf(stderr, "HIZ_DL_SUMMARY reason=%s frame=%u total_calls=%llu\n", reason,
+		             DebugPresentCount().load(std::memory_order_relaxed),
+		             static_cast<unsigned long long>(total_calls));
+		for (const auto& [k, count]: counts) {
+			if (k.width == 480 && k.height == 270 && k.levels == 9) {
+				std::fprintf(stderr,
+				             "HIZ_DL_ROW caller=%s fmt=%s ext=%ux%u levels=%u addr=0x%llx calls=%llu\n",
+				             k.caller.c_str(), vk::to_string(static_cast<vk::Format>(k.format)).c_str(),
+				             k.width, k.height, k.levels, static_cast<unsigned long long>(k.address),
+				             static_cast<unsigned long long>(count));
+			}
+		}
+		std::fflush(stderr);
+	}
+
+	void Note(const char* caller, const Image& image, uint32_t levels) {
+		const auto frame = DebugPresentCount().load(std::memory_order_relaxed);
+		std::scoped_lock lock {mutex};
+		total_calls++;
+		const HizDlKey key {
+		    caller != nullptr ? caller : "unknown",
+		    static_cast<uint32_t>(image.backing.format),
+		    image.info.extent.width,
+		    image.info.extent.height,
+		    levels,
+		    image.info.data.address,
+		};
+		counts[key]++;
+		if (image.backing.format == vk::Format::eR32Sfloat && image.info.extent.width == 480 &&
+		    image.info.extent.height == 270 && levels == 9 && hiz_events < 24u) {
+			hiz_events++;
+			std::fprintf(stderr,
+			             "HIZ_DL_EVENT n=%llu frame=%u caller=%s addr=0x%llx size=%llu levels=%u tiled=%d gpu_mod=%d armed=%d serial=%llu buf_sync=%llu\n",
+			             static_cast<unsigned long long>(hiz_events), frame, key.caller.c_str(),
+			             static_cast<unsigned long long>(image.info.data.address),
+			             static_cast<unsigned long long>(image.info.data.size), levels,
+			             image.info.IsTiled() ? 1 : 0, image.IsGpuModified() ? 1 : 0,
+			             image.read_armed ? 1 : 0,
+			             static_cast<unsigned long long>(image.content_serial),
+			             static_cast<unsigned long long>(image.buffer_sync_serial));
+		}
+		if (frame >= last_dump_frame + 300u) {
+			last_dump_frame = frame;
+			DumpLocked("periodic");
+		}
+	}
+
+	void Dump(const char* reason) {
+		std::scoped_lock lock {mutex};
+		DumpLocked(reason);
+	}
+};
+
 } // namespace
 
 TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler,
@@ -226,6 +329,9 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 }
 
 TextureCache::~TextureCache() {
+	if (DiagHizDownloadEnabled()) {
+		HizDlTracker::Get().Dump("shutdown");
+	}
 	UnregisterReason reason(m_unregister_reason, "shutdown");
 	m_slot_images.ForEach([&](ImageId id, const Image& image) {
 		if (image.registered) {
@@ -1591,8 +1697,15 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		if (source.backing.samples != 1 || destination.backing.samples != 1) {
 			EXIT("TextureCache: cross-format multisample image copy is unsupported\n");
 		}
-		auto& copy_buffer = m_buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
-		destination.CopyImageWithBuffer(source, copy_buffer, m_tiler);
+		const bool zero_staging = ZeroStagingDepthCopyEnabled() &&
+		                          ((source_depth && !dest_depth &&
+		                            m_blit_helper.CopyDepthToR32(source, destination)) ||
+		                           (!source_depth && dest_depth &&
+		                            m_blit_helper.CopyR32ToDepth(source, destination)));
+		if (!zero_staging) {
+			auto& copy_buffer = m_buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
+			destination.CopyImageWithBuffer(source, copy_buffer, m_tiler);
+		}
 	}
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
@@ -1768,7 +1881,7 @@ bool Publish(TextureCache& cache, Image& image) {
 	// ObtainBuffer preserves padding and records ownership before the GPU-only transfer.
 	auto [buffer, offset] =
 	    cache.m_buffer_cache.ObtainBuffer(image.info.data.address, image.info.data.size, true);
-	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
+	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels, "BcAlias::Publish");
 	image.ClearGpuModified();
 	image.MarkBufferModified();
 	cache.DisarmImageRead(image); // the buffer cache watches these bytes now
@@ -3999,9 +4112,13 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 }
 
 void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
-                                 uint64_t destination_size, uint32_t levels) {
+                                 uint64_t destination_size, uint32_t levels, const char* caller) {
 	if (!CanDownload(image)) {
 		EXIT("TextureCache: invalid image download\n");
+	}
+	if (DiagHizDownloadEnabled()) {
+		const uint32_t guest_levels = levels == 0 ? image.info.resources.levels : levels;
+		HizDlTracker::Get().Note(caller, image, std::min(guest_levels, image.backing.mip_levels));
 	}
 	if (UploadBinding(image) == BindingType::DepthTarget) {
 		EXIT_IF(destination_size != image.info.data.size || levels != image.info.resources.levels);
@@ -4050,7 +4167,7 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 }
 
 bool TextureCache::DownloadImageMemory(ImageId id, bool evicting, std::shared_ptr<std::atomic_bool> done,
-                                       std::shared_ptr<std::atomic_bool> cancelled) {
+                                       std::shared_ptr<std::atomic_bool> cancelled, const char* caller) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id) {
 		return false;
@@ -4080,7 +4197,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool evicting, std::shared_pt
 		download.Commit();
 	}
 	Buffer& destination = temporary ? *temporary : static_cast<Buffer&>(download);
-	if (!RecordImageDownload(id, destination, offset, mapped)) {
+	if (!RecordImageDownload(id, destination, offset, mapped, caller)) {
 		return false;
 	}
 	// An unmap of these bytes waits for this publish (RenderContext::UnmapMemory).
@@ -4099,7 +4216,8 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool evicting, std::shared_pt
 	return true;
 }
 
-bool TextureCache::RecordImageDownload(ImageId id, Buffer& destination, uint64_t offset, uint8_t* mapped) {
+bool TextureCache::RecordImageDownload(ImageId id, Buffer& destination, uint64_t offset, uint8_t* mapped,
+                                       const char* caller) {
 	auto&      image = m_slot_images[id];
 	const auto range = image.info.data;
 	if (!LibKernel::Memory::TryReadBacking(range.address, mapped, range.size)) {
@@ -4107,7 +4225,7 @@ bool TextureCache::RecordImageDownload(ImageId id, Buffer& destination, uint64_t
 	}
 	destination.Flush(offset, range.size);
 
-	DownloadImage(image, destination, offset, range.size, image.info.resources.levels);
+	DownloadImage(image, destination, offset, range.size, image.info.resources.levels, caller);
 	if (ImageMemoryOwnerMode() != 0u) OwnerFixReadback(id, destination, offset); // bytes other holders hold
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureDownloadBytes, range.size);
 	vk::BufferMemoryBarrier barrier {};
@@ -4255,7 +4373,7 @@ void TextureCache::DetachImageRead(ImageId id) {
 	if (!done && m_scheduler.Active() && image.backing.image != nullptr) {
 		done      = std::make_shared<std::atomic_bool>(false);
 		cancelled = std::make_shared<std::atomic_bool>(false);
-		if (!DownloadImageMemory(id, true, done, cancelled)) {
+		if (!DownloadImageMemory(id, true, done, cancelled, "DetachImageRead")) {
 			done = nullptr;
 		}
 	}
@@ -4368,10 +4486,21 @@ TextureCache::CpuReadServe TextureCache::BeginCpuRead(uint64_t vaddr) {
 			const auto range = image.info.data;
 			auto*      buffer = image.SafeToDownload() && !image.depth_id && CanDownload(image) ? AcquireCpuReadBuffer(range.size)
 			                                                                                   : nullptr;
-			if (buffer == nullptr || !RecordImageDownload(id, *buffer, 0, buffer->Mapped().data())) {
+			if (buffer == nullptr || !RecordImageDownload(id, *buffer, 0, buffer->Mapped().data(), "BeginCpuRead")) {
 				stats.orphan.fetch_add(1, std::memory_order_relaxed);
 				DisarmImageRead(image);
 				continue;
+			}
+			if (DiagHizDownloadEnabled() && image.backing.format == vk::Format::eR32Sfloat &&
+			    image.info.extent.width == 480 && image.info.extent.height == 270) {
+				static std::atomic_uint hiz_faults {0};
+				if (hiz_faults.fetch_add(1, std::memory_order_relaxed) < 24u) {
+					std::fprintf(stderr, "HIZ_CPU_READ_FAULT frame=%u vaddr=0x%llx page=0x%llx img=0x%llx size=%llu\n",
+					             DebugPresentCount().load(std::memory_order_relaxed),
+					             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(page),
+					             static_cast<unsigned long long>(range.address),
+					             static_cast<unsigned long long>(range.size));
+				}
 			}
 			serve.items.push_back({id, image.content_serial, range.address, range.size, buffer});
 			stats.images.fetch_add(1, std::memory_order_relaxed);
@@ -4911,7 +5040,7 @@ void TextureCache::RunGarbageCollector() {
 					m_gc_stats.skip_not_pressured++;
 					continue;
 				}
-				if (safe && !DownloadImageMemory(id)) {
+				if (safe && !DownloadImageMemory(id, false, nullptr, nullptr, "RunGarbageCollector")) {
 					m_gc_stats.skip_download_failed++;
 					continue;
 				}
@@ -5101,7 +5230,7 @@ void TextureCache::CollectImages(uint64_t tick, GcPass& pass) {
 			continue;
 		}
 		auto done = std::make_shared<std::atomic_bool>(false);
-		if (!DownloadImageMemory(id, true, done)) {
+		if (!DownloadImageMemory(id, true, done, nullptr, "CollectGarbageFixed")) {
 			m_gc_stats.skip_download_failed++;
 			TouchImage(*owner);
 			continue;

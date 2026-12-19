@@ -9,7 +9,9 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/gpuCheckpoints.h"
 #include "graphics/host_gpu/renderer/gpuTimer.h"
+#include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/host_gpu/renderer/syncTimeline.h"
+#include "graphics/host_gpu/renderer/waitBreakdown.h"
 
 #include <chrono>
 #include <cstdio>
@@ -112,8 +114,10 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
 	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
-	PassCensus::t_wait_ns += static_cast<uint64_t>(
-	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - block_start).count()); // KYTY_TRACE_PASS_CENSUS
+	const uint64_t wb_wait_ns = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - block_start).count());
+	PassCensus::t_wait_ns += wb_wait_ns; // KYTY_TRACE_PASS_CENSUS
+	if (WaitBreakdown::Enabled()) WaitBreakdown::RecordWait(wb_wait_ns, PerfIsGpuThread());
 	if (GpuTimer::Enabled() && GpuTimer::TimelineCpuActive()) GpuTimer::NoteCpuWait('f', block_start); // KYTY_TRACE_GPU_TIMELINE
 	if (result != vk::Result::eSuccess) {
 		std::fprintf(stderr, "waitSemaphores failed: %s\n", vk::to_string(result).c_str());

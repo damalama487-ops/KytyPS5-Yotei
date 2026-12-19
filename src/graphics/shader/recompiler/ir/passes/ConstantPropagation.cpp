@@ -1107,4 +1107,183 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 	}
 }
 
+void CleanupPostElideBitCastsAndPhis(const BlockList& blocks) {
+	if (blocks.empty()) return;
+	const auto inverse_bitcast = [](ValueOpcode opcode) -> std::pair<bool, ValueOpcode> {
+		switch (opcode) {
+			case ValueOpcode::BitCastU16F16: return {true, ValueOpcode::BitCastF16U16};
+			case ValueOpcode::BitCastF16U16: return {true, ValueOpcode::BitCastU16F16};
+			case ValueOpcode::BitCastU32F32: return {true, ValueOpcode::BitCastF32U32};
+			case ValueOpcode::BitCastF32U32: return {true, ValueOpcode::BitCastU32F32};
+			case ValueOpcode::BitCastU64F64: return {true, ValueOpcode::BitCastF64U64};
+			case ValueOpcode::BitCastF64U64: return {true, ValueOpcode::BitCastU64F64};
+			default: return {false, ValueOpcode::Void};
+		}
+	};
+	const auto fold_roundtrips_and_phis = [&] {
+		for (uint32_t pass = 0; pass < 8u; ++pass) {
+			bool changed = false;
+			for (auto* block: blocks) {
+				std::vector<Inst*> block_phis;
+				for (auto& inst: *block) {
+					const auto opcode = inst.GetOpcode();
+					if (opcode == ValueOpcode::Phi) {
+						if (FoldPhi(inst)) {
+							changed = true;
+							continue;
+						}
+						// Deduplicate identical live Phis within the same block.
+						const size_t num_args = inst.NumArgs();
+						if (num_args > 0 && num_args == inst.NumPhiBlocks()) {
+							Inst* duplicate_of = nullptr;
+							for (Inst* prev: block_phis) {
+								if (prev->GetOpcode() != ValueOpcode::Phi || prev->GetType() != inst.GetType() ||
+								    prev->NumArgs() != num_args || prev->NumPhiBlocks() != num_args) continue;
+								bool same_all = true;
+								for (size_t i = 0; i < num_args; ++i) {
+									if (prev->PhiBlock(i) == inst.PhiBlock(i) && Arg(*prev, i) == Arg(inst, i)) continue;
+									bool found = false;
+									for (size_t j = 0; j < num_args; ++j) {
+										if (prev->PhiBlock(j) == inst.PhiBlock(i) && Arg(*prev, j) == Arg(inst, i)) {
+											found = true;
+											break;
+										}
+									}
+									if (!found) {
+										same_all = false;
+										break;
+									}
+								}
+								if (same_all) {
+									duplicate_of = prev;
+									break;
+								}
+							}
+							if (duplicate_of != nullptr) {
+								Replace(inst, Value(duplicate_of));
+								changed = true;
+								continue;
+							}
+							block_phis.push_back(&inst);
+						}
+						continue;
+					}
+					if (const auto [is_bc, rev] = inverse_bitcast(opcode); is_bc) {
+						if (FoldBitCast(inst, rev)) changed = true;
+					}
+				}
+			}
+			if (!changed) break;
+		}
+	};
+	fold_roundtrips_and_phis();
+	// Dominator-tree BitCast CSE across basic blocks (Cooper-Harvey-Kennedy immediate dominators).
+	std::unordered_map<const Block*, size_t> block_id;
+	block_id.reserve(blocks.size());
+	for (size_t i = 0; i < blocks.size(); ++i) block_id.emplace(blocks[i], i);
+	const size_t n = blocks.size();
+	std::vector<uint8_t> visited(n, 0u);
+	std::vector<size_t>  postorder;
+	postorder.reserve(n);
+	struct DfsFrame { size_t u; size_t next_succ; };
+	std::vector<DfsFrame> stack;
+	stack.push_back({0u, 0u});
+	visited[0] = 1u;
+	while (!stack.empty()) {
+		auto& top = stack.back();
+		const auto succs = blocks[top.u]->ImmSuccessors();
+		if (top.next_succ < succs.size()) {
+			const auto it = block_id.find(succs[top.next_succ++]);
+			if (it != block_id.end() && visited[it->second] == 0u) {
+				visited[it->second] = 1u;
+				stack.push_back({it->second, 0u});
+			}
+		} else {
+			postorder.push_back(top.u);
+			stack.pop_back();
+		}
+	}
+	std::vector<size_t> rpo(postorder.rbegin(), postorder.rend());
+	std::vector<size_t> rpo_pos(n, SIZE_MAX);
+	for (size_t i = 0; i < rpo.size(); ++i) rpo_pos[rpo[i]] = i;
+	std::vector<size_t> idom(n, SIZE_MAX);
+	if (!rpo.empty()) idom[rpo[0]] = rpo[0];
+	const auto intersect = [&](size_t b1, size_t b2) {
+		while (b1 != b2) {
+			while (rpo_pos[b1] > rpo_pos[b2]) b1 = idom[b1];
+			while (rpo_pos[b2] > rpo_pos[b1]) b2 = idom[b2];
+		}
+		return b1;
+	};
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (size_t i = 1; i < rpo.size(); ++i) {
+			const size_t u = rpo[i];
+			size_t new_idom = SIZE_MAX;
+			for (const Block* pred: blocks[u]->ImmPredecessors()) {
+				const auto it = block_id.find(pred);
+				if (it == block_id.end() || idom[it->second] == SIZE_MAX) continue;
+				new_idom = new_idom == SIZE_MAX ? it->second : intersect(it->second, new_idom);
+			}
+			if (new_idom != SIZE_MAX && idom[u] != new_idom) {
+				idom[u] = new_idom;
+				changed = true;
+			}
+		}
+	}
+	std::vector<std::vector<size_t>> dom_children(n);
+	for (size_t i = 1; i < rpo.size(); ++i) {
+		const size_t u = rpo[i];
+		if (idom[u] != SIZE_MAX) dom_children[idom[u]].push_back(u);
+	}
+	struct BitCastKey {
+		ValueOpcode opcode;
+		const Inst* source;
+		bool operator==(const BitCastKey&) const = default;
+	};
+	struct BitCastKeyHash {
+		size_t operator()(const BitCastKey& k) const noexcept {
+			const size_t h1 = std::hash<uint32_t>{}(static_cast<uint32_t>(k.opcode));
+			const size_t h2 = std::hash<const Inst*>{}(k.source);
+			return h1 ^ (h2 * 0x9e3779b97f4a7c15ull);
+		}
+	};
+	std::unordered_map<BitCastKey, Inst*, BitCastKeyHash> seen_bitcasts;
+	struct DomFrame { size_t u; size_t next_child; std::vector<BitCastKey> added; bool entered; };
+	std::vector<DomFrame> dom_stack;
+	if (!rpo.empty()) dom_stack.push_back({rpo[0], 0u, {}, false});
+	bool dom_changed = false;
+	while (!dom_stack.empty()) {
+		auto& frame = dom_stack.back();
+		if (!frame.entered) {
+			frame.entered = true;
+			for (auto& inst: *blocks[frame.u]) {
+				const auto [is_bc, rev] = inverse_bitcast(inst.GetOpcode());
+				(void)rev;
+				if (!is_bc) continue;
+				const auto* src = Arg(inst, 0).TryInstruction();
+				if (src == nullptr) continue;
+				const BitCastKey key {inst.GetOpcode(), src};
+				const auto [it, inserted] = seen_bitcasts.try_emplace(key, &inst);
+				if (!inserted) {
+					Replace(inst, Value(it->second));
+					dom_changed = true;
+				} else {
+					frame.added.push_back(key);
+				}
+			}
+		}
+		if (frame.next_child < dom_children[frame.u].size()) {
+			const size_t child = dom_children[frame.u][frame.next_child++];
+			dom_stack.push_back({child, 0u, {}, false});
+		} else {
+			for (const auto& k: frame.added) seen_bitcasts.erase(k);
+			dom_stack.pop_back();
+		}
+	}
+	if (dom_changed) {
+		fold_roundtrips_and_phis();
+	}
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler::IR

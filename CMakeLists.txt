@@ -195,6 +195,8 @@ if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0.0)
 endif()
 
 option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
+option(KYTY_EMULATOR_IPO "Enable IPO/ThinLTO for Release emulator target" OFF)
+set(KYTY_MARCH "" CACHE STRING "Optional target CPU architecture for -march (e.g. znver5 or native)")
 
 config_compiler_and_linker()
 
@@ -341,6 +343,8 @@ function(add_gpu_blit_shader shader_name shader_file)
 endfunction()
 add_gpu_blit_shader(gpu_blit_fs_triangle gpu_blit_fs_triangle.vert)
 add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
+add_gpu_blit_shader(gpu_depth_to_r32 gpu_depth_to_r32.comp)
+add_gpu_blit_shader(gpu_r32_to_depth gpu_r32_to_depth.frag)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
@@ -890,6 +894,45 @@ add_custom_target(kyty_ui_assets
 add_dependencies(kyty_emulator kyty_ui_assets)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts" DESTINATION assets)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/images/loading-valley.jpg" DESTINATION assets/images)
+
+# Keep the PGO flags on the emulator's own code and use identical normal flags in all three modes.
+set(KYTY_PGO_MODE "Off" CACHE STRING "KyTy profile-guided optimization mode (Off, Generate, Use)")
+if(NOT KYTY_PGO_MODE STREQUAL "Off")
+	if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+		message(FATAL_ERROR "The PGO build in this lab requires clang-cl on Windows")
+	endif()
+	if(KYTY_PGO_MODE STREQUAL "Generate")
+		foreach(target IN ITEMS common kyty_emulator)
+			target_compile_options(${target} PRIVATE /clang:-fprofile-generate /clang:-fprofile-update=atomic)
+		endforeach()
+		target_compile_definitions(kyty_emulator PRIVATE KYTY_PGO_GENERATE)
+		target_link_libraries(kyty_emulator "${KYTY_PGO_RUNTIME}")
+		get_filename_component(profile_lib_dir "${KYTY_PGO_RUNTIME}" DIRECTORY)
+		target_link_options(kyty_emulator PRIVATE "/LIBPATH:${profile_lib_dir}")
+	elseif(KYTY_PGO_MODE STREQUAL "Use")
+		foreach(target IN ITEMS common kyty_emulator)
+			target_compile_options(${target} PRIVATE "/clang:-fprofile-use=${KYTY_PGO_DATA}"
+				/clang:-Wprofile-instr-out-of-date /clang:-Wprofile-instr-unprofiled)
+		endforeach()
+	else()
+		message(FATAL_ERROR "Unknown KYTY_PGO_MODE=${KYTY_PGO_MODE}")
+	endif()
+endif()
+
+if(KYTY_EMULATOR_IPO)
+	if(KYTY_CLANG_CL)
+		foreach(target IN ITEMS common kyty_emulator)
+			target_compile_options(${target} PRIVATE
+				"$<$<CONFIG:Release>:-flto=thin>"
+				"$<$<CONFIG:RelWithDebInfo>:-flto=thin>")
+		endforeach()
+		target_link_options(kyty_emulator PRIVATE
+			"$<$<CONFIG:Release>:/opt:lldltojobs=8>"
+			"$<$<CONFIG:RelWithDebInfo>:/opt:lldltojobs=8>")
+	else()
+		set_target_properties(common kyty_emulator PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+	endif()
+endif()
 
 target_link_libraries(kyty_emulator ${kyty_emulator_link_libraries})
 if (WIN32)

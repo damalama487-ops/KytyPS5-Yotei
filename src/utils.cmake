@@ -84,7 +84,15 @@ if(KYTY_CLANG_CL)
 	# Guest code runs natively and needs AVX2, so every host has it (upstream fd6b28c4b: x86-64-v3 without floating-point
 	# contraction). Spelled /arch:AVX2 (clang-cl: -target-cpu haswell, the same feature set): the maintainer's build scripts
 	# pass /arch:AVX2 in CMAKE_CXX_FLAGS_RELEASE as well, and clang-cl errors on that argument when -march overrides it.
-	set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} /utf-8 /Oy- /arch:AVX2 /clang:-ffp-contract=off /wd4244 /wd4305 /wd4800 /wd4345")
+	if(DEFINED KYTY_MARCH AND NOT "${KYTY_MARCH}" STREQUAL "")
+		foreach(flag_var IN ITEMS CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE CMAKE_CXX_FLAGS_RELWITHDEBINFO
+		                            CMAKE_C_FLAGS CMAKE_C_FLAGS_DEBUG CMAKE_C_FLAGS_RELEASE CMAKE_C_FLAGS_RELWITHDEBINFO)
+			string(REPLACE "/arch:AVX2" "" ${flag_var} "${${flag_var}}")
+		endforeach()
+		set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} /utf-8 /Oy- /clang:-march=${KYTY_MARCH} /clang:-ffp-contract=off /wd4244 /wd4305 /wd4800 /wd4345")
+	else()
+		set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} /utf-8 /Oy- /arch:AVX2 /clang:-ffp-contract=off /wd4244 /wd4305 /wd4800 /wd4345")
+	endif()
   
 	if(KYTY_WARNINGS_ARE_ERRORS)
 		#set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} /WX")
@@ -108,7 +116,11 @@ elseif(CLANG OR GCC)
 	else()
 		set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -fno-exceptions -fdiagnostics-color=always -finput-charset=UTF-8 -fexec-charset=UTF-8 -static-libgcc -static-libstdc++ -g -fno-strict-aliasing -fno-omit-frame-pointer -Wall -Wno-unused-value -fmessage-length=0")
 	endif()
-	set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -march=x86-64-v3 -ffp-contract=off")
+	if(DEFINED KYTY_MARCH AND NOT "${KYTY_MARCH}" STREQUAL "")
+		set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -march=${KYTY_MARCH} -ffp-contract=off")
+	else()
+		set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -march=x86-64-v3 -ffp-contract=off")
+	endif()
 	
     if(KYTY_WARNINGS_ARE_ERRORS)
         #set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -Werror")

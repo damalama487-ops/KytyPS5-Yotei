@@ -300,6 +300,7 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	IR::ValidateProgram(program);
 	program.bindings = {.push_data_start_dword = push_data_start_dword};
 	EmitterState state(program, input_info, profile);
+	state.ir4_enabled = Ir4EnabledForTwin(input_info);
 	PlanCompactFunctionLds(state);
 	if (emit_debug_info) {
 		char name[64];
@@ -313,57 +314,89 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u
 	        ? 2u
 	        : 1u;
-	// ComputeVariantPairOff (KYTY_DIAG_TWIN_DISPATCH): the two-lanes module for a listed shader.
-	const bool pair_off = input_info.compute != nullptr && (input_info.compute->compute_variant & ComputeVariantPairOff) != 0;
+	const uint8_t cvar       = input_info.compute != nullptr ? input_info.compute->compute_variant : 0u;
+	const bool    pair_off   = (cvar & ComputeVariantPairOff) != 0;
+	const bool    pair_force = (cvar & ComputeVariantPairForce) != 0;
 	const uint32_t threads = workgroup == nullptr ? 0u
 	                         : std::max(workgroup->threads_num[0], 1u) * std::max(workgroup->threads_num[1], 1u) *
 	                               std::max(workgroup->threads_num[2], 1u);
 	const bool listed = WavePairRequested(program.shader_hash);
 	state.guardless = program.stage == ShaderType::Compute; // RobustBuffer (spirvEmitterMemory.cpp)
-	if (state.lane_count == 2u && program.stage == ShaderType::Compute && !pair_off &&
-	    (listed || program.pair_by_rule)) {
+	const char* pair_reject = nullptr;
+	bool        pair_ok     = false;
+	if (state.lane_count == 2u && program.stage == ShaderType::Compute) {
 		// Whole guest waves only; operations that address any lane of the wave (permute,
 		// append/consume) and quad derivatives keep the two-lanes-per-invocation translation.
-		const char* reason = nullptr;
-		if (threads % 64u != 0u) reason = "partial wave";
+		if (threads == 0u || threads % 64u != 0u) pair_reject = "partial wave";
 		// One invocation per guest lane: 1024 invocations leave 64 registers each (65536 per SM),
 		// which measured slower than two lanes per invocation (fc6f8c56 1.92 -> 2.04 ms).
-		if (threads > 512u) reason = "over 512 threads (register cap)";
-		if (state.program.info.compute_derivatives) reason = "compute derivatives";
-		if (program.dispatcher_fallback) reason = "dispatcher";
-		for (const auto* block: program.blocks) {
-			for (const auto& inst: *block) {
-				switch (inst.GetOpcode()) {
-					case IR::ValueOpcode::PermuteU32:
-					case IR::ValueOpcode::BpermuteU32:
-					case IR::ValueOpcode::DataAppend:
-					case IR::ValueOpcode::DataConsume: reason = IR::ValueOpcodeName(inst.GetOpcode()).data(); break;
-					default: break;
+		else if (threads > 512u) pair_reject = "over 512 threads (register cap)";
+		else if (state.program.info.compute_derivatives) pair_reject = "compute derivatives";
+		else if (program.dispatcher_fallback) pair_reject = "dispatcher";
+		else {
+			for (const auto* block: program.blocks) {
+				for (const auto& inst: *block) {
+					switch (inst.GetOpcode()) {
+						case IR::ValueOpcode::PermuteU32:
+						case IR::ValueOpcode::BpermuteU32:
+						case IR::ValueOpcode::DataAppend:
+						case IR::ValueOpcode::DataConsume:
+							pair_reject = IR::ValueOpcodeName(inst.GetOpcode()).data();
+							break;
+						default: break;
+					}
 				}
 			}
 		}
-		if (reason == nullptr) {
-			state.lane_count = 1u;
-			state.wave_pair  = true;
-			// Barrier exchanges: one guest wave per workgroup only (larger groups' waves may branch apart).
-			const bool spin = (input_info.compute->compute_variant & ComputeVariantPairSpin) != 0;
-			state.pair_barrier = threads == 64u && !spin;
-			if (!listed) NoteRulePaired(program.shader_hash);
+		pair_ok = (pair_reject == nullptr);
+		if (!pair_off && (listed || program.pair_by_rule || pair_force)) {
+			if (pair_ok) {
+				state.lane_count = 1u;
+				state.wave_pair  = true;
+				// Barrier exchanges: one guest wave per workgroup only (larger groups' waves may branch apart).
+				const bool spin = (cvar & ComputeVariantPairSpin) != 0;
+				state.pair_barrier = threads == 64u && !spin;
+				if (!listed && !pair_force) NoteRulePaired(program.shader_hash);
+			}
+			static std::atomic_uint rule_logged {0};
+			if (listed || pair_force || rule_logged.fetch_add(1, std::memory_order_relaxed) < 64u) {
+				std::fprintf(stderr, "WAVE64_PAIR hash=%016llx threads=%u %s%s%s%s%s\n",
+				             static_cast<unsigned long long>(program.shader_hash), threads,
+				             pair_ok ? "paired" : "kept two lanes: ", pair_ok ? "" : pair_reject,
+				             state.pair_barrier ? " barrier" : "", listed ? "" : " (rule)",
+				             pair_force ? " (forced)" : "");
+			}
 		}
-		// (The pair rule pairs many compute shaders: their lines are capped.)
-		static std::atomic_uint rule_logged {0};
-		if (listed || rule_logged.fetch_add(1, std::memory_order_relaxed) < 64u) {
-			std::fprintf(stderr, "WAVE64_PAIR hash=%016llx threads=%u %s%s%s%s\n",
-			             static_cast<unsigned long long>(program.shader_hash), threads,
-			             reason == nullptr ? "paired" : "kept two lanes: ", reason == nullptr ? "" : reason,
-			             state.pair_barrier ? " barrier" : "", listed ? "" : " (rule)");
-		}
+	}
+	if (program.stage == ShaderType::Compute) {
+		const char* mode_str =
+		    state.wave_pair ? "pair" : (state.lane_count == 2u ? "lanes" : (program.wave_size == 32u ? "wave32" : "ordinary"));
+		const char* reason_str = program.wave_size != 64u
+		                             ? "guest_wave32"
+		                             : (!pair_ok ? pair_reject : (pair_off ? "forced_lanes" : "ok"));
+		std::fprintf(stderr, "WAVE64_MODE hash=%016llx threads=%u wave=%u mode=%s variant=0x%02x pair_ok=%d reason=%s\n",
+		             static_cast<unsigned long long>(program.shader_hash), threads, program.wave_size,
+		             mode_str, static_cast<unsigned>(cvar), pair_ok ? 1 : 0,
+		             reason_str != nullptr ? reason_str : "unknown");
 	}
 	DefineModule(state);
 	ValidateNativeProgram(program, program.stage == ShaderType::Compute &&
 	                                   input_info.compute != nullptr && input_info.compute->lds_storage);
 	EmitProgram(state);
+	if (state.subword_indirect_sites > 0u || state.subword_bda_sites > 0u) {
+		std::fprintf(stderr, "SUBWORD_STORE hash=%016llx stage=%d variant=0x%02x direct=%d indirect=%u bda=%u\n",
+		             static_cast<unsigned long long>(program.shader_hash),
+		             static_cast<int>(program.stage),
+		             static_cast<unsigned>(cvar),
+		             state.subword_direct_used ? 1 : 0,
+		             state.subword_indirect_sites,
+		             state.subword_bda_sites);
+	}
 	if (state.native_half) DeclareNativeHalf(state);
+	if (const char* block_cse = Common::ShaderEnv::Read("KYTY_PERF_BLOCK_CSE");
+	    state.ir4_enabled && block_cse != nullptr && block_cse[0] == '1' && block_cse[1] == '\0') {
+		state.builder.RunBlockCse();
+	}
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
 	                            "main", state.interface_variables);
 

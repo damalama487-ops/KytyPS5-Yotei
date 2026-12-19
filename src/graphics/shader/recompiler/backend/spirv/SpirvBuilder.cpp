@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
 
@@ -188,6 +189,15 @@ void Builder::AddFunction(std::span<const uint32_t> words) {
 	AppendInstructionWords(m_functions, words.data(), words.size());
 }
 
+void Builder::InsertRawFunctionWords(size_t offset, std::span<const uint32_t> raw_words) {
+	if (raw_words.empty()) {
+		return;
+	}
+	EXIT_IF(offset > m_functions.size() || m_unpatched_phi_incomings != 0);
+	m_functions.insert(m_functions.begin() + static_cast<std::vector<uint32_t>::difference_type>(offset),
+	                   raw_words.begin(), raw_words.end());
+}
+
 DeferredPhi Builder::AddDeferredPhi(uint32_t type, uint32_t result, size_t incoming_count) {
 	const DeferredPhi phi {m_functions.size()};
 	const auto word_count = static_cast<uint32_t>(3u + incoming_count * 2u);
@@ -238,6 +248,551 @@ std::vector<uint32_t> Builder::Build() const {
 	module.insert(module.end(), m_functions.begin(), m_functions.end());
 
 	return module;
+}
+
+namespace {
+
+struct BlockCseKey {
+	uint32_t              opcode = 0;
+	uint32_t              result_type = 0;
+	std::vector<uint32_t> operands;
+
+	bool operator==(const BlockCseKey& other) const = default;
+};
+
+struct BlockCseKeyHash {
+	size_t operator()(const BlockCseKey& key) const noexcept {
+		size_t h = std::hash<uint32_t>{}(key.opcode);
+		h ^= std::hash<uint32_t>{}(key.result_type) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+		for (const uint32_t w: key.operands) {
+			h ^= std::hash<uint32_t>{}(w) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+		}
+		return h;
+	}
+};
+
+bool IsCommutativeCseOp(spv::Op op) {
+	switch (op) {
+	case spv::OpIAdd:
+	case spv::OpIMul:
+	case spv::OpBitwiseOr:
+	case spv::OpBitwiseXor:
+	case spv::OpBitwiseAnd:
+	case spv::OpIEqual:
+	case spv::OpINotEqual:
+	case spv::OpFAdd:
+	case spv::OpFMul:
+	case spv::OpFOrdEqual:
+	case spv::OpFUnordEqual:
+	case spv::OpFOrdNotEqual:
+	case spv::OpFUnordNotEqual:
+	case spv::OpLogicalEqual:
+	case spv::OpLogicalNotEqual:
+	case spv::OpLogicalOr:
+	case spv::OpLogicalAnd:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool IsPureBlockCseOp(spv::Op op, bool& is_access_chain, bool& has_literals_after_first) {
+	is_access_chain          = false;
+	has_literals_after_first = false;
+	switch (op) {
+	case spv::OpAccessChain:
+		is_access_chain = true;
+		return true;
+	case spv::OpCompositeExtract:
+	case spv::OpCompositeInsert:
+	case spv::OpVectorShuffle:
+		has_literals_after_first = true;
+		return true;
+	case spv::OpIAdd:
+	case spv::OpISub:
+	case spv::OpIMul:
+	case spv::OpUDiv:
+	case spv::OpSDiv:
+	case spv::OpUMod:
+	case spv::OpSRem:
+	case spv::OpSMod:
+	case spv::OpShiftRightLogical:
+	case spv::OpShiftRightArithmetic:
+	case spv::OpShiftLeftLogical:
+	case spv::OpBitwiseOr:
+	case spv::OpBitwiseXor:
+	case spv::OpBitwiseAnd:
+	case spv::OpNot:
+	case spv::OpBitFieldInsert:
+	case spv::OpBitFieldSExtract:
+	case spv::OpBitFieldUExtract:
+	case spv::OpBitReverse:
+	case spv::OpBitCount:
+	case spv::OpSNegate:
+	case spv::OpFNegate:
+	case spv::OpFAdd:
+	case spv::OpFSub:
+	case spv::OpFMul:
+	case spv::OpFDiv:
+	case spv::OpFRem:
+	case spv::OpFMod:
+	case spv::OpIEqual:
+	case spv::OpINotEqual:
+	case spv::OpUGreaterThan:
+	case spv::OpSGreaterThan:
+	case spv::OpUGreaterThanEqual:
+	case spv::OpSGreaterThanEqual:
+	case spv::OpULessThan:
+	case spv::OpSLessThan:
+	case spv::OpULessThanEqual:
+	case spv::OpSLessThanEqual:
+	case spv::OpFOrdEqual:
+	case spv::OpFUnordEqual:
+	case spv::OpFOrdNotEqual:
+	case spv::OpFUnordNotEqual:
+	case spv::OpFOrdLessThan:
+	case spv::OpFUnordLessThan:
+	case spv::OpFOrdGreaterThan:
+	case spv::OpFUnordGreaterThan:
+	case spv::OpFOrdLessThanEqual:
+	case spv::OpFUnordLessThanEqual:
+	case spv::OpFOrdGreaterThanEqual:
+	case spv::OpFUnordGreaterThanEqual:
+	case spv::OpLogicalEqual:
+	case spv::OpLogicalNotEqual:
+	case spv::OpLogicalOr:
+	case spv::OpLogicalAnd:
+	case spv::OpLogicalNot:
+	case spv::OpSelect:
+	case spv::OpBitcast:
+	case spv::OpConvertFToU:
+	case spv::OpConvertFToS:
+	case spv::OpConvertSToF:
+	case spv::OpConvertUToF:
+	case spv::OpUConvert:
+	case spv::OpSConvert:
+	case spv::OpFConvert:
+	case spv::OpCompositeConstruct:
+	case spv::OpVectorExtractDynamic:
+	case spv::OpVectorInsertDynamic:
+	case spv::OpAny:
+	case spv::OpAll:
+	case spv::OpIsNan:
+	case spv::OpIsInf:
+		return true;
+	default:
+		return false;
+	}
+}
+
+uint32_t ResolveCseReplacement(const std::unordered_map<uint32_t, uint32_t>& replace_map, uint32_t id) {
+	while (true) {
+		const auto it = replace_map.find(id);
+		if (it == replace_map.end() || it->second == id) {
+			return id;
+		}
+		id = it->second;
+	}
+}
+
+bool RewriteInstructionOperands(spv::Op opcode, uint32_t* inst_words, uint32_t wc,
+                                const std::unordered_map<uint32_t, uint32_t>& replace_map) {
+	const auto rewrite_word = [&](uint32_t idx) {
+		if (idx < wc) {
+			inst_words[idx] = ResolveCseReplacement(replace_map, inst_words[idx]);
+		}
+	};
+
+	switch (opcode) {
+	// Control / declarations / literals only: never rewrite.
+	case spv::OpNop:
+	case spv::OpFunction:
+	case spv::OpFunctionParameter:
+	case spv::OpFunctionEnd:
+	case spv::OpLabel:
+	case spv::OpBranch:
+	case spv::OpReturn:
+	case spv::OpKill:
+	case spv::OpLoopMerge:
+	case spv::OpSelectionMerge:
+	case spv::OpLine:
+	case spv::OpUndef:
+		return true;
+
+	case spv::OpBranchConditional:
+	case spv::OpSwitch:
+		// Only condition / selector ID at word 1; labels and branch weights / case literals are untouched.
+		rewrite_word(1u);
+		return true;
+
+	case spv::OpVariable:
+		// [op, res_type, res_id, storage_class, optional initializer_id]
+		if (wc >= 5u) rewrite_word(4u);
+		return true;
+
+	case spv::OpLoad:
+		// [op, res_type, res_id, ptr_id, optional MemoryAccess...]
+		rewrite_word(3u);
+		return true;
+
+	case spv::OpStore:
+		// [op, ptr_id, obj_id, optional MemoryAccess...]
+		rewrite_word(1u);
+		rewrite_word(2u);
+		return true;
+
+	case spv::OpArrayLength:
+		// [op, res_type, res_id, struct_ptr_id, member_literal]
+		rewrite_word(3u);
+		return true;
+
+	case spv::OpCompositeExtract:
+		// [op, res_type, res_id, composite_id, literal_indices...]
+		rewrite_word(3u);
+		return true;
+
+	case spv::OpCompositeInsert:
+	case spv::OpVectorShuffle:
+		// [op, res_type, res_id, obj_or_v1_id, comp_or_v2_id, literal_indices...]
+		rewrite_word(3u);
+		rewrite_word(4u);
+		return true;
+
+	case spv::OpExtInst:
+		// [op, res_type, res_id, set_id, inst_literal, arg_ids...]
+		rewrite_word(3u);
+		for (uint32_t k = 5u; k < wc; k++) rewrite_word(k);
+		return true;
+
+	case spv::OpPhi:
+		// [op, res_type, res_id, val0, blk0, val1, blk1, ...]
+		for (uint32_t k = 3u; k + 1u < wc; k += 2u) rewrite_word(k);
+		return true;
+
+	case spv::OpImageFetch:
+	case spv::OpImageRead:
+	case spv::OpImageSampleImplicitLod:
+	case spv::OpImageSampleExplicitLod:
+		// [op, res_type, res_id, img/sampled, coord, optional ImageOperands mask, operand IDs...]
+		rewrite_word(3u);
+		rewrite_word(4u);
+		for (uint32_t k = 6u; k < wc; k++) rewrite_word(k);
+		return true;
+
+	case spv::OpImageSampleDrefImplicitLod:
+	case spv::OpImageSampleDrefExplicitLod:
+	case spv::OpImageGather:
+	case spv::OpImageDrefGather:
+		// [op, res_type, res_id, sampled, coord, dref/comp, optional ImageOperands mask, operand IDs...]
+		rewrite_word(3u);
+		rewrite_word(4u);
+		rewrite_word(5u);
+		for (uint32_t k = 7u; k < wc; k++) rewrite_word(k);
+		return true;
+
+	case spv::OpImageWrite:
+		// [op, image, coord, texel, optional ImageOperands mask, operand IDs...]
+		rewrite_word(1u);
+		rewrite_word(2u);
+		rewrite_word(3u);
+		for (uint32_t k = 5u; k < wc; k++) rewrite_word(k);
+		return true;
+
+	// Subgroup ops with literal GroupOperation at word 4:
+	case spv::OpGroupNonUniformIAdd:
+	case spv::OpGroupNonUniformFAdd:
+	case spv::OpGroupNonUniformIMul:
+	case spv::OpGroupNonUniformFMul:
+	case spv::OpGroupNonUniformSMin:
+	case spv::OpGroupNonUniformUMin:
+	case spv::OpGroupNonUniformFMin:
+	case spv::OpGroupNonUniformSMax:
+	case spv::OpGroupNonUniformUMax:
+	case spv::OpGroupNonUniformFMax:
+	case spv::OpGroupNonUniformBitwiseAnd:
+	case spv::OpGroupNonUniformBitwiseOr:
+	case spv::OpGroupNonUniformBitwiseXor:
+	case spv::OpGroupNonUniformLogicalAnd:
+	case spv::OpGroupNonUniformLogicalOr:
+	case spv::OpGroupNonUniformLogicalXor:
+	case spv::OpGroupNonUniformBallotBitCount:
+		rewrite_word(3u); // Execution scope
+		for (uint32_t k = 5u; k < wc; k++) rewrite_word(k); // Value (and optional ClusterSize)
+		return true;
+
+	// Void instructions whose operands (starting at word 1) are all IDs:
+	case spv::OpReturnValue:
+	case spv::OpAtomicStore:
+	case spv::OpControlBarrier:
+	case spv::OpMemoryBarrier:
+	case spv::OpSetMeshOutputsEXT:
+		for (uint32_t k = 1u; k < wc; k++) rewrite_word(k);
+		return true;
+
+	// ResultType + ResultId instructions whose operands (starting at word 3) are all IDs:
+	case spv::OpAccessChain:
+	case spv::OpFunctionCall:
+	case spv::OpCopyObject:
+	case spv::OpConvertUToPtr:
+	case spv::OpReadClockKHR:
+	case spv::OpImageTexelPointer:
+	case spv::OpSampledImage:
+	case spv::OpImageQuerySizeLod:
+	case spv::OpImageQuerySize:
+	case spv::OpImageQueryLod:
+	case spv::OpImageQueryLevels:
+	case spv::OpDot:
+	case spv::OpSMulExtended:
+	case spv::OpUMulExtended:
+	case spv::OpAtomicLoad:
+	case spv::OpAtomicExchange:
+	case spv::OpAtomicCompareExchange:
+	case spv::OpAtomicIAdd:
+	case spv::OpAtomicISub:
+	case spv::OpAtomicSMin:
+	case spv::OpAtomicUMin:
+	case spv::OpAtomicSMax:
+	case spv::OpAtomicUMax:
+	case spv::OpAtomicAnd:
+	case spv::OpAtomicOr:
+	case spv::OpAtomicXor:
+	case spv::OpGroupNonUniformElect:
+	case spv::OpGroupNonUniformAll:
+	case spv::OpGroupNonUniformAny:
+	case spv::OpGroupNonUniformAllEqual:
+	case spv::OpGroupNonUniformBallot:
+	case spv::OpGroupNonUniformShuffle:
+	case spv::OpGroupNonUniformBroadcast:
+	case spv::OpGroupNonUniformBroadcastFirst:
+	case spv::OpConvertPtrToU:
+	case spv::OpDPdx:
+	case spv::OpDPdy:
+	case spv::OpIAdd:
+	case spv::OpISub:
+	case spv::OpIMul:
+	case spv::OpUDiv:
+	case spv::OpSDiv:
+	case spv::OpUMod:
+	case spv::OpSRem:
+	case spv::OpSMod:
+	case spv::OpShiftRightLogical:
+	case spv::OpShiftRightArithmetic:
+	case spv::OpShiftLeftLogical:
+	case spv::OpBitwiseOr:
+	case spv::OpBitwiseXor:
+	case spv::OpBitwiseAnd:
+	case spv::OpNot:
+	case spv::OpBitFieldInsert:
+	case spv::OpBitFieldSExtract:
+	case spv::OpBitFieldUExtract:
+	case spv::OpBitReverse:
+	case spv::OpBitCount:
+	case spv::OpSNegate:
+	case spv::OpFNegate:
+	case spv::OpFAdd:
+	case spv::OpFSub:
+	case spv::OpFMul:
+	case spv::OpFDiv:
+	case spv::OpFRem:
+	case spv::OpFMod:
+	case spv::OpIEqual:
+	case spv::OpINotEqual:
+	case spv::OpUGreaterThan:
+	case spv::OpSGreaterThan:
+	case spv::OpUGreaterThanEqual:
+	case spv::OpSGreaterThanEqual:
+	case spv::OpULessThan:
+	case spv::OpSLessThan:
+	case spv::OpULessThanEqual:
+	case spv::OpSLessThanEqual:
+	case spv::OpFOrdEqual:
+	case spv::OpFUnordEqual:
+	case spv::OpFOrdNotEqual:
+	case spv::OpFUnordNotEqual:
+	case spv::OpFOrdLessThan:
+	case spv::OpFUnordLessThan:
+	case spv::OpFOrdGreaterThan:
+	case spv::OpFUnordGreaterThan:
+	case spv::OpFOrdLessThanEqual:
+	case spv::OpFUnordLessThanEqual:
+	case spv::OpFOrdGreaterThanEqual:
+	case spv::OpFUnordGreaterThanEqual:
+	case spv::OpLogicalEqual:
+	case spv::OpLogicalNotEqual:
+	case spv::OpLogicalOr:
+	case spv::OpLogicalAnd:
+	case spv::OpLogicalNot:
+	case spv::OpSelect:
+	case spv::OpBitcast:
+	case spv::OpConvertFToU:
+	case spv::OpConvertFToS:
+	case spv::OpConvertSToF:
+	case spv::OpConvertUToF:
+	case spv::OpUConvert:
+	case spv::OpSConvert:
+	case spv::OpFConvert:
+	case spv::OpCompositeConstruct:
+	case spv::OpVectorExtractDynamic:
+	case spv::OpVectorInsertDynamic:
+	case spv::OpAny:
+	case spv::OpAll:
+	case spv::OpIsNan:
+	case spv::OpIsInf:
+		for (uint32_t k = 3u; k < wc; k++) rewrite_word(k);
+		return true;
+
+	default:
+		// Fail-safe for any future opcode: caller protects all words of unrecognized opcodes.
+		return false;
+	}
+}
+
+} // namespace
+
+void Builder::RunBlockCse() {
+	if (m_functions.empty()) {
+		return;
+	}
+
+	std::unordered_set<uint32_t> protected_ids;
+	for (size_t i = 0; i < m_annotations.size();) {
+		const uint32_t wc = m_annotations[i] >> spv::WordCountShift;
+		if (wc == 0 || i + wc > m_annotations.size()) break;
+		if (wc >= 2u) {
+			protected_ids.insert(m_annotations[i + 1u]);
+		}
+		i += wc;
+	}
+	for (size_t i = 0; i < m_debug.size();) {
+		const uint32_t wc = m_debug[i] >> spv::WordCountShift;
+		if (wc == 0 || i + wc > m_debug.size()) break;
+		const auto op = static_cast<spv::Op>(m_debug[i] & spv::OpCodeMask);
+		if ((op == spv::OpName || op == spv::OpMemberName) && wc >= 2u) {
+			protected_ids.insert(m_debug[i + 1u]);
+		}
+		i += wc;
+	}
+
+	std::unordered_map<uint32_t, spv::StorageClass> ptr_storage_class;
+	for (size_t i = 0; i < m_declarations.size();) {
+		const uint32_t wc = m_declarations[i] >> spv::WordCountShift;
+		if (wc == 0 || i + wc > m_declarations.size()) break;
+		const auto op = static_cast<spv::Op>(m_declarations[i] & spv::OpCodeMask);
+		if (op == spv::OpTypePointer && wc >= 4u) {
+			ptr_storage_class.emplace(m_declarations[i + 1u],
+			                          static_cast<spv::StorageClass>(m_declarations[i + 2u]));
+		}
+		i += wc;
+	}
+
+	// Pre-pass: protect all operand words of any opcode not explicitly handled by RewriteInstructionOperands,
+	// so CSE can never delete an ID referenced by an unrecognized instruction.
+	const std::unordered_map<uint32_t, uint32_t> empty_map;
+	for (size_t i = 0; i < m_functions.size();) {
+		const uint32_t wc = m_functions[i] >> spv::WordCountShift;
+		if (wc == 0 || i + wc > m_functions.size()) break;
+		const auto op = static_cast<spv::Op>(m_functions[i] & spv::OpCodeMask);
+		if (!RewriteInstructionOperands(op, nullptr, 0u, empty_map)) {
+			for (uint32_t k = 1u; k < wc; k++) {
+				protected_ids.insert(m_functions[i + k]);
+			}
+		}
+		i += wc;
+	}
+
+	std::vector<uint32_t> new_functions;
+	new_functions.reserve(m_functions.size());
+
+	std::unordered_map<uint32_t, uint32_t>                     replace_map;
+	std::unordered_map<BlockCseKey, uint32_t, BlockCseKeyHash> expr_table;
+	size_t                                                     func_start_in_new = 0;
+
+	const auto finish_function_rewrite = [&]() {
+		if (replace_map.empty()) return;
+		// Second pass over the emitted function to rewrite forward references (e.g. loop-header OpPhi back-edges).
+		for (size_t pos = func_start_in_new; pos < new_functions.size();) {
+			const uint32_t fwc = new_functions[pos] >> spv::WordCountShift;
+			if (fwc == 0 || pos + fwc > new_functions.size()) break;
+			const auto fop = static_cast<spv::Op>(new_functions[pos] & spv::OpCodeMask);
+			RewriteInstructionOperands(fop, new_functions.data() + pos, fwc, replace_map);
+			pos += fwc;
+		}
+	};
+
+	for (size_t i = 0; i < m_functions.size();) {
+		const uint32_t wc = m_functions[i] >> spv::WordCountShift;
+		if (wc == 0 || i + wc > m_functions.size()) {
+			new_functions.insert(new_functions.end(), m_functions.begin() + i, m_functions.end());
+			break;
+		}
+		const auto op = static_cast<spv::Op>(m_functions[i] & spv::OpCodeMask);
+
+		std::vector<uint32_t> inst(m_functions.begin() + i, m_functions.begin() + i + wc);
+		if (!replace_map.empty()) {
+			RewriteInstructionOperands(op, inst.data(), wc, replace_map);
+		}
+
+		if (op == spv::OpFunction) {
+			expr_table.clear();
+			replace_map.clear();
+			func_start_in_new = new_functions.size();
+			new_functions.insert(new_functions.end(), inst.begin(), inst.end());
+			i += wc;
+			continue;
+		}
+		if (op == spv::OpFunctionEnd) {
+			finish_function_rewrite();
+			expr_table.clear();
+			replace_map.clear();
+			new_functions.insert(new_functions.end(), inst.begin(), inst.end());
+			i += wc;
+			continue;
+		}
+		if (op == spv::OpLabel) {
+			expr_table.clear();
+			new_functions.insert(new_functions.end(), inst.begin(), inst.end());
+			i += wc;
+			continue;
+		}
+
+		bool is_access_chain          = false;
+		bool has_literals_after_first = false;
+		bool eligible = wc >= 4u && IsPureBlockCseOp(op, is_access_chain, has_literals_after_first);
+		if (eligible && is_access_chain) {
+			const auto sc_it = ptr_storage_class.find(inst[1u]);
+			if (sc_it == ptr_storage_class.end() ||
+			    (sc_it->second != spv::StorageClassStorageBuffer &&
+			     sc_it->second != spv::StorageClassUniform)) {
+				eligible = false;
+			}
+		}
+
+		if (eligible) {
+			const uint32_t res_type = inst[1u];
+			const uint32_t res_id   = inst[2u];
+			if (!protected_ids.contains(res_id)) {
+				BlockCseKey key;
+				key.opcode      = static_cast<uint32_t>(op);
+				key.result_type = res_type;
+				key.operands.assign(inst.begin() + 3u, inst.end());
+				if (!has_literals_after_first && key.operands.size() == 2u &&
+				    IsCommutativeCseOp(op) && key.operands[0] > key.operands[1]) {
+					std::swap(key.operands[0], key.operands[1]);
+				}
+				if (const auto hit = expr_table.find(key); hit != expr_table.end()) {
+					replace_map[res_id] = hit->second;
+					i += wc;
+					continue;
+				}
+				expr_table.emplace(std::move(key), res_id);
+			}
+		}
+
+		new_functions.insert(new_functions.end(), inst.begin(), inst.end());
+		i += wc;
+	}
+
+	m_functions.swap(new_functions);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv

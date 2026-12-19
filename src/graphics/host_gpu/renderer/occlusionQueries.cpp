@@ -271,15 +271,21 @@ bool OcclusionQueries::Dump(CommandBuffer& buffer, uint64_t address) {
 	}
 	ResetAhead(buffer.Handle());
 	m_dumps++;
-	static std::atomic_uint logged {0};
-	if (logged.fetch_add(1) < 64u || (m_dumps % 4096u) == 0u || uncounted) {
-		std::fprintf(stderr,
-		             "OCCLUSION_DUMP frame=%u addr=0x%llx %s host_queries=%llu cpu_summed=%llu open=%zu%s dumps=%llu "
-		             "marker=[%s]\n",
-		             DebugPresentCount().load(), static_cast<unsigned long long>(address), is_end ? "end" : "begin",
-		             static_cast<unsigned long long>(end - first), static_cast<unsigned long long>(cpu_summed),
-		             m_open.size(), uncounted ? " UNCOUNTED" : "", static_cast<unsigned long long>(m_dumps),
-		             DebugMarkerPath().c_str());
+	static const bool diag_occlusion_dump = [] {
+		const char* v = std::getenv("KYTY_DIAG_OCCLUSION_DUMP");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	if (diag_occlusion_dump) {
+		static std::atomic_uint logged {0};
+		if (logged.fetch_add(1) < 64u || (m_dumps % 4096u) == 0u || uncounted) {
+			std::fprintf(stderr,
+			             "OCCLUSION_DUMP frame=%u addr=0x%llx %s host_queries=%llu cpu_summed=%llu open=%zu%s dumps=%llu "
+			             "marker=[%s]\n",
+			             DebugPresentCount().load(), static_cast<unsigned long long>(address), is_end ? "end" : "begin",
+			             static_cast<unsigned long long>(end - first), static_cast<unsigned long long>(cpu_summed),
+			             m_open.size(), uncounted ? " UNCOUNTED" : "", static_cast<unsigned long long>(m_dumps),
+			             DebugMarkerPath().c_str());
+		}
 	}
 	return true;
 }

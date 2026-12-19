@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/memoryAudit.h"
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "graphics/guest_gpu/chunkCensus.h"
 #include "graphics/guest_gpu/chunkLead.h"
@@ -5049,7 +5050,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	// binding of the same bytes cannot take a stream copy of what the shader writes through BDA.
 	for (const auto& range: prepared.indirect_ranges) {
 		if (range.resident == 0u) continue;
-		(void)m_context.GetBufferCache().ObtainBdaRange(range.address, range.resident, range.written, range.id);
+		const auto [resident, audit_offset] = m_context.GetBufferCache().ObtainBdaRange(range.address, range.resident, range.written, range.id);
+		if (resident && MemoryAudit::Window())
+			MemoryAudit::Buf('s', program.shader_hash, static_cast<unsigned>(program.stage), "BDA-candidate", 0,
+			                 range.written ? "RW?" : "R?", resident->Handle(), audit_offset, range.address, range.resident);
 		if (range.written) {
 			if (TextureCache::OwnerMode() != 0u) {
 				// D4c (KYTY_FIX_IMAGE_MEMORY_OWNER write-back): a written device-address range.
@@ -5117,6 +5121,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			for (size_t i = 0; i < m_gpu_word_values.size(); ++i) {
 				const auto [index, value, guest] = m_gpu_word_values[i];
 				std::memcpy(mapped + i * sizeof(uint32_t), &value, sizeof(uint32_t));
+				if (MemoryAudit::Window())
+					MemoryAudit::Buf('s', program.shader_hash, static_cast<unsigned>(program.stage), "SRT-word-staged", index, "R",
+					                 stream.Handle(), offset + i * sizeof(uint32_t), guest, sizeof(uint32_t));
 				const auto& word = words[index];
 				const auto  host = base + i * sizeof(uint32_t);
 				if (word.verify != UINT32_MAX) BufferCache::NoteGpuWordBind(host, guest);
@@ -5141,6 +5148,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			for (size_t i = first; i <= last; ++i) {
 				const auto& word = words[m_gpu_word_addresses[i].second];
 				const auto  host = device + (m_gpu_word_addresses[i].first - start);
+				if (MemoryAudit::Window())
+					MemoryAudit::Buf('s', program.shader_hash, static_cast<unsigned>(program.stage), "SRT-word", m_gpu_word_addresses[i].second,
+					                 "R", buffer->Handle(), host - buffer->BufferDeviceAddress(), m_gpu_word_addresses[i].first, sizeof(uint32_t));
 				if (word.verify != UINT32_MAX) {
 					// Bits 56..: what was over the word when it was bound (1 deferred label, 2 pending CP write, 4 GPU-modified
 					// page, 8 GPU-dirty bytes).

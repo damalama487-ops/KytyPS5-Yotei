@@ -17,6 +17,32 @@
      "on": "b90f00000090"
     }
    ]
+  },
+  {
+   "key": "yotei_perf_pack",
+   "name": "Yotei performance & anti-hitch pack (v0.2.1)",
+   "title": "Yotei performance & anti-hitch pack (v0.2.1)",
+   "gain": "higher FPS & fewer hitches",
+   "description": "Applies tuned v0.2.1 emulator environment settings (ReBAR readback 1024 KiB, VRR immediate flip, zero-staging depth, direct subword stores, SPIR-V opt disk cache, Wave64 and BDA MapTime span=128 tuning).",
+   "default": true,
+   "env": {
+    "KYTY_BAR_READS": "1",
+    "KYTY_PERF_BAR_LIMIT_KIB": "1024",
+    "KYTY_PERF_DIRECT_RANGES": "0x2010000000-0x2015e00000,0x5033380000-0x5033480000,0x503386c000-0x503396c000",
+    "KYTY_GPU_THREAD_CPUS": "off",
+    "KYTY_PERF_VRR_IMMEDIATE_FLIP": "1",
+    "KYTY_PERF_ZERO_STAGING_DEPTH": "1",
+    "KYTY_PERF_AC_META_HOIST": "1",
+    "KYTY_PERF_BUFFER_ADDR_REUSE": "1",
+    "KYTY_PERF_DIRECT_SUBWORD_STORE": "1",
+    "KYTY_PERF_WAVE64_FORCE_PAIR": "825e5c8ef128d7b3,9a3b6ccf01234419,c090c3b09e01e362",
+    "KYTY_PERF_WAVE64_FORCE_LANES": "373f8dca356439bb,d0bbff78032edd55,e9e71fa1331091b0,f166de5295d00708",
+    "KYTY_PERF_SPIRV_OPT": "0867a684b8afe55f,373f8dca356439bb,9a3b6ccf01234419,aa5cc4c83f4329a6,c090c3b09e01e362,c7d0fb51c6c469e9,c979f9f43c0dacb3,e10e9cb1b1d29914",
+    "KYTY_PERF_SPIRV_OPT_DISK_CACHE": "1",
+    "KYTY_BDA_MAPTIME_SPAN": "128",
+    "KYTY_BDA_MAPTIME_UPFRONT": "0",
+    "KYTY_DIAG_OCCLUSION_DUMP": "0"
+   }
   }
  ]
 }

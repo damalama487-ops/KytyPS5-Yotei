@@ -11,6 +11,11 @@ namespace Libs::Graphics {
 class RenderContext;
 struct PreparedBindings;
 struct ShaderComputeInputInfo;
+namespace ShaderRecompiler::IR {
+struct CompiledShaderInfo;
+struct ResourceSnapshot;
+struct ResourceSpecialization;
+} // namespace ShaderRecompiler::IR
 } // namespace Libs::Graphics
 
 // KYTY_DIAG_TWIN_DISPATCH=<hex shader hash>[:<n>[:<hex variant bits>]] (diagnostic, default off; measurement only):
@@ -34,8 +39,9 @@ namespace Libs::Graphics::TwinDispatch {
 
 // The B program and pipeline of a selected dispatch (program null: not selected).
 struct Twin {
-	const ShaderRecompiler::IR::CompiledShaderInfo* program  = nullptr;
-	const PipelineCache::Pipeline*                  pipeline = nullptr;
+	const ShaderRecompiler::IR::CompiledShaderInfo*     program        = nullptr;
+	const PipelineCache::Pipeline*                      pipeline       = nullptr;
+	const ShaderRecompiler::IR::ResourceSpecialization* specialization = nullptr;
 };
 [[nodiscard]] bool Requested();
 [[nodiscard]] inline bool Enabled() {
@@ -45,12 +51,13 @@ struct Twin {
 // `info`: the dispatch's inputs as they were before its own lookup. Looked up with the table mode off (today's
 // descriptors), before anything of the dispatch is recorded (a program miss compiles here).
 Twin LookUp(RenderContext& context, const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh, uint64_t hash,
-            ShaderComputeInputInfo& info);
+            const ShaderComputeInputInfo& a_info);
 // Records the originals' copy, B (`dispatch` records its dispatch command), B's results' copy and the restore; A is
 // recorded next by the caller (which binds A's pipeline again). False: no twin (not selected or skipped).
 bool Begin(RenderContext& context, vk::CommandBuffer command, const Twin& twin,
            const ShaderRecompiler::IR::CompiledShaderInfo& program, const PipelineCache::Pipeline& pipeline,
            const PreparedBindings& bindings, const ShaderRecompiler::IR::ResourceSnapshot& resources,
+           const ShaderRecompiler::IR::ResourceSpecialization* a_specialization,
            const std::function<void()>& dispatch);
 // After A's dispatch command: A's results' copy, then the comparison once the GPU finished (priority thread).
 void End(RenderContext& context, vk::CommandBuffer command, uint64_t hash);

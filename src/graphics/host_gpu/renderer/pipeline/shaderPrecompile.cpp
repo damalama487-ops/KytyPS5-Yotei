@@ -7,6 +7,7 @@
 #include "common/envDefaults.h"
 #include "common/envRead.h"
 #include "common/logging/log.h"
+#include "common/pipelineCacheDir.h"
 #include "common/shaderEnv.h"
 #include "common/startupTrace.h"
 #include "common/stringUtils.h"
@@ -117,19 +118,33 @@ std::once_flag     g_quick_exit_registered;
 
 using Specialization = ShaderRecompiler::IR::ResourceSpecialization;
 
+// ShaderStageRuntime gained a 4th runtime-only pointer (`specialization`) that is never serialized
+// (WriteInput/WriteVertexInput/WritePixelInput omit `stage`, Read* zero it). Subtract its exact
+// size delta so .journal and .kyhints remain binary-compatible with KyTy v0.1.6.
+constexpr size_t StageRuntimeV016Bytes = 3u * sizeof(void*);
+static_assert(sizeof(ShaderStageRuntime) >= StageRuntimeV016Bytes);
+static_assert(sizeof(ShaderStageRuntime) - StageRuntimeV016Bytes == sizeof(ShaderStageRuntime::specialization));
+static_assert(alignof(ShaderStageRuntime) == alignof(void*));
+static_assert((sizeof(ShaderStageRuntime) - StageRuntimeV016Bytes) % alignof(ShaderStageRuntime) == 0u);
+constexpr size_t StageRuntimeDeltaBytes = sizeof(ShaderStageRuntime) - StageRuntimeV016Bytes;
+static_assert(sizeof(ShaderComputeInputInfo) > StageRuntimeDeltaBytes);
+static_assert(sizeof(ShaderVertexInputInfo) > StageRuntimeDeltaBytes);
+static_assert(sizeof(ShaderPixelInputInfo) > StageRuntimeDeltaBytes);
+
 // Records only load into the same layouts they were written from.
 uint64_t SchemaFingerprint() {
 	const auto text = fmt::format("v{} B{} I{} S{} C{}", JournalVersion, sizeof(Specialization::Buffer),
 	                              sizeof(Specialization::Image), sizeof(Specialization::Sampler),
-	                              sizeof(ShaderComputeInputInfo));
+	                              sizeof(ShaderComputeInputInfo) - StageRuntimeDeltaBytes);
 	return XXH3_64bits(text.data(), text.size());
 }
 
 uint64_t GraphicsSchemaFingerprint() {
 	const auto text = fmt::format("v{} B{} I{} S{} V{} P{} R{} K{} C{}", GraphicsJournalVersion,
 	                              sizeof(Specialization::Buffer), sizeof(Specialization::Image),
-	                              sizeof(Specialization::Sampler), sizeof(ShaderVertexInputInfo),
-	                              sizeof(ShaderPixelInputInfo), ShaderVertexInputInfo::RES_MAX,
+	                              sizeof(Specialization::Sampler),
+	                              sizeof(ShaderVertexInputInfo) - StageRuntimeDeltaBytes,
+	                              sizeof(ShaderPixelInputInfo) - StageRuntimeDeltaBytes, ShaderVertexInputInfo::RES_MAX,
 	                              sizeof(PipelineStaticParameters), RENDER_COLOR_ATTACHMENTS_MAX);
 	return XXH3_64bits(text.data(), text.size());
 }
@@ -665,6 +680,7 @@ bool Deserialize(std::span<const uint32_t> words, PrecompileStageRecord& record,
 	record.spirv_hash = r.U64();
 	record.revision   = r.U64();
 	if (!r.ok || !r.AtEnd() || (record.code.empty() && !hint)) return false;
+	record.compute.compute_variant = DefaultComputeVariant(record.shader_hash);
 	BuildStageStaticKey(record.compute, record.static_key);
 	return true;
 }
@@ -1606,6 +1622,7 @@ bool PrecompileHintsImport(const GraphicContext& graphics, const std::filesystem
 		if (record.stage == ShaderType::Compute) {
 			// The host's subgroup size, as the program lookup sets it (GetComputeProgram).
 			record.compute.host_subgroup_size = subgroup;
+			record.compute.compute_variant    = DefaultComputeVariant(record.shader_hash);
 			BuildStageStaticKey(record.compute, record.static_key);
 			compute_records.push_back(std::move(record));
 		} else {
@@ -1823,10 +1840,21 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 	std::call_once(g_quick_exit_registered, [] { std::at_quick_exit(OnQuickExit); });
 }
 
+void ShaderPrecompiler::FlushForQuickExit() {
+	std::lock_guard lock(m_mutex);
+	m_quitting = true;
+	if (m_journal != nullptr) std::fflush(m_journal);
+	if (m_graphics_journal != nullptr) std::fflush(m_graphics_journal);
+	if (m_disk != nullptr) m_disk->Flush();
+}
+
 void ShaderPrecompiler::OnQuickExit() {
 	if (ShaderPrecompiler* self = g_quick_exit_target; self != nullptr) {
 		std::lock_guard lock(self->m_mutex);
 		self->m_quitting = true;
+		if (self->m_journal != nullptr) std::fflush(self->m_journal);
+		if (self->m_graphics_journal != nullptr) std::fflush(self->m_graphics_journal);
+		if (self->m_disk != nullptr) self->m_disk->Flush();
 		self->m_inflight.clear();
 		self->WriteInflightLocked();
 	}
@@ -2158,7 +2186,11 @@ void ShaderPrecompiler::WriteJournalLocked() {
 		const bool written = std::fflush(f) == 0 && std::ferror(f) == 0;
 		std::fclose(f);
 		if (written) {
-			std::filesystem::rename(temp_path, m_journal_path, ec);
+			if (m_journal != nullptr) {
+				std::fclose(m_journal);
+				m_journal = nullptr;
+			}
+			(void)Common::AtomicReplaceFile(temp_path, m_journal_path);
 		}
 	}
 	m_journal = std::fopen(m_journal_path.string().c_str(), "ab");
@@ -2187,7 +2219,11 @@ void ShaderPrecompiler::WriteGraphicsJournalLocked() {
 		const bool written = std::fflush(f) == 0 && std::ferror(f) == 0;
 		std::fclose(f);
 		if (written) {
-			std::filesystem::rename(temp_path, m_graphics_journal_path, ec);
+			if (m_graphics_journal != nullptr) {
+				std::fclose(m_graphics_journal);
+				m_graphics_journal = nullptr;
+			}
+			(void)Common::AtomicReplaceFile(temp_path, m_graphics_journal_path);
 		}
 	}
 	m_graphics_journal = std::fopen(m_graphics_journal_path.string().c_str(), "ab");

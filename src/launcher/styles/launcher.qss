@@ -39,6 +39,8 @@ QWidget#display_body,
 QWidget#graphics_body,
 QWidget#page_shaders,
 QWidget#page_advanced,
+QWidget#page_controls,
+QWidget#controls_body,
 QWidget#shaders_body,
 QWidget#advanced_body,
 QWidget#updates_section {
@@ -48,6 +50,7 @@ QWidget#updates_section {
 QScrollArea#display_scroll,
 QScrollArea#graphics_scroll,
 QScrollArea#shaders_scroll,
+QScrollArea#controls_scroll,
 QScrollArea#advanced_scroll {
     background: @bg-page;
     border: none;
@@ -491,4 +494,92 @@ QPushButton[shaderState="todo"] {
 }
 QPushButton[shaderState="done"] {
     border: 2px solid #4f8a3c;
+}
+
+/* ---- Controls page & high-contrast input widgets (v0.2.1) ---- */
+
+QSlider#controls_vibration::groove:horizontal,
+QSlider#controls_speaker_volume::groove:horizontal {
+    height: 6px;
+    background: @track-bg;
+    border-radius: 3px;
+}
+
+QSlider#controls_vibration::sub-page:horizontal,
+QSlider#controls_speaker_volume::sub-page:horizontal {
+    height: 6px;
+    background: @accent-default;
+    border-radius: 3px;
+}
+
+QSlider#controls_vibration::handle:horizontal,
+QSlider#controls_speaker_volume::handle:horizontal {
+    width: 18px;
+    height: 18px;
+    margin: -6px 0;
+    background: @ink;
+    border: 2px solid @paper-light;
+    border-radius: 9px;
+}
+
+QSlider#controls_vibration::handle:horizontal:hover,
+QSlider#controls_speaker_volume::handle:horizontal:hover {
+    background: @accent-default;
+}
+
+QTreeWidget#controls_bindings_tree {
+    background: @bg-field;
+    alternate-background-color: @bg-page;
+    color: @text-primary;
+    border: 1px solid @border-default;
+    border-radius: 8px;
+    outline: 0;
+}
+
+QTreeWidget#controls_bindings_tree::item {
+    color: @text-primary;
+    padding: 6px 8px;
+    border: none;
+}
+
+QTreeWidget#controls_bindings_tree::item:selected {
+    background: @ink;
+    color: @paper-light;
+}
+
+QTreeWidget#controls_bindings_tree QHeaderView::section {
+    background: @ink;
+    color: @paper-light;
+    border: none;
+    border-right: 1px solid @ink-2;
+    padding: 8px 10px;
+    font-weight: 600;
+}
+
+QSpinBox#controls_rumble_floor,
+QDoubleSpinBox#controls_mouse_sensitivity,
+QLineEdit#controls_lightbar_color,
+QLineEdit#controls_mic_device {
+    background: @bg-field;
+    color: @text-primary;
+    border: 1px solid @border-default;
+    border-radius: 8px;
+    padding: 0 10px;
+    min-height: 34px;
+}
+
+QSpinBox#controls_rumble_floor:focus,
+QDoubleSpinBox#controls_mouse_sensitivity:focus,
+QLineEdit#controls_lightbar_color:focus,
+QLineEdit#controls_mic_device:focus {
+    border-color: @border-strong;
+}
+
+QCheckBox {
+    color: @text-primary;
+}
+
+QCheckBox[toggle="true"] {
+    color: @text-primary;
+    spacing: 12px;
 }

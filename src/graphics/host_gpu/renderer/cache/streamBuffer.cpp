@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/memoryAudit.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/gpuCheckpoints.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -11,6 +12,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/host_gpu/renderer/syncTimeline.h"
+#include "graphics/host_gpu/renderer/waitBreakdown.h"
 
 #include <atomic>
 #include <bit>
@@ -153,6 +155,8 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
 	m_buffer = native_buffer;
+	MemoryAudit::RememberBuffer(graphics, m_buffer, cpu_address, size, allocation_result.size,
+	                            allocation_result.memoryType, static_cast<uint32_t>(usage));
 	if (with_bda) {
 		vk::BufferDeviceAddressInfo address_info {};
 		address_info.buffer = m_buffer;
@@ -214,7 +218,9 @@ vk::DeviceMemory Buffer::ImportGuestMemory(GraphicContext& graphics, uint64_t cp
 	allocate.allocationSize  = size;
 	allocate.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(types));
 	vk::DeviceMemory memory  = nullptr;
-	return graphics.device.allocateMemory(&allocate, nullptr, &memory) == vk::Result::eSuccess ? memory : nullptr;
+	if (graphics.device.allocateMemory(&allocate, nullptr, &memory) != vk::Result::eSuccess) return nullptr;
+	MemoryAudit::RememberImport(memory, allocate.memoryTypeIndex);
+	return memory;
 }
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, GuestDirectTag tag, uint64_t cpu_address,
@@ -252,6 +258,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, GuestDirec
 		m_device_address    = graphics.device.getBufferAddress(view_address);
 		EXIT_IF(m_device_address == 0);
 		m_coherent = true;
+		MemoryAudit::RememberBuffer(graphics, m_buffer, cpu_address, size, size, UINT32_MAX, 0, m_direct_memory);
 		return;
 	}
 	const uint32_t types = HostPointerTypeBits(graphics, cpu_address) & requirements.memoryTypeBits;
@@ -282,9 +289,12 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, GuestDirec
 	m_device_address    = graphics.device.getBufferAddress(address_info);
 	EXIT_IF(m_device_address == 0);
 	m_coherent = true;
+	MemoryAudit::RememberBuffer(graphics, m_buffer, cpu_address, size, allocate.allocationSize,
+	                            allocate.memoryTypeIndex, 0, m_direct_memory);
 }
 
 Buffer::~Buffer() {
+	MemoryAudit::ForgetBuffer(m_buffer);
 	if (m_direct_memory != nullptr) {
 		CommandRecorder::DrainBeforeDestroy(); // (as below)
 		m_graphics->device.destroyBuffer(m_buffer, nullptr);
@@ -515,6 +525,7 @@ bool StreamBuffer::WaitPendingOperations(const std::vector<Watch>& watches,
 			return false;
 		}
 		SyncTimeline::SiteScope timeline_site(SyncTimeline::Site::StreamWrap); // KYTY_TRACE_SYNC_TIMELINE
+		WaitBreakdown::Scope    wb_scope(WaitBreakdown::Site::StreamWrap);
 		Scheduler().Wait(watch.tick);
 		if (Usage() == MemoryUsage::Download) {
 			Scheduler().WaitPriorityOperations(watch.tick);

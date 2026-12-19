@@ -4,7 +4,9 @@
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
+#include <atomic>
 #include <cinttypes>
+#include <cstdio>
 #include <cstring>
 
 namespace Libs::LibGen5::VrrStatus {
@@ -56,8 +58,24 @@ static KYTY_SYSV_ABI int VideoOutVrrStatus_gWT7X8H0bYs(int handle, void* status)
 	}
 
 	// The guest's private status layout extends the 0x30-byte output status
-	// with an 8-byte VRR range. GetOutputStatus clears flags, including bit 4 (VRR off).
-	std::memset(static_cast<uint8_t*>(status) + 0x30, 0, 0x08);
+	// with an 8-byte VRR range: uint16_t min_hz, max_hz, cur_max_hz, reserved.
+	// GetOutputStatus sets bit 4 of flags when KYTY_PERF_VRR_IMMEDIATE_FLIP=2.
+	if (VideoOut::VrrImmediateFlipMode() >= 2) {
+		const uint16_t vrr_range[4] {48, 120, 60, 0};
+		std::memcpy(static_cast<uint8_t*>(status) + 0x30, vrr_range, sizeof(vrr_range));
+		static std::atomic_bool logged {false};
+		if (!logged.exchange(true, std::memory_order_relaxed)) {
+			std::fprintf(stderr, "VRR_DIAG get_vrr_status handle=%d vrr=ON range=48..120@60\n", handle);
+		}
+	} else {
+		std::memset(static_cast<uint8_t*>(status) + 0x30, 0, 0x08);
+		if (VideoOut::VrrImmediateFlipMode() == 1) {
+			static std::atomic_bool logged {false};
+			if (!logged.exchange(true, std::memory_order_relaxed)) {
+				std::fprintf(stderr, "VRR_DIAG get_vrr_status handle=%d vrr=OFF\n", handle);
+			}
+		}
+	}
 	return OK;
 }
 

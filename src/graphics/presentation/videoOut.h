@@ -109,6 +109,9 @@ KYTY_SYSV_ABI int VideoOutLatencyMeasureSetStartPoint(int handle, uint32_t point
 KYTY_SYSV_ABI int VideoOutColorSettingsSetGamma(VideoOutColorSettings* settings, float gamma);
 KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* settings);
 
+// KYTY_PERF_VRR_IMMEDIATE_FLIP: 0=stock 60Hz tick flip, 1=event-driven flip, 2=event-driven flip + PS5 VRR ON.
+[[nodiscard]] int VrrImmediateFlipMode() noexcept;
+
 } // namespace Libs::VideoOut
 
 #endif /* EMULATOR_INCLUDE_EMULATOR_GRAPHICS_VIDEOOUT_H_ */

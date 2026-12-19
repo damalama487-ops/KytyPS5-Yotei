@@ -6,6 +6,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
+#include "common/hostGamepadBindings.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -19,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -124,11 +126,12 @@ public:
 	void Button(int id, uint32_t button, bool down);
 	void Axis(int id, Axis axis, int value);
 	void RightStick(int id, int x, int y);
-	void TouchPad(int id, int finger, bool down, float x, float y);
+	void TouchPad(int id, int finger, bool down, float x, float y, bool presses_button);
 	void Motion(int id, Sensor sensor, const float* data, uint64_t time_us);
 	void SetMotionSensorState(bool enable);
 	void ResetOrientation();
 	void ToggleGyroEmulation(int id);
+	void SetGyroEmulation(int id, bool enabled);
 	void ResetInputState();
 	void GetConnectionInfo(bool* flag, int* count);
 	void SetVibration(uint8_t large_motor, uint8_t small_motor);
@@ -151,8 +154,11 @@ private:
 	const int m_player;
 
 	void AddState();
+	void MixButtons();
+	void MixAxis(int id, Controller::Axis axis, int value);
 	// Emulated tilt: the right stick drives pitch and roll instead of the stick axes.
 	void UpdateEmulatedTilt();
+	void SetGyroEmulationLocked(bool enabled);
 	// Apply cached output without changing its game-requested lifetime; caller holds m_mutex.
 	void ApplyVibration();
 	bool SendTriggerEffect(const PadTriggerEffectParam& param);
@@ -171,6 +177,13 @@ private:
 	// Accelerometer gravity direction in the reset frame.
 	std::array<float, 3> m_up_reference {0.0f, 1.0f, 0.0f};
 	bool                 m_up_reference_valid = false;
+	struct DeviceInput {
+		uint32_t buttons = 0;
+		std::array<int, static_cast<int>(Controller::Axis::AxisMax)> axes {128, 128, 128, 128, 0, 0};
+	};
+	DeviceInput m_keyboard;
+	DeviceInput m_gamepad;
+	bool m_keyboard_touch_click = false;
 	ControllerState  m_state;
 	ControllerState  m_states[STATES_MAX];
 	bool             m_obtained[STATES_MAX] {};
@@ -509,6 +522,9 @@ void GameController::SetDevices(int active_id) {
 	m_active_id     = active_id;
 	m_connected     = new_connected;
 	m_state         = {};
+	m_keyboard      = {};
+	m_gamepad       = {};
+	m_keyboard_touch_click = false;
 	m_gyro_time     = 0;
 	m_gyro_emulation = false;
 	m_emulated_time  = 0;
@@ -548,69 +564,66 @@ void GameController::AddState() {
 	m_states_num++;
 }
 
+void GameController::MixButtons() {
+	m_state.buttons = m_keyboard.buttons | m_gamepad.buttons;
+	if (m_keyboard_touch_click) m_state.buttons |= PAD_BUTTON_TOUCH_PAD;
+	if (m_state.axes[static_cast<int>(Axis::TriggerLeft)] != 0) m_state.buttons |= PAD_BUTTON_L2;
+	if (m_state.axes[static_cast<int>(Axis::TriggerRight)] != 0) m_state.buttons |= PAD_BUTTON_R2;
+}
+
 void GameController::Button(int id, uint32_t button, bool down) {
 	Common::LockGuard lock(m_mutex);
-
-	// Keyboard events are routed to the configured player's port.
 	if (m_active_id == id || id == HOST_INPUT_CONTROLLER_ID) {
 		m_state.time = LibKernel::KernelGetProcessTime();
-
-		m_state.buttons = down ? m_state.buttons | button : m_state.buttons & ~button;
-
+		auto& input = id == HOST_INPUT_CONTROLLER_ID ? m_keyboard : m_gamepad;
+		input.buttons = down ? input.buttons | button : input.buttons & ~button;
+		MixButtons();
 		AddState();
+	}
+}
+
+void GameController::MixAxis(int id, Controller::Axis axis, int value) {
+	const auto axis_id = static_cast<int>(axis);
+	EXIT_IF(axis_id < 0 || axis_id >= static_cast<int>(Controller::Axis::AxisMax));
+	auto& input = id == HOST_INPUT_CONTROLLER_ID ? m_keyboard : m_gamepad;
+	input.axes[axis_id] = value;
+	const bool trigger = axis == Controller::Axis::TriggerLeft || axis == Controller::Axis::TriggerRight;
+	const int keyboard = m_keyboard.axes[axis_id];
+	const int gamepad = m_gamepad.axes[axis_id];
+	const int mixed = trigger ? std::max(keyboard, gamepad) : keyboard != 128 ? keyboard : gamepad;
+	if (m_gyro_emulation && (axis == Controller::Axis::RightX || axis == Controller::Axis::RightY)) {
+		m_emulated_stick[axis == Controller::Axis::RightY ? 1 : 0] = mixed;
+		return;
+	}
+	m_state.axes[axis_id] = mixed;
+	if (trigger) {
+		MixButtons();
+		UpdateTriggerEffectState();
 	}
 }
 
 void GameController::Axis(int id, Controller::Axis axis, int value) {
 	Common::LockGuard lock(m_mutex);
-
 	if (m_active_id == id || id == HOST_INPUT_CONTROLLER_ID) {
 		m_state.time = LibKernel::KernelGetProcessTime();
-
-		int axis_id = static_cast<int>(axis);
-
-		EXIT_IF(axis_id < 0 || axis_id >= static_cast<int>(Controller::Axis::AxisMax));
-
-		if (m_gyro_emulation && (axis == Controller::Axis::RightX || axis == Controller::Axis::RightY)) {
-			m_emulated_stick[axis == Controller::Axis::RightY ? 1 : 0] = value;
-			UpdateEmulatedTilt();
-			return;
-		}
-
-		m_state.axes[axis_id] = value;
-
-		uint32_t trigger = 0;
-		if (axis == Controller::Axis::TriggerLeft) {
-			trigger = PAD_BUTTON_L2;
-		} else if (axis == Controller::Axis::TriggerRight) {
-			trigger = PAD_BUTTON_R2;
-		}
-		if (trigger != 0) {
-			m_state.buttons = value > 0 ? m_state.buttons | trigger : m_state.buttons & ~trigger;
-			UpdateTriggerEffectState();
-		}
-
-		AddState();
+		MixAxis(id, axis, value);
+		if (m_gyro_emulation && (axis == Axis::RightX || axis == Axis::RightY)) UpdateEmulatedTilt();
+		else AddState();
 	}
 }
 
 void GameController::RightStick(int id, int x, int y) {
 	Common::LockGuard lock(m_mutex);
-
 	if (m_active_id == id || id == HOST_INPUT_CONTROLLER_ID) {
 		m_state.time = LibKernel::KernelGetProcessTime();
-		if (m_gyro_emulation) {
-			m_emulated_stick = {x, y};
-			UpdateEmulatedTilt();
-			return;
-		}
-		m_state.axes[static_cast<int>(Axis::RightX)] = x;
-		m_state.axes[static_cast<int>(Axis::RightY)] = y;
-		AddState();
+		MixAxis(id, Axis::RightX, x);
+		MixAxis(id, Axis::RightY, y);
+		if (m_gyro_emulation) UpdateEmulatedTilt();
+		else AddState();
 	}
 }
 
-void GameController::TouchPad(int id, int finger, bool down, float x, float y) {
+void GameController::TouchPad(int id, int finger, bool down, float x, float y, bool presses_button) {
 	if (finger < 0 || finger >= 2) {
 		return;
 	}
@@ -626,9 +639,9 @@ void GameController::TouchPad(int id, int finger, bool down, float x, float y) {
 		touch.down = down;
 		touch.x    = static_cast<uint16_t>(std::clamp(x, 0.0f, 1.0f) * 1920.0f);
 		touch.y    = static_cast<uint16_t>(std::clamp(y, 0.0f, 1.0f) * 943.0f);
-		if (id == HOST_INPUT_CONTROLLER_ID) {
-			m_state.buttons = down ? m_state.buttons | PAD_BUTTON_TOUCH_PAD
-			                       : m_state.buttons & ~PAD_BUTTON_TOUCH_PAD;
+		if (id == HOST_INPUT_CONTROLLER_ID && presses_button) {
+			m_keyboard_touch_click = down;
+			MixButtons();
 		}
 		AddState();
 	}
@@ -778,20 +791,19 @@ void GameController::UpdateEmulatedTilt() {
 	m_state.gyro = {};
 }
 
-void GameController::ToggleGyroEmulation(int id) {
-	Common::LockGuard lock(m_mutex);
-	if (id != HOST_INPUT_CONTROLLER_ID && id != m_active_id) {
+void GameController::SetGyroEmulationLocked(bool enabled) {
+	if (m_gyro_emulation == enabled) {
 		return;
 	}
 	// Pads with a real gyroscope report it directly.
-	if (m_active_id != HOST_INPUT_CONTROLLER_ID) {
+	if (enabled && m_active_id != HOST_INPUT_CONTROLLER_ID) {
 		auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(m_active_id));
 		if (pad != nullptr && SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO)) {
 			return;
 		}
 	}
 
-	m_gyro_emulation = !m_gyro_emulation;
+	m_gyro_emulation = enabled;
 	m_emulated_time  = 0;
 	m_state.time     = LibKernel::KernelGetProcessTime();
 	if (m_gyro_emulation) {
@@ -811,6 +823,22 @@ void GameController::ToggleGyroEmulation(int id) {
 	LOGF("Emulated gyro tilt: %s\n", m_gyro_emulation ? "enabled" : "disabled");
 }
 
+void GameController::ToggleGyroEmulation(int id) {
+	Common::LockGuard lock(m_mutex);
+	if (id != HOST_INPUT_CONTROLLER_ID && id != m_active_id) {
+		return;
+	}
+	SetGyroEmulationLocked(!m_gyro_emulation);
+}
+
+void GameController::SetGyroEmulation(int id, bool enabled) {
+	Common::LockGuard lock(m_mutex);
+	if (id != HOST_INPUT_CONTROLLER_ID && id != m_active_id) {
+		return;
+	}
+	SetGyroEmulationLocked(enabled);
+}
+
 void GameController::ResetOrientation() {
 	Common::LockGuard lock(m_mutex);
 	m_state.orientation  = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -822,6 +850,17 @@ void GameController::ResetOrientation() {
 
 void GameController::ResetInputState() {
 	Common::LockGuard lock(m_mutex);
+	m_keyboard = {};
+	m_gamepad = {};
+	m_keyboard_touch_click = false;
+	if (m_gyro_emulation) {
+		m_state.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+		m_state.accel       = {0.0f, 1.0f, 0.0f};
+		m_state.gyro        = {};
+	}
+	m_gyro_emulation = false;
+	m_emulated_time  = 0;
+	m_emulated_stick = {128, 128};
 	m_state.buttons = 0;
 	std::fill_n(m_state.axes, 4, 128);
 	std::fill_n(m_state.axes + 4, 2, 0);
@@ -855,6 +894,21 @@ void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor) {
 	ApplyVibration();
 }
 
+static int XboxRumbleFloor() {
+	static const int floor = [] {
+		const auto prefix = Common::HostGamepad::XboxRumblePrefix;
+		for (const auto& entry: Config::GetKeymap()) {
+			if (!std::string_view(entry).starts_with(prefix)) continue;
+			int value = 0;
+			const auto* end = entry.data() + entry.size();
+			const auto parsed = std::from_chars(entry.data() + prefix.size(), end, value);
+			if (parsed.ec == std::errc {} && parsed.ptr == end) return std::clamp(value, 0, 100);
+		}
+		return Common::HostGamepad::DefaultXboxRumbleFloor;
+	}();
+	return floor;
+}
+
 void GameController::ApplyVibration() {
 	const auto now = SDL_GetTicks();
 	const auto duration =
@@ -877,9 +931,11 @@ void GameController::ApplyVibration() {
 		return;
 	}
 
-	const auto large = static_cast<uint16_t>(large_motor * 0x101U);
-	const auto small = static_cast<uint16_t>(small_motor * 0x101U);
-	if (!SDL_RumbleGamepad(pad, large, small, duration)) {
+	const bool quiet_xbox = Common::HostGamepad::IsXbox(SDL_GetGamepadType(pad)) &&
+	                        std::max(m_vibration[0], m_vibration[1]) * 100 <= XboxRumbleFloor() * 255;
+	const auto large = static_cast<uint16_t>(quiet_xbox ? 0 : large_motor * 0x101U);
+	const auto small = static_cast<uint16_t>(quiet_xbox ? 0 : small_motor * 0x101U);
+	if (!SDL_RumbleGamepad(pad, large, small, large != 0 || small != 0 ? duration : 0)) {
 		LOGF("\t rumble failed: %s\n", SDL_GetError());
 	}
 }
@@ -1314,10 +1370,10 @@ void SetRightStick(int id, int x, int y) {
 	}
 }
 
-void SetTouchPad(int id, int finger, bool down, float x, float y) {
+void SetTouchPad(int id, int finger, bool down, float x, float y, bool presses_button) {
 	Common::LockGuard lock(g_router_mutex);
 	if (auto* player = PlayerForDevice(id)) {
-		player->TouchPad(id, finger, down, x, y);
+		player->TouchPad(id, finger, down, x, y, presses_button);
 	}
 }
 
@@ -1332,6 +1388,13 @@ void ToggleGyroEmulation(int id) {
 	Common::LockGuard lock(g_router_mutex);
 	if (auto* player = PlayerForDevice(id)) {
 		player->ToggleGyroEmulation(id);
+	}
+}
+
+void SetGyroEmulation(int id, bool enabled) {
+	Common::LockGuard lock(g_router_mutex);
+	if (auto* player = PlayerForDevice(id)) {
+		player->SetGyroEmulation(id, enabled);
 	}
 }
 

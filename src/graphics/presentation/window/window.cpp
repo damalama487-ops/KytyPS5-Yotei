@@ -324,8 +324,9 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 		} else if (const auto axis = ControllerAxisFromSdl(f.axis_id);
 		           axis != Controller::Axis::AxisMax) {
 			const int value = ControllerAxisValueFromSdl(f.axis_id, f.axis_value);
-			if ((f.axis_id == SDL_GAMEPAD_AXIS_LEFTX || f.axis_id == SDL_GAMEPAD_AXIS_LEFTY) &&
-			    HostInputGamepadAxis(f.id, f.axis_id == SDL_GAMEPAD_AXIS_LEFTX, value)) {
+			const bool left = f.axis_id == SDL_GAMEPAD_AXIS_LEFTX || f.axis_id == SDL_GAMEPAD_AXIS_LEFTY;
+			const bool horizontal = f.axis_id == SDL_GAMEPAD_AXIS_LEFTX || f.axis_id == SDL_GAMEPAD_AXIS_RIGHTX;
+			if (HostInputGamepadAxis(f.id, left, horizontal, value)) {
 				return;
 			}
 			Controller::SetAxis(f.id, axis, value);
@@ -689,6 +690,7 @@ void WindowContext::ProcessEvent(double time_s) {
 		case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
 		case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
 			if (event->gtouchpad.touchpad == 0) {
+				HostInputCancelModifierTouch();
 				Controller::SetTouchPad(event->gtouchpad.which, event->gtouchpad.finger,
 				                        event->gtouchpad.type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP,
 				                        event->gtouchpad.x, event->gtouchpad.y);

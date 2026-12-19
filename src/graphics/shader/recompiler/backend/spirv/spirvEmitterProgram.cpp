@@ -1182,12 +1182,22 @@ void EmitProgram(EmitterState& state) {
 	if (state.objprim_output_variable != 0) {
 		EmitObjprimIdOutput(state);
 	}
+	if (const char* hoist_env = Common::ShaderEnv::Read("KYTY_PERF_AC_META_HOIST");
+	    state.ir4_enabled && hoist_env != nullptr && hoist_env[0] >= '1' && hoist_env[0] <= '3' && hoist_env[1] == '\0') {
+		state.hoist_meta_mode         = static_cast<uint32_t>(hoist_env[0] - '0');
+		state.hoist_entry_word_offset = state.builder.FunctionWordCount();
+		state.hoist_active            = true;
+	}
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {
 		EmitDispatcherFunction(ctx, *dispatcher);
 	} else {
 		EmitStructuredFunction(ctx);
+	}
+	if (state.hoist_active) {
+		state.hoist_active = false;
+		state.builder.InsertRawFunctionWords(state.hoist_entry_word_offset, state.hoist_words);
 	}
 	state.builder.AddFunction(spv::OpFunctionEnd);
 	LaneShareReport(state);

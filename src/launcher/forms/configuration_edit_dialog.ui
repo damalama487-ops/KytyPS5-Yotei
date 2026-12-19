@@ -104,12 +104,12 @@
         </property>
         <item row="0" column="0">
          <widget class="QLabel" name="label_screen_resolution">
-          <property name="text"><string>Screen resolution:</string></property>
+          <property name="text"><string>Window / output size:</string></property>
          </widget>
         </item>
         <item row="0" column="1">
          <widget class="QComboBox" name="comboBox_screen_resolution">
-          <property name="toolTip"><string>Window resolution</string></property>
+          <property name="toolTip"><string>Window / output size (Auto matches the primary monitor; does not change internal game render resolution)</string></property>
          </widget>
         </item>
         <item row="1" column="0">
@@ -179,6 +179,18 @@
           <property name="text"><string>Auto-hide cursor</string></property>
          </widget>
         </item>
+        <item row="9" column="1">
+         <widget class="QCheckBox" name="checkBox_hdr">
+          <property name="toolTip"><string>Enable HDR10 output when supported</string></property>
+          <property name="text"><string>Enable HDR10 output</string></property>
+         </widget>
+        </item>
+        <item row="10" column="1">
+         <widget class="QCheckBox" name="checkBox_skip_notice_screen">
+          <property name="toolTip"><string>Skip startup logos and notices in supported games</string></property>
+          <property name="text"><string>Skip startup notice screens</string></property>
+         </widget>
+        </item>
        </layout>
       </widget>
      </item>
@@ -198,6 +210,12 @@ To use your own sound, replace the emulator's assets/sounds/trophy-unlock.wav wi
       </widget>
      </item>
      <item row="4" column="0" colspan="2">
+      <widget class="QCheckBox" name="checkBox_show_debug_options">
+       <property name="text"><string>Show developer / debug options</string></property>
+       <property name="checked"><bool>false</bool></property>
+      </widget>
+     </item>
+     <item row="5" column="0" colspan="2">
       <widget class="QGroupBox" name="debug_group">
        <property name="title">
         <string>Debugging &amp;&amp; logs</string>

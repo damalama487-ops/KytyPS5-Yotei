@@ -122,6 +122,10 @@ struct EmitterState {
 	uint32_t                                        f16_type      = 0;
 	uint32_t                                        f16_pair_type = 0;
 	bool                                            native_half   = false;
+	bool                                            ir4_enabled   = true;
+	uint32_t                                        subword_indirect_sites = 0;
+	uint32_t                                        subword_bda_sites      = 0;
+	bool                                            subword_direct_used    = false;
 	uint32_t                                        u32_pair_type = 0;
 	uint32_t                                        i32_pair_type = 0;
 	uint32_t                                        function_type = 0;
@@ -213,6 +217,17 @@ struct EmitterState {
 	uint32_t                   entry_label                           = 0;
 	uint32_t                   current_label                         = 0;
 	const IR::Block*           current_block                         = nullptr;
+	struct CachedBufferMeta {
+		uint32_t object_pointer = 0;
+		uint32_t length         = 0;
+	};
+	// KYTY_PERF_AC_META_HOIST: bit 0 = hoist StorageBuffer OpAccessChain+OpArrayLength, bit 1 = hoist Uniform OpLoad.
+	uint32_t                                       hoist_meta_mode         = 0;
+	bool                                           hoist_active            = false;
+	size_t                                         hoist_entry_word_offset = 0;
+	std::vector<uint32_t>                          hoist_words;
+	std::unordered_map<uint64_t, CachedBufferMeta> cached_buffer_meta;
+	std::unordered_map<uint64_t, uint32_t>         cached_uniform_dwords;
 	uint32_t                   pixel_valid_mask_variable             = 0;
 	// Loop watchdog: function-storage counter per structured loop header (by block id),
 	// and the latch block that increments it.

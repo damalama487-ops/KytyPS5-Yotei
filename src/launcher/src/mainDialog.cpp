@@ -10,6 +10,7 @@
 #include "gameContent.h"
 #include "gameTileView.h"
 #include "hostInfo.h"
+#include "inputMappingDialog.h"
 #include "launcherTheme.h"
 #include "launcherWidgets.h"
 #include "updateChecker.h"
@@ -25,6 +26,9 @@
 #include <utility>
 #include <QByteArray>
 #include <QCheckBox>
+#include <QColor>
+#include <QLineEdit>
+#include <QSlider>
 #include <QComboBox>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -36,6 +40,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QGuiApplication>
 #include <QHoverEvent>
 #include <QIODevice>
 #include <QImage>
@@ -52,6 +57,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
+#include <QScreen>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -138,6 +144,7 @@ constexpr int    PAGE_MODS        = 5;
 constexpr int    GUIDE_PAGE_IMPORT_HINTS = 4;
 constexpr int    GUIDE_PAGE_PRECOMPILE   = 5;
 constexpr int    PAGE_FIRST_START = 6; // not in the sidebar: shown while no game is found
+constexpr int    PAGE_CONTROLS    = 7;
 // Play background with a game selected: its picture from sce_sys (pic0.png, else pic1.png), scaled to this width
 // (enough for the page on a 1.5x screen), under an ink layer of this alpha.
 constexpr int   GAME_ART_WIDTH = 2048;
@@ -256,7 +263,8 @@ private:
 	Ui::MainDialog* m_ui             = {nullptr};
 	MainDialog*     m_main_dialog    = nullptr;
 	UpdateChecker*  m_update_checker = nullptr;
-	QButtonGroup*   m_nav            = nullptr;
+	QButtonGroup*       m_nav            = nullptr;
+	InputMappingWidget* m_mapping_widget = nullptr;
 	ControllerLightbar m_lightbar;
 	QString         m_interpreter; // empty without a working emulator
 	QString         m_emulator_path; // where it was looked for last (Missing: next to the launcher)
@@ -292,7 +300,7 @@ private:
 };
 
 QByteArray MainDialogPrivate::g_last_geometry;
-bool       MainDialogPrivate::g_check_updates_on_startup = true;
+bool       MainDialogPrivate::g_check_updates_on_startup = false;
 int        MainDialogPrivate::g_precompile_threads       = 0;
 bool       MainDialogPrivate::g_precompile_on_start      = true;
 QMap<QString, QPair<qint64, qint64>> MainDialogPrivate::g_precompile_progress;
@@ -324,7 +332,6 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 
 	m_main_dialog = main_dialog;
 	m_update_checker = new UpdateChecker(main_dialog);
-	m_ui->check_updates_on_startup->setChecked(g_check_updates_on_startup);
 	m_ui->updates_section->setVisible(UpdateChecker::IsSupported());
 
 	LauncherTheme::ApplyTextStyles(main_dialog);
@@ -344,6 +351,8 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	m_ui->advanced_banner->SetBottomFade(BANNER_FADE);
 	m_ui->mods_banner->SetArt(QStringLiteral(":/images/ukiyoe-graphics.jpg"), ART_GRAPHICS_BANNER);
 	m_ui->mods_banner->SetBottomFade(BANNER_FADE);
+	m_ui->controls_banner->SetArt(QStringLiteral(":/images/ukiyoe-advanced.jpg"), ART_ADVANCED_BANNER);
+	m_ui->controls_banner->SetBottomFade(BANNER_FADE);
 	m_ui->first_start_art->SetArt(QStringLiteral(":/images/ukiyoe-first-start.jpg"), ART_FIRST_START);
 	m_ui->first_start_art->SetScrim(0.85, 0.70);
 	m_ui->first_start_art->SetTopWash(0.95, 300);
@@ -353,7 +362,7 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	         {StatusIcon::Status::Error, tr("No game found"), tr("Pick the folder that contains eboot.bin and sce_sys.")});
 	m_ui->footer_version->setText(QString::fromLatin1(FORK_VERSION));
 	m_ui->label_Version->setText(QStringLiteral("KytyPS5 · Yōtei fork · ") + QString::fromLatin1(FORK_VERSION));
-	m_ui->row_version_description->setText(tr("by Erlou"));
+	m_ui->row_version_description->setText(tr("by damaLama487"));
 	m_ui->source_code_button->setVisible(FORK_REPOSITORY_URL[0] != '\0');
 	connect(m_ui->source_code_button, &QPushButton::clicked, this,
 	        []() { QDesktopServices::openUrl(QUrl(QString::fromLatin1(FORK_REPOSITORY_URL))); });
@@ -365,7 +374,13 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	m_nav->addButton(m_ui->nav_shaders, PAGE_SHADERS);
 	m_nav->addButton(m_ui->nav_advanced, PAGE_ADVANCED);
 	m_nav->addButton(m_ui->nav_mods, PAGE_MODS);
+	m_nav->addButton(m_ui->nav_controls, PAGE_CONTROLS);
 	connect(m_nav, &QButtonGroup::idClicked, this, &MainDialogPrivate::ShowPage);
+	m_mapping_widget = new InputMappingWidget(m_ui->widget->GlobalConfiguration().host_input_mapping, m_ui->controls_mapping_host);
+	m_ui->controlsMappingHostLayout->addWidget(m_mapping_widget);
+	connect(m_mapping_widget, &InputMappingWidget::MappingChanged, this, [this](const QStringList& mapping) {
+		m_ui->widget->SetHostInputMapping(mapping);
+	});
 	connect(m_ui->play_button, &QPushButton::clicked, this, &MainDialogPrivate::Run);
 	connect(m_ui->play_precompile_button, &QPushButton::clicked, this, [this]() {
 		ShowPage(PAGE_SHADERS);
@@ -437,10 +452,6 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	        [this](const QString&) { m_update_checker->Check(true); });
 	connect(m_update_checker, &UpdateChecker::CheckingChanged, m_ui->check_updates_link,
 	        &QLabel::setDisabled);
-	connect(m_ui->check_updates_on_startup, &QCheckBox::toggled, this, [this](bool checked) {
-		g_check_updates_on_startup = checked;
-		m_ui->widget->WriteSettings();
-	});
 	connect(main_dialog, &MainDialog::Resize, [this]() {
 		g_last_geometry = m_main_dialog->saveGeometry();
 		m_ui->widget->WriteSettings();
@@ -511,7 +522,7 @@ void MainDialogPrivate::ShowPage(int page) {
 	m_ui->pages->setCurrentIndex(page);
 	if (page == PAGE_SHADERS) {
 		UpdateCacheInfo();
-	} else if (page == PAGE_DISPLAY || page == PAGE_GRAPHICS) {
+	} else if (page == PAGE_DISPLAY || page == PAGE_GRAPHICS || page == PAGE_CONTROLS) {
 		LoadSettingsPages();
 	} else if (page == PAGE_MODS) {
 		BuildModsPage();
@@ -561,30 +572,89 @@ static QJsonObject ModsCatalog(const QString& title_id, const QString& game_vers
 	return QJsonDocument::fromJson(file.readAll()).object();
 }
 
-// The mods that are on until the player turns them off ("default": true in the catalog) go into a new patch plan when
-// the game has none yet and its version is the catalog's (3.11.2026: "Render at 1080p" - cutscenes at up to 4K were the
-// slowest part of the game, and not every player reads the Mods page).
+// The mods that are on until the player turns them off ("default": true in the catalog) go into the patch plan
+// when the game has none yet, or are merged once (tracked via "seeded_defaults") when the catalog adds new defaults.
+// Existing user selections (including turned-off defaults) are preserved.
 static void WriteDefaultMods(const QString& title_id, const QString& game_version) {
 	const auto path = Cheats::PlanPath(title_id);
-	if (path.isEmpty() || QFileInfo::exists(path)) return;
+	if (path.isEmpty()) return;
 	const auto catalog = ModsCatalog(title_id, game_version);
 	if (game_version.isEmpty() || catalog.value(QStringLiteral("version")).toString() != game_version) return;
-	QJsonArray mods;
-	for (const auto& value: catalog.value(QStringLiteral("mods")).toArray()) {
-		const auto mod = value.toObject();
-		if (!mod.value(QStringLiteral("default")).toBool(false)) continue;
+
+	const auto make_entry = [](const QJsonObject& mod) {
 		QJsonObject entry {{QStringLiteral("name"), mod.value(QStringLiteral("name"))}, {QStringLiteral("enabled"), true}};
 		if (mod.contains(QStringLiteral("memory"))) entry.insert(QStringLiteral("memory"), mod.value(QStringLiteral("memory")));
 		if (mod.contains(QStringLiteral("env"))) entry.insert(QStringLiteral("env"), mod.value(QStringLiteral("env")));
-		mods.append(entry);
+		return entry;
+	};
+
+	const auto default_key = [](const QJsonObject& mod) {
+		const auto key = mod.value(QStringLiteral("key")).toString();
+		return key.isEmpty() ? mod.value(QStringLiteral("name")).toString() : key;
+	};
+
+	if (!QFileInfo::exists(path)) {
+		QJsonArray mods;
+		QJsonArray seeded_defaults;
+		for (const auto& value: catalog.value(QStringLiteral("mods")).toArray()) {
+			const auto mod = value.toObject();
+			if (!mod.value(QStringLiteral("default")).toBool(false)) continue;
+			mods.append(make_entry(mod));
+			seeded_defaults.append(default_key(mod));
+		}
+		if (mods.isEmpty()) return;
+		(void)Cheats::SaveDocument(path,
+		                           QJsonDocument(QJsonObject {{QStringLiteral("id"), title_id.trimmed().toUpper()},
+		                                                      {QStringLiteral("version"), game_version},
+		                                                      {QStringLiteral("process"), QStringLiteral("eboot.bin")},
+		                                                      {QStringLiteral("seeded_defaults"), seeded_defaults},
+		                                                      {QStringLiteral("mods"), mods}}),
+		                           QByteArray());
+		return;
 	}
-	if (mods.isEmpty()) return;
-	(void)Cheats::SaveDocument(path,
-	                           QJsonDocument(QJsonObject {{QStringLiteral("id"), title_id.trimmed().toUpper()},
-	                                                      {QStringLiteral("version"), game_version},
-	                                                      {QStringLiteral("process"), QStringLiteral("eboot.bin")},
-	                                                      {QStringLiteral("mods"), mods}}),
-	                           QByteArray());
+
+	QFile existing_file(path);
+	if (!existing_file.open(QIODevice::ReadOnly)) return;
+	const auto    existing_data = existing_file.readAll();
+	QJsonDocument existing_doc;
+	if (!Cheats::ParseDocument(existing_data, &existing_doc).isEmpty()) return;
+
+	auto       root             = existing_doc.object();
+	const auto existing_version = root.value(QStringLiteral("version")).toString();
+	if (!existing_version.isEmpty() && existing_version != game_version) return;
+
+	auto          mods = root.value(QStringLiteral("mods")).toArray();
+	QSet<QString> existing_names;
+	for (const auto& value: mods) {
+		existing_names.insert(value.toObject().value(QStringLiteral("name")).toString());
+	}
+
+	auto          seeded_defaults = root.value(QStringLiteral("seeded_defaults")).toArray();
+	QSet<QString> seeded_keys;
+	for (const auto& value: seeded_defaults) {
+		seeded_keys.insert(value.toString());
+	}
+
+	bool changed = false;
+	for (const auto& value: catalog.value(QStringLiteral("mods")).toArray()) {
+		const auto mod = value.toObject();
+		if (!mod.value(QStringLiteral("default")).toBool(false)) continue;
+		const auto key  = default_key(mod);
+		const auto name = mod.value(QStringLiteral("name")).toString();
+		if (seeded_keys.contains(key)) continue;
+		if (!existing_names.contains(name)) {
+			mods.append(make_entry(mod));
+			existing_names.insert(name);
+		}
+		seeded_defaults.append(key);
+		seeded_keys.insert(key);
+		changed = true;
+	}
+
+	if (!changed) return;
+	root.insert(QStringLiteral("mods"), mods);
+	root.insert(QStringLiteral("seeded_defaults"), seeded_defaults);
+	(void)Cheats::SaveDocument(path, QJsonDocument(root), existing_data);
 }
 
 void MainDialogPrivate::BuildModsPage() {
@@ -696,12 +766,33 @@ void MainDialogPrivate::SaveModsPlan() {
 		}
 	}
 	// Entries the catalog does not know (cheats from the Patches dialog) are kept as they are.
-	for (const auto& value: QJsonDocument::fromJson(m_mods_plan_data).object().value(QStringLiteral("mods")).toArray()) {
+	const auto existing_root = QJsonDocument::fromJson(m_mods_plan_data).object();
+	for (const auto& value: existing_root.value(QStringLiteral("mods")).toArray()) {
 		if (!catalog_names.contains(value.toObject().value(QStringLiteral("name")).toString())) mods.append(value);
+	}
+	QJsonArray    seeded_defaults;
+	QSet<QString> seeded_keys;
+	for (const auto& value: existing_root.value(QStringLiteral("seeded_defaults")).toArray()) {
+		const auto key = value.toString();
+		if (!key.isEmpty() && !seeded_keys.contains(key)) {
+			seeded_defaults.append(key);
+			seeded_keys.insert(key);
+		}
+	}
+	for (const auto& value: m_mods_catalog.value(QStringLiteral("mods")).toArray()) {
+		const auto mod = value.toObject();
+		if (!mod.value(QStringLiteral("default")).toBool(false)) continue;
+		const auto raw_key = mod.value(QStringLiteral("key")).toString();
+		const auto key     = raw_key.isEmpty() ? mod.value(QStringLiteral("name")).toString() : raw_key;
+		if (!key.isEmpty() && !seeded_keys.contains(key)) {
+			seeded_defaults.append(key);
+			seeded_keys.insert(key);
+		}
 	}
 	const QJsonDocument document(QJsonObject {{QStringLiteral("id"), m_mods_title},
 	                                          {QStringLiteral("version"), m_mods_catalog.value(QStringLiteral("version"))},
 	                                          {QStringLiteral("process"), QStringLiteral("eboot.bin")},
+	                                          {QStringLiteral("seeded_defaults"), seeded_defaults},
 	                                          {QStringLiteral("mods"), mods}});
 	if (const auto error = Cheats::SaveDocument(path, document, m_mods_plan_data); !error.isEmpty()) {
 		m_mods_status->setText(error);
@@ -1105,7 +1196,9 @@ void MainDialogPrivate::UpdatePlaySummary(const ConfigurationItem* item) {
 
 	// The settings the game starts with (its own, or the global ones).
 	const auto info       = m_ui->widget->CreateConfiguration(*item);
-	const auto resolution = EnumToText(info->screen_resolution).replace(QLatin1Char('x'), QChar(0x00D7));
+	const auto resolution = info->screen_resolution == Configuration::Resolution::Auto
+	                            ? tr("Auto (monitor)")
+	                            : EnumToText(info->screen_resolution).replace(QLatin1Char('x'), QChar(0x00D7));
 	auto       status     = resolution + QStringLiteral(" · ") + (info->fullscreen_enabled ? tr("full screen") : tr("window")) +
 	                 (info->tessellation_enabled ? tr(" · tessellation on") : tr(" · tessellation off"));
 	if (info->overlay_enabled) {
@@ -1138,9 +1231,13 @@ void MainDialogPrivate::LoadSettingsPages() {
 
 	m_ui->display_resolution->clear();
 	for (const auto& resolution: EnumToList<Configuration::Resolution>()) {
-		m_ui->display_resolution->addItem(QString(resolution).replace(QLatin1Char('x'), QChar(0x00D7)), resolution);
+		const auto label = resolution == QLatin1String("Auto")
+		                       ? tr("Auto (monitor)")
+		                       : QString(resolution).replace(QLatin1Char('x'), QChar(0x00D7));
+		m_ui->display_resolution->addItem(label, resolution);
 	}
-	m_ui->display_resolution->setCurrentIndex(m_ui->display_resolution->findData(EnumToText(info->screen_resolution)));
+	m_ui->display_resolution->setCurrentIndex(
+	    std::max(0, m_ui->display_resolution->findData(EnumToText(info->screen_resolution))));
 	m_ui->display_fullscreen->setChecked(info->fullscreen_enabled);
 	m_ui->display_present->clear();
 	m_ui->display_present->addItems(EnumToList<Configuration::PresentMode>());
@@ -1162,6 +1259,29 @@ void MainDialogPrivate::LoadSettingsPages() {
 		m_ui->graphics_gpu->addItem(tr("Card %1 (not found)").arg(info->gpu_index + 1), info->gpu_index);
 	}
 	m_ui->graphics_gpu->setCurrentIndex(std::max(0, m_ui->graphics_gpu->findData(info->gpu_index)));
+
+	const QSignalBlocker block_hdr(m_ui->display_hdr);
+	const QSignalBlocker block_hide_cursor(m_ui->display_hide_cursor);
+	const QSignalBlocker block_skip_notice(m_ui->display_skip_notice);
+	m_ui->display_hdr->setChecked(info->hdr_enabled);
+	m_ui->display_hide_cursor->setChecked(info->hide_cursor_enabled);
+	m_ui->display_skip_notice->setChecked(info->skip_notice_screen);
+
+	m_ui->controls_eyebrow->setText(tr("Settings · all games").toUpper());
+	const auto& global_cfg = m_ui->widget->GlobalConfiguration();
+	const QSignalBlocker block_vib(m_ui->controls_vibration);
+	const QSignalBlocker block_spk(m_ui->controls_speaker_volume);
+	const QSignalBlocker block_lbar(m_ui->controls_lightbar_color);
+	const QSignalBlocker block_mic(m_ui->controls_mic_device);
+	m_ui->controls_vibration->setValue(global_cfg.controller.vibration_intensity);
+	m_ui->controls_vibration_value->setText(QString::number(global_cfg.controller.vibration_intensity) + QLatin1Char('%'));
+	m_ui->controls_speaker_volume->setValue(global_cfg.controller.speaker_volume);
+	m_ui->controls_speaker_volume_value->setText(QString::number(global_cfg.controller.speaker_volume) + QLatin1Char('%'));
+	m_ui->controls_lightbar_color->setText(global_cfg.controller.color);
+	m_ui->controls_mic_device->setText(global_cfg.audio_input_device);
+	if (m_mapping_widget != nullptr) {
+		m_mapping_widget->SetMapping(global_cfg.host_input_mapping);
+	}
 }
 
 void MainDialogPrivate::ConnectSettingsPages() {
@@ -1190,6 +1310,34 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.tessellation_enabled = checked; }); });
 	connect(m_ui->graphics_gpu, &QComboBox::activated, this, [this, apply](int) {
 		apply([this](Configuration& info) { info.gpu_index = m_ui->graphics_gpu->currentData().toInt(); });
+	});
+	connect(m_ui->display_hdr, &QCheckBox::toggled, this,
+	        [apply](bool checked) { apply([checked](Configuration& info) { info.hdr_enabled = checked; }); });
+	connect(m_ui->display_hide_cursor, &QCheckBox::toggled, this,
+	        [apply](bool checked) { apply([checked](Configuration& info) { info.hide_cursor_enabled = checked; }); });
+	connect(m_ui->display_skip_notice, &QCheckBox::toggled, this,
+	        [apply](bool checked) { apply([checked](Configuration& info) { info.skip_notice_screen = checked; }); });
+
+	connect(m_ui->controls_vibration, &QSlider::valueChanged, this, [this](int value) {
+		m_ui->controls_vibration_value->setText(QString::number(value) + QLatin1Char('%'));
+		m_ui->widget->GlobalConfiguration().controller.vibration_intensity = value;
+		m_ui->widget->WriteSettings();
+	});
+	connect(m_ui->controls_speaker_volume, &QSlider::valueChanged, this, [this](int value) {
+		m_ui->controls_speaker_volume_value->setText(QString::number(value) + QLatin1Char('%'));
+		m_ui->widget->GlobalConfiguration().controller.speaker_volume = value;
+		m_ui->widget->WriteSettings();
+	});
+	connect(m_ui->controls_lightbar_color, &QLineEdit::editingFinished, this, [this]() {
+		const QColor c(m_ui->controls_lightbar_color->text().trimmed());
+		const QString norm = c.isValid() ? c.name(QColor::HexRgb) : QString{};
+		m_ui->widget->GlobalConfiguration().controller.color = norm;
+		m_ui->controls_lightbar_color->setText(norm);
+		m_ui->widget->WriteSettings();
+	});
+	connect(m_ui->controls_mic_device, &QLineEdit::editingFinished, this, [this]() {
+		m_ui->widget->GlobalConfiguration().audio_input_device = m_ui->controls_mic_device->text().trimmed();
+		m_ui->widget->WriteSettings();
 	});
 }
 
@@ -1418,7 +1566,7 @@ void MainDialogPrivate::FindInterpreter() {
 
 		if (lines.count() >= 2) {
 			m_emulator_version = lines.at(0).startsWith("exe_name") ? lines.at(1) : lines.at(0);
-			m_ui->row_version_description->setText(tr("by Erlou · emulator build %1").arg(m_emulator_version));
+			m_ui->row_version_description->setText(tr("by damaLama487 · emulator build %1").arg(m_emulator_version));
 		} else {
 			m_emulator = Emulator::NoAnswer;
 		}
@@ -1441,25 +1589,44 @@ void MainDialogPrivate::FindInterpreter() {
 	// Without any game the First start page asks for the game folder.
 	ShowPage(PAGE_PLAY);
 	Update();
-	if (m_ui->check_updates_on_startup->isChecked()) {
-		m_update_checker->Check(false);
-	}
 }
 
 static QString BoolArg(bool value) {
 	return value ? QStringLiteral("true") : QStringLiteral("false");
 }
 
+static QPair<int, int> ResolveAutoResolution() {
+	if (const QScreen* screen = QGuiApplication::primaryScreen(); screen != nullptr) {
+		const qreal dpr    = screen->devicePixelRatio();
+		const QSize size   = screen->size();
+		const int   width  = qRound(static_cast<qreal>(size.width()) * dpr);
+		const int   height = qRound(static_cast<qreal>(size.height()) * dpr);
+		if (width > 0 && height > 0) {
+			return {width, height};
+		}
+	}
+	return {1920, 1080};
+}
+
 static QStringList CreateEmulatorArgs(const Configuration& info) {
 	QStringList args;
-	auto        r = EnumToText(info.screen_resolution).split('x');
-
-	if (r.size() != 2) {
-		return {};
+	QString     width_arg;
+	QString     height_arg;
+	if (info.screen_resolution == Configuration::Resolution::Auto) {
+		const auto [width, height] = ResolveAutoResolution();
+		width_arg                  = QString::number(width);
+		height_arg                 = QString::number(height);
+	} else {
+		const auto r = EnumToText(info.screen_resolution).split('x');
+		if (r.size() != 2) {
+			return {};
+		}
+		width_arg  = r.at(0);
+		height_arg = r.at(1);
 	}
 
-	args << "--screen-width" << r.at(0);
-	args << "--screen-height" << r.at(1);
+	args << "--screen-width" << width_arg;
+	args << "--screen-height" << height_arg;
 	args << "--user-name" << info.user_name;
 	args << "--user-id" << QString::number(info.user_id);
 	if (!info.audio_input_device.isEmpty()) {
@@ -1479,6 +1646,12 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	}
 	if (info.hide_cursor_enabled) {
 		args << "--hide-cursor";
+	}
+	if (info.hdr_enabled) {
+		args << "--hdr";
+	}
+	if (info.skip_notice_screen) {
+		args << "--skip-notice-screen";
 	}
 	if (info.overlay_enabled) {
 		args << "--perf-overlay";
@@ -1820,7 +1993,7 @@ void MainDialogPrivate::ReadSettings(QSettings& s) {
 	s.beginGroup(SETTINGS_MAIN_DIALOG);
 
 	g_last_geometry = s.value(SETTINGS_MAIN_LAST_GEOMETRY, g_last_geometry).toByteArray();
-	g_check_updates_on_startup = s.value(SETTINGS_CHECK_UPDATES, true).toBool();
+	g_check_updates_on_startup = s.value(SETTINGS_CHECK_UPDATES, false).toBool();
 	g_precompile_threads       = std::clamp(s.value(SETTINGS_PRECOMPILE_THREADS, 0).toInt(), 0, 64);
 	g_precompile_on_start      = s.value(SETTINGS_PRECOMPILE_ON_START, true).toBool();
 	g_precompile_progress.clear();
@@ -1996,6 +2169,7 @@ void MainDialogPrivate::Precompile(const QStringList& extra) {
 	m_precompile.setProgram(m_interpreter);
 	m_precompile.setArguments(args);
 	m_precompile.setWorkingDirectory(runtime_dir.path());
+	m_precompile.setProcessEnvironment(GameEnvironment(*info));
 	m_precompile.setStandardErrorFile(runtime_dir.filePath(PRECOMPILE_LOG_FILE));
 #if defined(_WIN32)
 	m_precompile.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* process_args) {
@@ -2244,7 +2418,7 @@ void MainDialogPrivate::Update() {
 	UpdatePlaySummary(item);
 	if (const int page = m_ui->pages->currentIndex(); page == PAGE_SHADERS) {
 		UpdateCacheInfo();
-	} else if (page == PAGE_DISPLAY || page == PAGE_GRAPHICS) {
+	} else if (page == PAGE_DISPLAY || page == PAGE_GRAPHICS || page == PAGE_CONTROLS) {
 		LoadSettingsPages();
 	}
 	if (m_process.state() != QProcess::NotRunning) {

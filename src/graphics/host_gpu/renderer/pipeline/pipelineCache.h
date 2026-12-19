@@ -156,6 +156,7 @@ public:
 	KYTY_CLASS_NO_COPY(PipelineCache);
 	// True when the driver cache was written; a background save returns true once its thread is started.
 	bool Save(bool background = false);
+	void FlushForQuickExit();
 	void SaveIfDue();
 	// --precompile-only (WindowPrecompileOnly): starts the background compiles of the journals at once on `threads`
 	// workers (0: KYTY_SHADER_PRECOMPILE_THREADS) and prints PRECOMPILE_* lines on stdout (start, progress every

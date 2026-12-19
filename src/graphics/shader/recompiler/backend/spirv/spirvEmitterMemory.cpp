@@ -90,7 +90,23 @@ uint32_t BufferLane(EmitterState& state) {
 	              ConstantU32(state, 63));
 }
 
-uint32_t BufferByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem) {
+uint32_t BufferAddrReuseMode(const EmitterState& state) {
+	if (!state.ir4_enabled) return 0u;
+	static const uint32_t mode = [] {
+		const char* value = Common::ShaderEnv::Read("KYTY_PERF_BUFFER_ADDR_REUSE");
+		if (value == nullptr || value[0] < '1' || value[0] > '2' || value[1] != '\0') return 0u;
+		return static_cast<uint32_t>(value[0] - '0');
+	}();
+	return mode;
+}
+
+struct BufferBaseAddress {
+	uint32_t raw_byte    = 0;
+	uint32_t null_buffer = 0;
+	bool     swizzle     = false;
+};
+
+BufferBaseAddress BufferBaseByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem) {
 	auto&      state  = ctx.state;
 	const auto packed = StorageBufferPackedStride(state, mem);
 	const auto stride = packed & 0x3fffu;
@@ -98,30 +114,49 @@ uint32_t BufferByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR
 	if ((packed & (1u << 20u)) != 0u) {
 		index = Binary(state, spv::OpIAdd, TypeU32(state), index, BufferLane(state));
 	}
-	const bool swizzle = stride != 0u && (packed & (1u << 14u)) != 0u;
-	uint32_t stride_id = ConstantU32(state, stride);
+	const bool swizzle   = stride != 0u && (packed & (1u << 14u)) != 0u;
+	uint32_t   stride_id = ConstantU32(state, stride);
+	uint32_t   null_buf  = 0u;
 	if ((packed & (1u << 31u)) != 0u) {
 		// The record stride is this binding's shader-data dword.
 		const auto stride_dword = state.program.bindings.memory_stride_dword;
 		if (stride_dword == IR::PushData::NoStart) EXIT("dynamic buffer stride has no shader-data slot\n");
 		const auto binding = ResourceForDescriptor(state, IR::DescriptorBindingKind::Buffers, mem.resource);
 		stride_id = EmitShaderDataDwordLoad(state, stride_dword + binding);
-		const auto byte = CalculateBufferAddress(state, index, ctx.Arg(inst, 2), ctx.Arg(inst, 3),
-		                                         mem.offset, stride_id,
-		                                         swizzle ? ConstantBool(state, true) : 0u,
-		                                         ConstantU32(state, (packed >> 16u) & 3u))
-		                      .byte;
+		null_buf  = Binary(state, spv::OpIEqual, TypeBool(state), stride_id, ConstantU32(state, 0));
+	}
+	const auto byte = CalculateBufferAddress(state, index, ctx.Arg(inst, 2), ctx.Arg(inst, 3), mem.offset,
+	                                         stride_id, swizzle ? ConstantBool(state, true) : 0u,
+	                                         ConstantU32(state, (packed >> 16u) & 3u))
+	                      .byte;
+	return {byte, null_buf, swizzle};
+}
+
+uint32_t BufferByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem) {
+	const auto base = BufferBaseByteAddress(ctx, inst, mem);
+	if (base.null_buffer != 0u) {
 		// A zero run-time stride is a null buffer: every access is out of bounds (the caller maps
 		// UINT32_MAX past its binding, where robust access reads zero and drops stores).
-		return Select(state, TypeU32(state),
-		              Binary(state, spv::OpIEqual, TypeBool(state), stride_id, ConstantU32(state, 0)),
-		              ConstantU32(state, UINT32_MAX), byte);
+		return Select(ctx.state, TypeU32(ctx.state), base.null_buffer, ConstantU32(ctx.state, UINT32_MAX), base.raw_byte);
 	}
-	return CalculateBufferAddress(state, index, ctx.Arg(inst, 2), ctx.Arg(inst, 3), mem.offset,
-	                              stride_id,
-	                              swizzle ? ConstantBool(state, true) : 0u,
-	                              ConstantU32(state, (packed >> 16u) & 3u))
-	    .byte;
+	return base.raw_byte;
+}
+
+uint32_t BufferComponentDwordIndex(EmitterState& state, uint32_t descriptor_index,
+                                   const BufferBaseAddress& base, uint32_t component) {
+	auto guest = component == 0u
+	                 ? base.raw_byte
+	                 : Binary(state, spv::OpIAdd, TypeU32(state), base.raw_byte,
+	                          ConstantU32(state, component * 4u));
+	if (base.null_buffer != 0u) {
+		guest = Select(state, TypeU32(state), base.null_buffer, ConstantU32(state, UINT32_MAX), guest);
+	}
+	const auto prefix  = state.memory_byte_offsets[descriptor_index];
+	const auto address = Binary(state, spv::OpIAdd, TypeU32(state), guest, prefix);
+	const auto wrapped = Select(state, TypeU32(state),
+	                            Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, prefix),
+	                            address, ConstantU32(state, UINT32_MAX));
+	return Binary(state, spv::OpShiftRightLogical, TypeU32(state), wrapped, ConstantU32(state, 2));
 }
 
 uint32_t AddU64Low(EmitterState& state, uint32_t low, uint32_t high, uint32_t add_low,
@@ -419,10 +454,35 @@ uint32_t RobustPastEnd(EmitterState& state, const MemoryResourceAccess& resource
 	return EmitAddU32(state, resource.length, ConstantU32(state, std::max(32u / std::max(resource.element_bits, 1u), 1u)));
 }
 
-uint32_t RobustElement(EmitterState& state, const MemoryResourceAccess& resource, uint32_t guard, uint32_t index) {
+uint32_t RobustElementWithPastEnd(EmitterState& state, const MemoryResourceAccess& resource, uint32_t guard,
+                                  uint32_t index, uint32_t past_end) {
 	auto ok = EmitMemoryElementInBounds(state, resource, index);
 	if (guard != 0u && guard != ConstantBool(state, true)) ok = AndCondition(state, guard, ok);
-	return Select(state, TypeU32(state), ok, index, RobustPastEnd(state, resource));
+	return Select(state, TypeU32(state), ok, index, past_end);
+}
+
+uint32_t RobustElement(EmitterState& state, const MemoryResourceAccess& resource, uint32_t guard, uint32_t index) {
+	return RobustElementWithPastEnd(state, resource, guard, index, RobustPastEnd(state, resource));
+}
+
+uint32_t LoadWordBranchlessIndex(ValueEmitContext& ctx, const MemoryResourceAccess& resource, uint32_t index,
+                                 uint32_t guard, uint32_t past_end) {
+	auto& state = ctx.state;
+	if (RobustBuffer(state, resource)) {
+		return LoadWordInBounds(ctx, resource, RobustElementWithPastEnd(state, resource, guard, index, past_end));
+	}
+	auto       ok   = EmitMemoryElementInBounds(state, resource, index);
+	if (guard != 0u) ok = Binary(state, spv::OpLogicalAnd, TypeBool(state), guard, ok);
+	const auto safe = Select(state, TypeU32(state), ok, index, ConstantU32(state, 0));
+	return Select(state, TypeU32(state), ok, LoadWordInBounds(ctx, resource, safe), ConstantU32(state, 0));
+}
+
+uint32_t LoadWordPreparedIndex(ValueEmitContext& ctx, const MemoryResourceAccess& resource, uint32_t index,
+                               uint32_t past_end) {
+	if (RobustBuffer(ctx.state, resource)) return LoadWordBranchlessIndex(ctx, resource, index, 0u, past_end);
+	return EmitValueOrZeroIfCondition(
+	    ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index),
+	    [&]() { return LoadWordInBounds(ctx, resource, index); });
 }
 
 // Branchless: `guard` (or 0 for none) and the bounds test select the element read and the result.
@@ -689,6 +749,17 @@ void StoreLocalFlat(ValueEmitContext& ctx, const IR::Inst& inst) {
 	});
 }
 
+void StoreWordPreparedIndex(ValueEmitContext& ctx, const MemoryResourceAccess& resource, uint32_t index,
+                            uint32_t data, uint32_t guard, uint32_t past_end) {
+	if (RobustBuffer(ctx.state, resource)) {
+		StoreWordInBounds(ctx, resource, RobustElementWithPastEnd(ctx.state, resource, guard, index, past_end), data);
+		return;
+	}
+	EmitIfCondition(ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index), [&]() {
+		StoreWordInBounds(ctx, resource, index, data);
+	});
+}
+
 void StoreWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                        const MemoryResourceAccess& resource, uint32_t data, uint32_t guard = 0u) {
 	const auto index = DwordIndex(ctx, inst, mem);
@@ -699,6 +770,36 @@ void StoreWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	EmitIfCondition(ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index), [&]() {
 		StoreWordInBounds(ctx, resource, index, data);
 	});
+}
+
+uint32_t CanUseContiguousWideBufferPath(EmitterState& state, const IR::MemoryInfo& mem,
+                                         const MemoryResourceAccess& resource, const BufferBaseAddress& base,
+                                         uint32_t components, uint32_t guard, uint32_t& out_base_index) {
+	const auto descriptor_index = state.program.info.buffers.at(mem.resource).descriptor_index;
+	const auto prefix           = state.memory_byte_offsets[descriptor_index];
+	const auto max_delta        = ConstantU32(state, UINT32_MAX - (components - 1u) * 4u);
+	const auto host             = Binary(state, spv::OpIAdd, TypeU32(state), base.raw_byte, prefix);
+	const auto base_index       = Binary(state, spv::OpShiftRightLogical, TypeU32(state), host, ConstantU32(state, 2));
+	out_base_index              = base_index;
+	auto ok = AndCondition(
+	    state,
+	    Binary(state, spv::OpULessThanEqual, TypeBool(state), base.raw_byte, max_delta),
+	    AndCondition(
+	        state,
+	        Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), host, prefix),
+	        Binary(state, spv::OpULessThanEqual, TypeBool(state), host, max_delta)));
+	if (base.null_buffer != 0u) {
+		ok = AndCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), base.null_buffer), ok);
+	}
+	if (guard != 0u && guard != ConstantBool(state, true)) {
+		ok = AndCondition(state, guard, ok);
+	}
+	const auto end_index = Binary(state, spv::OpIAdd, TypeU32(state), base_index, ConstantU32(state, components));
+	const auto tail_ok   = AndCondition(
+	    state,
+	    Binary(state, spv::OpUGreaterThan, TypeBool(state), end_index, base_index),
+	    Binary(state, spv::OpULessThanEqual, TypeBool(state), end_index, resource.length));
+	return AndCondition(state, ok, tail_ok);
 }
 
 void StoreWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem) {
@@ -1364,10 +1465,113 @@ uint32_t IndirectBufferInBounds(EmitterState& state, const IndirectBufferAccess&
 
 // record-keyed (D6): raw DWORD stores through a GPU-selected descriptor. A store to a
 // page without a resident BDA mapping is dropped (the load path reports such faults).
+static bool DirectSubwordStoreEnabled(const EmitterState& state) {
+	static const bool env_set = [] {
+		const char* raw = Common::ShaderEnv::Read("KYTY_PERF_DIRECT_SUBWORD_STORE");
+		return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
+	}();
+	if (!env_set) return false;
+	if (state.input_info.compute != nullptr) {
+		return (state.input_info.compute->compute_variant & ComputeVariantSubwordStore) != 0;
+	}
+	static const bool global_on = [] {
+		const char* raw = Common::ShaderEnv::Read("KYTY_PERF_DIRECT_SUBWORD_STORE");
+		return raw != nullptr && (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "all") == 0);
+	}();
+	return global_on;
+}
+
+template <typename ThenFn, typename ElseFn>
+static void EmitIfElse(EmitterState& state, uint32_t condition, ThenFn&& then_fn, ElseFn&& else_fn) {
+	const auto then_label  = state.builder.AllocateId();
+	const auto else_label  = state.builder.AllocateId();
+	const auto merge_label = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, condition, then_label, else_label);
+	EmitLabel(state, then_label);
+	state.guard_depth++;
+	then_fn();
+	state.guard_depth--;
+	state.builder.AddFunction(spv::OpBranch, merge_label);
+	EmitLabel(state, else_label);
+	state.guard_depth++;
+	else_fn();
+	state.guard_depth--;
+	state.builder.AddFunction(spv::OpBranch, merge_label);
+	EmitLabel(state, merge_label);
+}
+
+static void EmitDirectSubwordStoreByte(EmitterState& state, uint32_t address, uint32_t value_u32) {
+	state.builder.RequireExtension("SPV_KHR_8bit_storage");
+	state.builder.RequireCapability(spv::CapabilityStorageBuffer8BitAccess);
+	const auto u8    = state.builder.Type(spv::OpTypeInt, 8, 0);
+	const auto block = state.builder.DecoratedType(
+	    spv::OpTypeStruct,
+	    {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}}, {spv::OpDecorate, {spv::DecorationBlock}}}, u8);
+	const auto bda = GetBdaPointer(state, address);
+	RecordBdaTarget(state, address); // KYTY_RECORD_KEYED_VERIFY
+	ReportBdaStoreMiss(state, address, bda); // KYTY_DIAG_RT_TRIPS
+	EmitIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0)), [&]() {
+		const auto base = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpConvertUToPtr,
+		                          TypePointer(state, spv::StorageClassPhysicalStorageBuffer, block), base, bda);
+		const auto ptr = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain,
+		                          TypePointer(state, spv::StorageClassPhysicalStorageBuffer, u8), ptr, base,
+		                          ConstantU32(state, 0));
+		const auto val8 = Unary(state, spv::OpUConvert, u8, value_u32);
+		state.builder.AddFunction(spv::OpStore, ptr, val8, spv::MemoryAccessAlignedMask, 1u);
+		RecordBdaWrite(state, address);
+	});
+}
+
+static void EmitDirectSubwordStoreShort(EmitterState& state, uint32_t address, uint32_t value_u32) {
+	state.builder.RequireCapability(spv::CapabilityStorageBuffer16BitAccess);
+	const auto u16   = state.builder.Type(spv::OpTypeInt, 16, 0);
+	const auto block = state.builder.DecoratedType(
+	    spv::OpTypeStruct,
+	    {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}}, {spv::OpDecorate, {spv::DecorationBlock}}}, u16);
+	const auto is_even = Binary(state, spv::OpIEqual, TypeBool(state),
+	                            Binary(state, spv::OpBitwiseAnd, TypeU32(state),
+	                                   Unary(state, spv::OpUConvert, TypeU32(state), address), ConstantU32(state, 1)),
+	                            ConstantU32(state, 0));
+	EmitIfElse(
+	    state, is_even,
+	    [&]() {
+		    const auto bda = GetBdaPointer(state, address);
+		    RecordBdaTarget(state, address); // KYTY_RECORD_KEYED_VERIFY
+		    ReportBdaStoreMiss(state, address, bda); // KYTY_DIAG_RT_TRIPS
+		    EmitIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0)),
+		                    [&]() {
+			                    const auto base = state.builder.AllocateId();
+			                    state.builder.AddFunction(
+			                        spv::OpConvertUToPtr,
+			                        TypePointer(state, spv::StorageClassPhysicalStorageBuffer, block), base, bda);
+			                    const auto ptr = state.builder.AllocateId();
+			                    state.builder.AddFunction(
+			                        spv::OpAccessChain,
+			                        TypePointer(state, spv::StorageClassPhysicalStorageBuffer, u16), ptr, base,
+			                        ConstantU32(state, 0));
+			                    const auto val16 = Unary(state, spv::OpUConvert, u16, value_u32);
+			                    state.builder.AddFunction(spv::OpStore, ptr, val16, spv::MemoryAccessAlignedMask, 2u);
+			                    RecordBdaWrite(state, address);
+		                    });
+	    },
+	    [&]() {
+		    EmitDirectSubwordStoreByte(state, address, value_u32);
+		    const auto next_addr = Binary(state, spv::OpIAdd, TypeU64(state), address, ConstantU64(state, 1));
+		    const auto hi_byte   = Binary(state, spv::OpShiftRightLogical, TypeU32(state), value_u32, ConstantU32(state, 8));
+		    EmitDirectSubwordStoreByte(state, next_addr, hi_byte);
+	    });
+}
+
 // Byte/short store through a GPU-selected descriptor (record-keyed, D6): the
 // containing dword is updated with atomic AND/OR so neighbouring lanes' bytes are preserved.
 void StoreIndirectSubword(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t bits) {
 	auto& state = ctx.state;
+	state.subword_indirect_sites++;
+	const bool direct = DirectSubwordStoreEnabled(state);
+	if (direct) state.subword_direct_used = true;
 	EmitIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
 		const auto buffer = PrepareIndirectBuffer(ctx, inst);
 		const auto valid_format = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format,
@@ -1375,6 +1579,15 @@ void StoreIndirectSubword(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t 
 		EmitIfCondition(state, AndCondition(state, valid_format,
 		                                    IndirectBufferInBounds(state, buffer, 0u, bits / 8u, false)),
 		                [&]() {
+			if (direct) {
+				const auto raw_val = ctx.Arg(inst, inst.NumArgs() - 2);
+				if (bits == 8u) {
+					EmitDirectSubwordStoreByte(state, buffer.address, raw_val);
+				} else {
+					EmitDirectSubwordStoreShort(state, buffer.address, raw_val);
+				}
+				return;
+			}
 			const auto mask = ConstantU32(state, bits == 8u ? 0xffu : 0xffffu);
 			const auto shift = Binary(state, spv::OpShiftLeftLogical, TypeU32(state),
 			    Binary(state, spv::OpBitwiseAnd, TypeU32(state),
@@ -1409,6 +1622,18 @@ void StoreIndirectSubword(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t 
 // One 8, 16 or 32-bit piece of a formatted store through BDA at the byte address `address`:
 // 8 and 16-bit pieces update their dword with atomic AND/OR so neighbouring lanes' bytes are kept.
 static void StoreBdaPiece(EmitterState& state, uint32_t address, uint32_t bits, uint32_t value) {
+	if (bits != 32u) {
+		state.subword_bda_sites++;
+		if (DirectSubwordStoreEnabled(state)) {
+			state.subword_direct_used = true;
+			if (bits == 8u) {
+				EmitDirectSubwordStoreByte(state, address, value);
+			} else {
+				EmitDirectSubwordStoreShort(state, address, value);
+			}
+			return;
+		}
+	}
 	const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeU64(state), address, ConstantU64(state, ~uint64_t {3}));
 	const auto bda     = GetBdaPointer(state, aligned);
 	RecordBdaTarget(state, aligned); // KYTY_RECORD_KEYED_VERIFY
@@ -2602,6 +2827,19 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
                        const MemoryResourceAccess& resource, uint32_t components) {
 	auto&      state  = ctx.state;
 	const auto scalar = [&] {
+		if (BufferAddrReuseMode(state) != 0u && components > 1u && mem.kind == IR::ResourceKind::Buffer) {
+			const auto base = BufferBaseByteAddress(ctx, inst, mem);
+			if (!base.swizzle) {
+				const auto              descriptor_index = state.program.info.buffers.at(mem.resource).descriptor_index;
+				const auto              past_end = RobustBuffer(state, resource) ? RobustPastEnd(state, resource) : 0u;
+				std::array<uint32_t, 4> values {};
+				for (uint32_t component = 0; component < components; component++) {
+					const auto idx = BufferComponentDwordIndex(state, descriptor_index, base, component);
+					values[component] = LoadWordPreparedIndex(ctx, resource, idx, past_end);
+				}
+				return ConstructU32Composite(state, components, values);
+			}
+		}
 		std::array<uint32_t, 4> values {};
 		for (uint32_t component = 0; component < components; component++) {
 			values[component] =
@@ -2660,8 +2898,53 @@ uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compon
 		// atomic read (never torn), below.
 		const auto mem = ctx.Memory(inst);
 		if (mem.kind != IR::ResourceKind::IndirectBuffer && !mem.formatted && !mem.IsCoherentBufferPairLoad(inst.GetOpcode())) {
-			const auto              resource = PrepareMemoryResourceAccess(state, mem);
-			const auto              guard    = ctx.Arg(inst, inst.NumArgs() - 1);
+			const auto     resource   = PrepareMemoryResourceAccess(state, mem);
+			const auto     guard      = ctx.Arg(inst, inst.NumArgs() - 1);
+			const uint32_t reuse_mode = BufferAddrReuseMode(state);
+			if (reuse_mode != 0u && components > 1u && mem.kind == IR::ResourceKind::Buffer) {
+				const auto base = BufferBaseByteAddress(ctx, inst, mem);
+				if (!base.swizzle) {
+					const auto descriptor_index = state.program.info.buffers.at(mem.resource).descriptor_index;
+					const auto emit_fallback = [&]() {
+						const auto              past_end = RobustBuffer(state, resource) ? RobustPastEnd(state, resource) : 0u;
+						std::array<uint32_t, 4> values {};
+						for (uint32_t component = 0; component < components; component++) {
+							const auto idx = BufferComponentDwordIndex(state, descriptor_index, base, component);
+							values[component] = LoadWordBranchlessIndex(ctx, resource, idx, guard, past_end);
+						}
+						return ConstructU32Composite(state, components, values);
+					};
+					if (reuse_mode == 2u && !mem.coherent && RobustBuffer(state, resource)) {
+						uint32_t   base_index  = 0u;
+						const auto all_ok      = CanUseContiguousWideBufferPath(
+						    state, mem, resource, base, components, guard, base_index);
+						const auto then_label  = state.builder.AllocateId();
+						const auto else_label  = state.builder.AllocateId();
+						const auto merge_label = state.builder.AllocateId();
+						state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
+						state.builder.AddFunction(spv::OpBranchConditional, all_ok, then_label, else_label);
+						EmitLabel(state, then_label);
+						std::array<uint32_t, 4> fast_values {};
+						for (uint32_t component = 0; component < components; component++) {
+							const auto idx = component == 0u ? base_index : EmitAddU32(state, base_index, ConstantU32(state, component));
+							fast_values[component] = LoadWordInBounds(ctx, resource, idx);
+						}
+						const auto fast_res  = ConstructU32Composite(state, components, fast_values);
+						const auto then_exit = state.current_label;
+						state.builder.AddFunction(spv::OpBranch, merge_label);
+						EmitLabel(state, else_label);
+						const auto slow_res  = emit_fallback();
+						const auto else_exit = state.current_label;
+						state.builder.AddFunction(spv::OpBranch, merge_label);
+						EmitLabel(state, merge_label);
+						const auto result = state.builder.AllocateId();
+						state.builder.AddFunction(spv::OpPhi, TypeU32Composite(state, components), result,
+						                          fast_res, then_exit, slow_res, else_exit);
+						return result;
+					}
+					return emit_fallback();
+				}
+			}
 			std::array<uint32_t, 4> values {};
 			for (uint32_t component = 0; component < components; component++) {
 				values[component] = LoadWordBranchless(ctx, inst, RebaseRawComponent(mem, component), resource, guard);
@@ -2734,6 +3017,49 @@ void StoreWideBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compo
 		if (info.type != Format::ComponentType::Unknown) {
 			StoreFormattedPrepared(ctx, inst, mem, resource, info, composite, components);
 			return;
+		}
+		const uint32_t reuse_mode = BufferAddrReuseMode(state);
+		if (reuse_mode != 0u && components > 1u && mem.kind == IR::ResourceKind::Buffer) {
+			const auto base = BufferBaseByteAddress(ctx, inst, mem);
+			if (!base.swizzle) {
+				const auto              descriptor_index = state.program.info.buffers.at(mem.resource).descriptor_index;
+				std::array<uint32_t, 4> extracted {};
+				for (uint32_t component = 0; component < components; component++) {
+					extracted[component] = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), extracted[component], composite,
+					                          component);
+				}
+				const auto emit_fallback = [&]() {
+					const auto past_end = RobustBuffer(state, resource) ? RobustPastEnd(state, resource) : 0u;
+					for (uint32_t component = 0; component < components; component++) {
+						const auto idx = BufferComponentDwordIndex(state, descriptor_index, base, component);
+						StoreWordPreparedIndex(ctx, resource, idx, extracted[component], guard, past_end);
+					}
+				};
+				if (reuse_mode == 2u && !mem.coherent && RobustBuffer(state, resource)) {
+					uint32_t   base_index  = 0u;
+					const auto all_ok      = CanUseContiguousWideBufferPath(
+					    state, mem, resource, base, components, guard, base_index);
+					const auto then_label  = state.builder.AllocateId();
+					const auto else_label  = state.builder.AllocateId();
+					const auto merge_label = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
+					state.builder.AddFunction(spv::OpBranchConditional, all_ok, then_label, else_label);
+					EmitLabel(state, then_label);
+					for (uint32_t component = 0; component < components; component++) {
+						const auto idx = component == 0u ? base_index : EmitAddU32(state, base_index, ConstantU32(state, component));
+						StoreWordInBounds(ctx, resource, idx, extracted[component]);
+					}
+					state.builder.AddFunction(spv::OpBranch, merge_label);
+					EmitLabel(state, else_label);
+					emit_fallback();
+					state.builder.AddFunction(spv::OpBranch, merge_label);
+					EmitLabel(state, merge_label);
+					return;
+				}
+				emit_fallback();
+				return;
+			}
 		}
 		for (uint32_t component = 0; component < components; component++) {
 			const auto data = state.builder.AllocateId();

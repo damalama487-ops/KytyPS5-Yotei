@@ -1045,6 +1045,7 @@ struct CompiledShaderInfo {
 	uint32_t                      scratch_dwords      = 0;
 	uint32_t                      param_export_mask   = 0;
 	bool                          has_address_writes  = false;
+	uint64_t                      audit_module_hash   = 0;
 	ShaderInfo                    info;
 	Bindings                      bindings;
 };

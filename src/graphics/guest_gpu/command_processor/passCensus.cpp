@@ -176,7 +176,7 @@ bool Enabled() {
 static bool Active() {
 	// KYTY_CHECK_CHUNKS, KYTY_TRACE_CHUNK_LEAD and KYTY_TRACE_PEEK_CENSUS (project 15) need the pass ids too. (N7.1, 10.11:
 	// the draw plans no longer do - every direct draw gets one - so a plain run keeps none again.)
-	static const bool active = Enabled() || !FreeList().empty() || std::getenv("KYTY_CHECK_CHUNKS") != nullptr ||
+	static const bool active = Enabled() || std::getenv("KYTY_TRACE_GPU_TIME_MARKERS") != nullptr || !FreeList().empty() || std::getenv("KYTY_CHECK_CHUNKS") != nullptr ||
 	                           std::getenv("KYTY_TRACE_CHUNK_LEAD") != nullptr || std::getenv("KYTY_TRACE_PEEK_CENSUS") != nullptr ||
 	                           std::getenv("KYTY_CHECK_PEEK") != nullptr || std::getenv("KYTY_TRACE_CHUNK_PLAN") != nullptr ||
 	                           std::getenv("KYTY_CHECK_PLAN_BUFFERS") != nullptr || std::getenv("KYTY_TRACE_HELPER_WAITS") != nullptr ||

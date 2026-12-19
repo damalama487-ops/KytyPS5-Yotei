@@ -898,6 +898,11 @@ ReuseDisk::~ReuseDisk() {
 	if (m_file != nullptr) std::fclose(m_file);
 }
 
+void ReuseDisk::Flush() {
+	std::lock_guard lock(m_mutex);
+	if (m_file != nullptr) std::fflush(m_file);
+}
+
 bool ReuseDisk::Contains(uint64_t key) const {
 	std::lock_guard lock(m_mutex);
 	return m_index.contains(key);

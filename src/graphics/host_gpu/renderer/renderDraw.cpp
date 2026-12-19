@@ -1,6 +1,8 @@
+#include "graphics/host_gpu/renderer/memoryAudit.h"
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/gpuTimer.h"
+#include "graphics/host_gpu/renderer/scaleChainTrace.h"
 #include "graphics/host_gpu/renderer/drawCoverage.h" // KYTY_TRACE_TARGET_REPEAT
 #include "graphics/host_gpu/renderer/debugSample.h"
 #include "graphics/host_gpu/gpuCheckpoints.h"
@@ -1716,7 +1718,7 @@ void Report(TargetMemo& m) {
 	             static_cast<unsigned long long>(m.hits), static_cast<unsigned long long>(m.stored));
 }
 // T1b: the mode (KYTY_PERF_TARGET_MEMO live A/B test switch; KYTY_CHECK_TARGET_MEMO=2 the check), its counters.
-// T1b is the only path since 10.11 (live A/B +1.17/-2.32/-1.12%, the target state 3.19 -> 2.05
+// T1b is the only path since 10.11 (Rafał: "zostaw włączone"; live A/B +1.17/-2.32/-1.12%, the target state 3.19 -> 2.05
 // ms/frame): 1, or 2 with KYTY_CHECK_TARGET_MEMO=2 (diagnostic).
 uint32_t TargetMemoMode() {
 	static const uint32_t mode = [] {
@@ -3332,6 +3334,30 @@ void RenderExecutor::CommitPreparedDraw(DrawPlan& plan) {
 		MakeGraphicsDynamicParams(buffer, vertex_stages.back(), state.depth_info, rendering, plan.regs, feedback_aspects,
 		                          dyn_params, dyn_viewports, dyn_scissors);
 		CommitGraphicsDynamicParams(buffer, vk_buffer, dyn_params, dyn_viewports, dyn_scissors);
+		if (ScaleChainTrace::Detail()) {
+			const auto& viewport = dyn_viewports[0];
+			const auto& rect = dyn_scissors[0];
+			const auto pass = PassCensus::PassName(ScaleChainTrace::pass_id);
+			const auto* ps = state.ps_active ? state.ps_input_info.stage.program : nullptr;
+			std::string line = fmt::format(
+			    "SCALE_DRAW frame={} [{}] ps={:016x} vs={:016x} vp={:.2f},{:.2f},{:.2f},{:.2f} sc={},{}:{}x{}",
+			    DebugPresentCount().load(), pass, ps ? ps->shader_hash : 0ull,
+			    vertex_stages.empty() ? 0ull : vertex_stages[0].stage.program->shader_hash,
+			    viewport.x, viewport.y, viewport.width, viewport.height, rect.offset.x, rect.offset.y,
+			    rect.extent.width, rect.extent.height);
+			for (uint32_t i = 0; i < state.color_count; ++i) {
+				const auto& target = state.color_info[i];
+				if (target.image_id) ScaleChainTrace::AppendImage(line, "rt", target.target_slot, target.desc.info,
+				                                                 target.guest_mip_level, target.guest_array_layer);
+			}
+			const auto& target = state.depth_info;
+			if (target.image_id) ScaleChainTrace::AppendImage(line, "depth", 0, target.desc.info,
+			                                                 target.desc.view_info.base_level,
+			                                                 target.desc.view_info.base_layer);
+			if (ps && bindings.pixel && state.ps_input_info.stage.resources)
+				ScaleChainTrace::AppendShaderImages(line, *ps, *state.ps_input_info.stage.resources, *bindings.pixel);
+			std::fprintf(stderr, "%s\n", line.c_str());
+		}
 	}
 	commit_census.reset();
 
@@ -3514,6 +3540,45 @@ void RenderExecutor::CommitPreparedDraw(DrawPlan& plan) {
 	auto& occlusion = m_context.GetOcclusionQueries();
 	if (!skip_draw && buffer.IsRendering()) {
 		occlusion.BeforeDraw(buffer.Handle());
+	}
+	if (!skip_draw && MemoryAudit::Window()) {
+		for (const auto* stage : stages) MemoryAudit::Bindings(m_context, *stage, 'd');
+		const uint64_t hash = vertex_stages.empty() ? 0u : vertex_stages[0].stage.program->shader_hash;
+		const auto extra = [&](const char* role, uint32_t slot, vk::Buffer buffer, uint64_t offset,
+		                       uint64_t address, uint64_t bytes) {
+			MemoryAudit::Buf('d', hash, 0, role, slot, "R", buffer, offset, address, bytes);
+		};
+		if (!mesh_active) {
+			const auto& vin = plan.state->vertex_info[0];
+			for (uint32_t i = 0; i < vertex_bindings.count; ++i) {
+				const uint64_t address = static_cast<int>(i) < vin.buffers_num ? vin.buffers[i].addr : 0u;
+				extra("vertex", i, vertex_bindings.buffers[i], vertex_bindings.offsets[i], address, vertex_bindings.sizes[i]);
+			}
+			extra("index", 0, index_binding.buffer, index_binding.offset, index_source.address, index_source.size);
+		}
+		if (indirect && indirect_args.first)
+			extra("indirect", 0, indirect_args.first->Handle(), indirect_args.second, indirect->args_addr, indirect->args_size);
+		if (indirect && indirect_count.first)
+			extra("indirect-count", 0, indirect_count.first->Handle(), indirect_count.second, indirect->count_addr, sizeof(uint32_t));
+		if (MemoryAudit::Full(DebugPresentCount().load(std::memory_order_relaxed))) {
+			auto& cache = m_context.GetTextureCache();
+			auto& g = m_context.GetGraphics();
+			const uint64_t ps = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0ull;
+			for (uint32_t i = 0; i < state.color_count; ++i) {
+				const auto& a = state.color_info[i];
+				if (!a.image_id) continue;
+				if (const auto* image = cache.AuditImage(a.image_id))
+					MemoryAudit::Img(g, 'd', ps, 0, "color-attachment", a.target_slot, "RW", *image,
+					                 a.desc.info.data.address, a.desc.info.data.size, a.guest_mip_level, a.guest_array_layer);
+			}
+			const auto& d = state.depth_info;
+			if (d.image_id) {
+				if (const auto* image = cache.AuditImage(d.image_id))
+					MemoryAudit::Img(g, 'd', ps, 0, "depth-attachment", 0, d.AttachmentWriteAspects() ? "RW" : "R",
+					                 *image, d.desc.info.data.address, d.desc.info.data.size,
+					                 d.desc.view_info.base_level, d.desc.view_info.base_layer);
+			}
+		}
 	}
 	const auto draw_cmd = buffer.Handle();
 	// KYTY_TRACE_GPU_TIME=1: GPU time of this draw, keyed by its vertex and pixel shaders.

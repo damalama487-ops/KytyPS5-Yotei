@@ -195,6 +195,7 @@ public:
 		TouchImage(image);
 		return image;
 	}
+	[[nodiscard]] const Image* AuditImage(ImageId id) const { return m_slot_images.try_get(id); }
 	void MarkGpuWritten(ImageId id);
 
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -506,7 +507,7 @@ private:
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
-	                   uint64_t destination_size, uint32_t levels);
+	                   uint64_t destination_size, uint32_t levels, const char* caller = "other");
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
 	void CommitGpuWrite(Image& image);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
@@ -534,10 +535,12 @@ private:
 	// cancelled (DetachImageRead): set by a CPU write that got to the bytes first, the copy is not published.
 	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool evicting = false,
 	                                       std::shared_ptr<std::atomic_bool> done      = nullptr,
-	                                       std::shared_ptr<std::atomic_bool> cancelled = nullptr);
+	                                       std::shared_ptr<std::atomic_bool> cancelled = nullptr,
+	                                       const char*                       caller    = "other");
 	// The copy of DownloadImageMemory into destination at offset (mapped: its address there): the bytes the image does not
 	// hold keep what guest memory holds. False when guest memory cannot be read. The image was checked by the caller.
-	[[nodiscard]] bool RecordImageDownload(ImageId id, Buffer& destination, uint64_t offset, uint8_t* mapped);
+	[[nodiscard]] bool RecordImageDownload(ImageId id, Buffer& destination, uint64_t offset, uint8_t* mapped,
+	                                       const char* caller = "other");
 
 	// KYTY_VRAM_GC_FIX: see CollectGarbageFixed (textureCache.cpp).
 	struct GcPass {

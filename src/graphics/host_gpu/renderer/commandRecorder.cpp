@@ -10,6 +10,10 @@
 #include "common/profiler.h"
 #include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/host_gpu/renderer/gpuTimer.h"
+#include "graphics/host_gpu/renderer/debugSample.h"
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 #include "graphics/host_gpu/renderer/recordPackets.h"
 
 #include <mutex>
@@ -958,11 +962,30 @@ VkResult VKAPI_PTR Hook_vkResetCommandBuffer(VkCommandBuffer buffer, VkCommandBu
 
 // --- Barriers.
 
+static unsigned long long ClothCaller(const void* return_address) {
+	const auto address = reinterpret_cast<uintptr_t>(return_address);
+#if defined(_WIN32)
+	static const auto exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+	return static_cast<unsigned long long>(address - exe_base);
+#else
+	return static_cast<unsigned long long>(address);
+#endif
+}
+
 void VKAPI_PTR Hook_vkCmdPipelineBarrier(VkCommandBuffer buffer, VkPipelineStageFlags src,
                                          VkPipelineStageFlags dst, VkDependencyFlags flags,
                                          uint32_t memory_count, const VkMemoryBarrier* memory,
                                          uint32_t buffer_count, const VkBufferMemoryBarrier* buffers,
                                          uint32_t image_count, const VkImageMemoryBarrier* images) {
+	if (GpuTimer::t_cloth_operation != 0) {
+		const auto op = static_cast<unsigned long long>(GpuTimer::t_cloth_operation);
+		const auto frame = DebugPresentCount().load(std::memory_order_relaxed);
+		std::fprintf(stderr, "CLOTH_BARRIER frame=%u op=%llu queue=%u caller=%llx api=1 src=%x dst=%x global=%u buffers=%u images=%u\n",
+		             frame, op, GpuTimer::t_guest_queue, ClothCaller(__builtin_return_address(0)), src, dst,
+		             memory_count, buffer_count, image_count);
+		for (uint32_t i = 0; i < memory_count; ++i)
+			std::fprintf(stderr, "CLOTH_BARRIER_GLOBAL op=%llu access=%x:%x\n", op, memory[i].srcAccessMask, memory[i].dstAccessMask);
+	}
 	if (IsRouted(buffer)) {
 		const size_t bytes = ArrayBytes<VkMemoryBarrier>(memory_count) +
 		                     ArrayBytes<VkBufferMemoryBarrier>(buffer_count) +
@@ -986,6 +1009,19 @@ void VKAPI_PTR Hook_vkCmdPipelineBarrier(VkCommandBuffer buffer, VkPipelineStage
 }
 
 void VKAPI_PTR Hook_vkCmdPipelineBarrier2(VkCommandBuffer buffer, const VkDependencyInfo* info) {
+	if (GpuTimer::t_cloth_operation != 0) {
+		const auto op = static_cast<unsigned long long>(GpuTimer::t_cloth_operation);
+		const auto frame = DebugPresentCount().load(std::memory_order_relaxed);
+		std::fprintf(stderr, "CLOTH_BARRIER frame=%u op=%llu queue=%u caller=%llx api=2 global=%u buffers=%u images=%u\n",
+		             frame, op, GpuTimer::t_guest_queue, ClothCaller(__builtin_return_address(0)), info->memoryBarrierCount,
+		             info->bufferMemoryBarrierCount, info->imageMemoryBarrierCount);
+		for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+			const auto& barrier = info->pMemoryBarriers[i];
+			std::fprintf(stderr, "CLOTH_BARRIER_GLOBAL op=%llu stages=%llx:%llx access=%llx:%llx\n", op,
+			             static_cast<unsigned long long>(barrier.srcStageMask), static_cast<unsigned long long>(barrier.dstStageMask),
+			             static_cast<unsigned long long>(barrier.srcAccessMask), static_cast<unsigned long long>(barrier.dstAccessMask));
+		}
+	}
 	if (IsRouted(buffer)) {
 		const size_t bytes = ArrayBytes<VkDependencyInfo>(1) +
 		                     ArrayBytes<VkMemoryBarrier2>(info->memoryBarrierCount) +

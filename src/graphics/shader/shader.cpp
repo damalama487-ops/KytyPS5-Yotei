@@ -36,6 +36,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -755,6 +756,51 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	}
 }
 
+namespace {
+std::unordered_set<uint64_t> ParseShaderHashList(const char* env_name, const char* value) {
+	std::unordered_set<uint64_t> hashes;
+	if (value == nullptr || *value == '\0') return hashes;
+	const char* p = value;
+	while (*p != '\0') {
+		while (*p == ',' || *p == ' ' || *p == '\t' || *p == ';') ++p;
+		if (*p == '\0') break;
+		char*          end = nullptr;
+		const uint64_t h   = std::strtoull(p, &end, 16);
+		if (end == p) {
+			while (*p != '\0' && *p != ',') ++p;
+			continue;
+		}
+		hashes.insert(h);
+		p = end;
+	}
+	if (!hashes.empty()) {
+		std::fprintf(stderr, "PERF_VARIANT_LIST %s count=%zu\n", env_name, hashes.size());
+	}
+	return hashes;
+}
+} // namespace
+
+uint8_t DefaultComputeVariant(uint64_t shader_hash) {
+	static const auto force_lanes = ParseShaderHashList("KYTY_PERF_WAVE64_FORCE_LANES", Common::ShaderEnv::Read("KYTY_PERF_WAVE64_FORCE_LANES"));
+	static const auto force_pair  = ParseShaderHashList("KYTY_PERF_WAVE64_FORCE_PAIR", Common::ShaderEnv::Read("KYTY_PERF_WAVE64_FORCE_PAIR"));
+	static const auto spirv_opt   = ParseShaderHashList("KYTY_PERF_SPIRV_OPT", Common::ShaderEnv::Read("KYTY_PERF_SPIRV_OPT"));
+	static const auto wave32      = ParseShaderHashList("KYTY_PERF_WAVE32_NATIVE", Common::ShaderEnv::Read("KYTY_PERF_WAVE32_NATIVE"));
+	static const bool subword_all = [] {
+		const char* raw = Common::ShaderEnv::Read("KYTY_PERF_DIRECT_SUBWORD_STORE");
+		return raw != nullptr && (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "all") == 0);
+	}();
+	static const auto subword_list = subword_all
+	                                     ? std::unordered_set<uint64_t> {}
+	                                     : ParseShaderHashList("KYTY_PERF_DIRECT_SUBWORD_STORE", Common::ShaderEnv::Read("KYTY_PERF_DIRECT_SUBWORD_STORE"));
+	uint8_t           v           = 0;
+	if (force_lanes.contains(shader_hash)) v |= ComputeVariantPairOff;
+	if (force_pair.contains(shader_hash)) v |= ComputeVariantPairForce;
+	if (spirv_opt.contains(shader_hash)) v |= ComputeVariantSpirvOpt;
+	if (wave32.contains(shader_hash)) v |= ComputeVariantWave32;
+	if (subword_all || subword_list.contains(shader_hash)) v |= ComputeVariantSubwordStore;
+	return v;
+}
+
 void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_t>& key) {
 	key.clear();
 	key.push_back(info.workgroup_register);
@@ -774,6 +820,11 @@ void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_
 	if ((info.compute_variant & ComputeVariantPairOff) != 0) key.push_back(0x9a1f0000u);
 	// ComputeVariantPairSpin (KYTY_DIAG_TWIN_DISPATCH): appended only when set.
 	if ((info.compute_variant & ComputeVariantPairSpin) != 0) key.push_back(0x9a1f0001u);
+	if ((info.compute_variant & ComputeVariantBallotReuse) != 0) key.push_back(0x9a1f0002u);
+	if ((info.compute_variant & ComputeVariantPairForce) != 0) key.push_back(0x9a1f0003u);
+	if ((info.compute_variant & ComputeVariantSpirvOpt) != 0) key.push_back(0x9a1f0004u);
+	if ((info.compute_variant & ComputeVariantWave32) != 0) key.push_back(0x9a1f0005u);
+	if ((info.compute_variant & ComputeVariantSubwordStore) != 0) key.push_back(0x9a1f0006u);
 	// KYTY_FIX_CLAMP_NAN: the saturate translation depends on DX10_CLAMP; appended only when the switch is on and the
 	// bit is 0 (0xd10c tells it from the above).
 	if (ShaderRecompiler::IR::ClampNanMode() != 0 && !info.dx10_clamp) key.push_back(0xd10c0000u);

@@ -64,6 +64,7 @@
 #include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/host_gpu/renderer/debugSample.h"
 #include "graphics/host_gpu/renderer/syncTimeline.h"
+#include "graphics/host_gpu/renderer/waitBreakdown.h"
 
 #include "graphics/host_gpu/queueLockSite.h"
 namespace Libs::Graphics {
@@ -183,10 +184,65 @@ int BufferCache::BdaEntryShareMode() {
 	return mode;
 }
 
+namespace {
+bool BdaMapTimeUpfrontEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_BDA_MAPTIME_UPFRONT");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return on;
+}
+
+bool BdaMapTimeDiagEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_DIAG_BDA_MAPTIME");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return on;
+}
+
+size_t BdaMapTimeSpanGranules() {
+	static const size_t span = [] {
+		const bool  upfront = BdaMapTimeUpfrontEnabled();
+		const char* v       = std::getenv("KYTY_BDA_MAPTIME_SPAN");
+		if (v == nullptr || v[0] == '\0') {
+			const size_t def = upfront ? size_t {128} : size_t {16};
+			if (BdaMapTimeDiagEnabled()) {
+				std::fprintf(stderr, "BDA_MAPTIME_SPAN=%zu (%zu MiB) upfront=%u\n", def, def * 2u, upfront ? 1u : 0u);
+			}
+			return def;
+		}
+		char*               end    = nullptr;
+		const unsigned long parsed = std::strtoul(v, &end, 10);
+		if (end == v || parsed == 0ul) {
+			return upfront ? size_t {128} : size_t {16};
+		}
+		const size_t clamped = static_cast<size_t>((std::max)(1ul, (std::min)(parsed, 256ul)));
+		std::fprintf(stderr, "BDA_MAPTIME_SPAN=%zu (%zu MiB) upfront=%u\n", clamped, clamped * 2u, upfront ? 1u : 0u);
+		return clamped;
+	}();
+	return span;
+}
+} // namespace
+
 void BufferCache::QueueFallbackMap(uint64_t vaddr, uint64_t size) {
 	if (size == 0) return;
 	if (vaddr < BdaMapTimePoolStart + BdaMapTimePoolSize && vaddr + size > BdaMapTimePoolStart) {
 		MapTimeMap(vaddr, size);
+	} else if (BdaMapTimeUpfrontEnabled()) {
+		const uint64_t total = LibKernel::Memory::GuestBackingSize();
+		if (LibKernel::Memory::GuestBackingBase() != 0 && total != 0) {
+			bool wake = false;
+			{
+				std::scoped_lock lock(m_maptime.mutex);
+				if (!m_maptime.upfront_queued) {
+					const size_t before = m_maptime.queue.size();
+					MapTimeSize(total);
+					wake = m_maptime.queue.size() > before;
+				}
+			}
+			if (wake) m_maptime.wake.notify_one();
+		}
 	}
 	std::scoped_lock lock(m_fallback_pending_mutex);
 	m_fallback_pending.emplace_back(vaddr, size);
@@ -257,10 +313,43 @@ void BufferCache::MapTimeMap(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::MapTimeSize(uint64_t total) {
-	if (!m_maptime.requested.empty()) return;
-	m_maptime.requested.resize(static_cast<size_t>((total + MapTimeImportBytes - 1) / MapTimeImportBytes), 0);
-	m_maptime.granule_vaddr.resize(static_cast<size_t>((total + FallbackChunkBytes - 1) / FallbackChunkBytes), 0);
-	m_maptime.granule_requested.resize(m_maptime.granule_vaddr.size(), 0);
+	if (m_maptime.requested.empty()) {
+		m_maptime.requested.resize(static_cast<size_t>((total + MapTimeImportBytes - 1) / MapTimeImportBytes), 0);
+		m_maptime.granule_vaddr.resize(static_cast<size_t>((total + FallbackChunkBytes - 1) / FallbackChunkBytes), 0);
+		m_maptime.granule_requested.resize(m_maptime.granule_vaddr.size(), 0);
+	}
+	if (BdaMapTimeUpfrontEnabled() && !m_maptime.upfront_queued) {
+		MapTimeUpfrontEnqueueLocked(total);
+	}
+}
+
+void BufferCache::MapTimeUpfrontEnqueueLocked(uint64_t total) {
+	if (m_maptime.upfront_queued || total == 0) return;
+	m_maptime.upfront_queued = true;
+	const size_t span         = BdaMapTimeSpanGranules();
+	const size_t num_granules = m_maptime.granule_requested.size();
+	size_t       queued_spans = 0;
+	for (size_t first = 0; first < num_granules; first += span) {
+		const size_t end = (std::min)(first + span, num_granules);
+		bool         any_needed = false;
+		for (size_t g = first; g < end; ++g) {
+			const size_t piece = static_cast<size_t>(static_cast<uint64_t>(g) * FallbackChunkBytes / MapTimeImportBytes);
+			if (piece < m_maptime.requested.size() && m_maptime.requested[piece] != 0) continue;
+			if (m_maptime.granule_requested[g] == 0) {
+				any_needed = true;
+				break;
+			}
+		}
+		if (!any_needed) continue;
+		const uint64_t kvaddr = m_maptime.granule_vaddr[first];
+		if (kvaddr != 0 && InDirectRange(kvaddr, static_cast<uint64_t>(end - first) * FallbackChunkBytes)) continue;
+		m_maptime.queue.push_back(first | MapTimeUpfrontItem);
+		queued_spans++;
+	}
+	if (BdaMapTimeDiagEnabled()) {
+		std::fprintf(stderr, "BDA_MAPTIME_UPFRONT queued_spans=%zu span_granules=%zu total_granules=%zu\n",
+		             queued_spans, span, num_granules);
+	}
 }
 
 // A granule the GPU thread wants now (a direct download into it, or a page of it read as 0), outside the pool or before
@@ -298,18 +387,79 @@ void BufferCache::MapTimeWorker() {
 			piece = m_maptime.queue.front();
 			m_maptime.queue.pop_front();
 		}
+		if ((piece & MapTimeUpfrontItem) != 0) { // upfront span import (KYTY_BDA_MAPTIME_UPFRONT=1)
+			const size_t   first = piece & ~MapTimeUpfrontItem;
+			const size_t   span  = BdaMapTimeSpanGranules();
+			const uint64_t sstart = static_cast<uint64_t>(first) * FallbackChunkBytes;
+			if (sstart >= total) continue;
+			const uint64_t sbytes = (std::min<uint64_t>)(span * FallbackChunkBytes, total - sstart) & ~uint64_t {0xfff};
+			if (sbytes == 0) continue;
+			std::vector<size_t> wanted;
+			{
+				std::scoped_lock lock(m_maptime.mutex);
+				if (m_maptime.stop) return;
+				for (size_t g = first; g < first + span && static_cast<uint64_t>(g - first) * FallbackChunkBytes < sbytes; ++g) {
+					const size_t p = static_cast<size_t>(static_cast<uint64_t>(g) * FallbackChunkBytes / MapTimeImportBytes);
+					if (p < m_maptime.requested.size() && m_maptime.requested[p] != 0) continue;
+					if (m_maptime.granule_requested[g] == 0) {
+						const uint64_t gv = m_maptime.granule_vaddr[g];
+						if (gv != 0 && InDirectRange(gv, FallbackChunkBytes)) continue;
+						wanted.push_back(g);
+					}
+				}
+				if (wanted.empty()) continue;
+			}
+			const auto t0 = std::chrono::steady_clock::now();
+			const auto memory = !Buffer::CanImportGuestMemory(m_graphics, base + sstart, sbytes)
+			                        ? vk::DeviceMemory {}
+			                        : Buffer::ImportGuestMemory(m_graphics, base + sstart, sbytes);
+			std::vector<std::pair<size_t, std::unique_ptr<Buffer>>> views;
+			if (memory) {
+				for (const size_t g: wanted) {
+					const uint64_t at     = static_cast<uint64_t>(g - first) * FallbackChunkBytes;
+					bool           failed = false;
+					auto view = std::make_unique<Buffer>(m_graphics, m_scheduler, GuestDirectTag {&failed, memory, at},
+					                                     base + sstart + at,
+					                                     (std::min)(FallbackChunkBytes, sbytes - at));
+					if (!failed) views.emplace_back(g, std::move(view));
+				}
+			}
+			const auto us = static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+			std::scoped_lock lock(m_maptime.mutex);
+			m_maptime.import_us += us;
+			if (!memory || views.empty()) {
+				if (memory) {
+					m_graphics.device.freeMemory(memory, nullptr);
+				}
+				m_maptime.upfront_refused++;
+				m_maptime.refused++;
+				continue;
+			}
+			m_maptime.upfront_imports++;
+			m_maptime.granule_imports++;
+			m_maptime.imported_bytes += sbytes;
+			m_maptime.memories.push_back(memory);
+			for (auto& view: views) {
+				if (m_maptime.granule_requested[view.first] != 2) {
+					m_maptime.granule_requested[view.first] = 2;
+					m_maptime.ready.push_back(std::move(view));
+				}
+			}
+			continue;
+		}
 		if ((piece & MapTimeGranuleItem) != 0) { // one granule (MapTimeRequestGranule)
-			const size_t   granule = piece & ~MapTimeGranuleItem;
-			// The aligned group of 16 granules around it in one host-memory import (32 MiB; hitch study 10.11): each import holds
-			// the driver ~50 ms whatever its size and the execution thread's vkCreateImageView / vkAllocateMemory wait behind
-			// it; one granule per import after the start gave 45-80 ms hitches. ABBA on the walk replay: granule imports 35-37 ->
-			// 12-13, slow image views 7 -> 1-2, frames > 100 ms 6-11 -> 2-4, late pool pages 0 (zero=), fps the same.
-			constexpr size_t span = 16;
+			const size_t granule = piece & ~MapTimeGranuleItem;
+			{
+				std::scoped_lock lock(m_maptime.mutex);
+				if (m_maptime.granule_requested[granule] == 2) continue;
+			}
+			const size_t span = BdaMapTimeSpanGranules();
 			if (span > 1) {
 				const size_t   first = granule / span * span;
 				size_t         count = 0;
 				const uint64_t sstart = static_cast<uint64_t>(first) * FallbackChunkBytes;
-				const uint64_t sbytes = std::min<uint64_t>(span * FallbackChunkBytes, total - sstart) & ~uint64_t {0xfff};
+				const uint64_t sbytes = (std::min<uint64_t>)(span * FallbackChunkBytes, total - sstart) & ~uint64_t {0xfff};
 				const auto     t0     = std::chrono::steady_clock::now();
 				const auto     memory = sbytes == 0 || !Buffer::CanImportGuestMemory(m_graphics, base + sstart, sbytes)
 				                            ? vk::DeviceMemory {}
@@ -330,7 +480,7 @@ void BufferCache::MapTimeWorker() {
 						const uint64_t at     = static_cast<uint64_t>(g - first) * FallbackChunkBytes;
 						bool           failed = false;
 						auto view = std::make_unique<Buffer>(m_graphics, m_scheduler, GuestDirectTag {&failed, memory, at}, base + sstart + at,
-						                                     std::min(FallbackChunkBytes, sbytes - at));
+						                                     (std::min)(FallbackChunkBytes, sbytes - at));
 						if (!failed) views.emplace_back(g, std::move(view));
 					}
 				}
@@ -518,7 +668,7 @@ void BufferCache::ApplyFallbackMaps() {
 				std::scoped_lock lock(m_maptime.mutex);
 				std::fprintf(stderr,
 				             "PERF bda_maptime zero=%llu imports=%llu granule_imports=%llu imported_MiB=%llu import_ms=%llu refused=%llu installed=%llu "
-				             "dropped=%llu queued=%zu live_MiB=%llu\n",
+				             "dropped=%llu queued=%zu live_MiB=%llu upfront_imports=%llu upfront_refused=%llu\n",
 				             static_cast<unsigned long long>(m_maptime.zero.load()),
 				             static_cast<unsigned long long>(m_maptime.imports),
 				             static_cast<unsigned long long>(m_maptime.granule_imports),
@@ -527,7 +677,9 @@ void BufferCache::ApplyFallbackMaps() {
 				             static_cast<unsigned long long>(m_maptime.refused),
 				             static_cast<unsigned long long>(m_maptime.installed),
 				             static_cast<unsigned long long>(m_maptime.dropped), m_maptime.queue.size(),
-				             static_cast<unsigned long long>(m_fallback_stats.imported_bytes >> 20u));
+				             static_cast<unsigned long long>(m_fallback_stats.imported_bytes >> 20u),
+				             static_cast<unsigned long long>(m_maptime.upfront_imports),
+				             static_cast<unsigned long long>(m_maptime.upfront_refused));
 			}
 		}
 	}
@@ -829,6 +981,15 @@ bool BarReadsOn() {
 	return g_bar_reads.load(std::memory_order_relaxed) != 0;
 }
 
+uint64_t ParseBarLimitBytes(const char* value) noexcept {
+	if (value == nullptr || value[0] == '\0') return (uint64_t {1024} << 10u);
+	char* end = nullptr;
+	const unsigned long long kib = std::strtoull(value, &end, 10);
+	if (end == value || *end != '\0' || kib == 0) return (uint64_t {1024} << 10u);
+	const uint64_t clamped_kib = std::clamp<uint64_t>(kib, 4ull, 4096ull);
+	return clamped_kib << 10u;
+}
+
 // Every timed BAR copy while measuring: the decision once BarProbeCalls copies and BarProbeBytes bytes were read.
 void BarReadsProbe(uint64_t bytes, uint64_t ns) {
 	if (g_bar_reads.load(std::memory_order_relaxed) != -1) return;
@@ -994,6 +1155,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		const auto              tick       = m_scheduler.CurrentTick();
 		const auto              wait_start = std::chrono::steady_clock::now();
 		SyncTimeline::SiteScope timeline_site(SyncTimeline::Site::Copy); // KYTY_TRACE_SYNC_TIMELINE
+		WaitBreakdown::Scope    wb_scope(WaitBreakdown::Site::ReadMemory_Sync);
 		m_scheduler.Wait(tick);
 		m_scheduler.WaitPriorityOperations(tick);
 		if (DownloadWaitTrace::Enabled()) {
@@ -1531,7 +1693,7 @@ BufferCache::CallerPlan BufferCache::PlanCallerWait(uint64_t vaddr, uint64_t siz
 		return plan;
 	}
 	newest = std::max(newest, ready->second);
-	if (total > BarMaxBytes) {
+	if (total > BarMaxBytes()) {
 		plan.fallback = CallerFallback::Large;
 		return plan;
 	}
@@ -1990,7 +2152,10 @@ void BufferCache::DeactivateDirect(DirectRange& range, bool replace) {
 	const DirectChange change(*this); // (W2.2)
 	// The GPU's writes to the range are in guest memory once it finished; the pages stay CPU-dirty, so the next
 	// ordinary buffer over them uploads guest memory.
-	m_scheduler.Finish();
+	{
+		WaitBreakdown::Scope wb_scope(WaitBreakdown::Site::UploadSync, true);
+		m_scheduler.Finish();
+	}
 	DeleteBuffer(range.id);
 	m_memory_tracker.UntrackMemory(range.start, range.end - range.start);
 	std::erase_if(m_direct_gpu_writes, [&](const DirectGpuWrite& w) { return w.start < range.end && range.start < w.end; }); RebuildDirectWriteSpans();
@@ -2034,12 +2199,12 @@ bool BufferCache::InDirectRange(uint64_t vaddr, uint64_t size) const {
 
 
 // A CPU write fault into a GPU-modified page of the data ring (two halves, each reused every second game frame; the game
-// overwrites what it allocates there and, before reusing a half, waits for the GPU work of the frame that last used
-// it) drops the page's GPU bytes written by the work of game frame W-2 or older (W: the frame whose
+// overwrites what it allocates there and, before reusing a half, waits for the GPU work of the frame that last used it,
+// YOTEI-ENGINE 7.6 step 5) drops the page's GPU bytes written by the work of game frame W-2 or older (W: the frame whose
 // half the game writes now) instead of downloading them (and waiting for their writer). Bytes of frames W-1 and W, and
 // bytes whose frame is not known, are downloaded as before. Returns true when no GPU byte is left in the page. Frames
 // are the game's, from its submissions (GuestGpu::Enqueue); 8.11: ~99% of the ring write faults are dropped (the
-// execution-thread frame boundary used before dropped ~60% in the cutscene, ~10% walking), a long play test: image OK.
+// execution-thread frame boundary used before dropped ~60% in the cutscene, ~10% walking), Rafał's play: image OK.
 // DropDeadRingBytes' verdict without its changes: the page is in the data ring and it has GPU bytes, all of them dead.
 bool BufferCache::RingBytesAllDead(uint64_t vaddr) {
 	const uint64_t write_frame = g_ring_game_write_frame.load(std::memory_order_acquire);
@@ -2204,6 +2369,7 @@ bool BufferCache::WaitDirectGpuWrites(uint64_t vaddr, uint64_t size, bool cp_ove
 			m_scheduler.Flush();
 			g_direct_stats.flushes.fetch_add(1, std::memory_order_relaxed);
 		}
+		WaitBreakdown::Scope wb_scope(WaitBreakdown::Site::WaitDirectGpuWrites);
 		m_scheduler.Wait(target);
 		RenderExecutor::GpuBurnAt(RenderExecutor::GpuBurnSite::DirectWait); // KYTY_DIAG_GPU_BURN_AT=direct_wait (measurement only)
 		g_direct_stats.waits.fetch_add(1, std::memory_order_relaxed);
@@ -2611,7 +2777,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	     copy_size != image.info.data.size)) {
 		return false;
 	}
-	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
+	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels, "SyncBufferFromImage");
 	t_obtain_work++; // KYTY_CHECK_PEEK: a copy from an image
 	if (UploadClobberCheck()) C0Note(image.info.data.address, copy_size, C0Event::ImageCopy, image.info.data.address); // D4 K0
 	// The copy rewrites the cached buffer's bytes in the open command buffer; host-mapped reads of these granules wait for
@@ -3912,6 +4078,25 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBdaRangePath(uint64_t vaddr, uin
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
+std::pair<vk::Buffer, uint64_t> BufferCache::LookupBufferRangeRO(uint64_t vaddr, uint64_t size) const {
+	if (vaddr == 0 || size == 0 || !GuestRange {vaddr, size}.Valid()) return {nullptr, 0};
+	if (m_direct_mode_seen != 0) {
+		const uint64_t end = vaddr + size;
+		for (const auto& range: m_direct_ranges) {
+			if (!range.active || range.refused || vaddr < range.start || end > range.end || !range.id) continue;
+			const auto* buffer = m_slot_buffers.try_get(range.id);
+			if (buffer != nullptr && buffer->IsInBounds(vaddr, size)) {
+				return {buffer->Handle(), buffer->Offset(vaddr)};
+			}
+		}
+	}
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	if (owner == nullptr || !*owner) return {nullptr, 0};
+	const auto* buffer = m_slot_buffers.try_get(*owner);
+	if (buffer == nullptr || !buffer->IsInBounds(vaddr, size)) return {nullptr, 0};
+	return {buffer->Handle(), buffer->Offset(vaddr)};
+}
+
 std::pair<Buffer*, uint64_t> BufferCache::CachedBufferFor(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) return {nullptr, 0};
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
@@ -4172,6 +4357,7 @@ void BufferCache::BumpHotGeneration(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::ApplyEagerReadbacks(uint64_t vaddr, uint64_t size, bool wait) {
+	WaitBreakdown::Scope wb_scope(WaitBreakdown::Site::ReadMemory_Eager);
 	for (size_t i = 0; i < m_eager_readbacks.size();) {
 		auto& entry = m_eager_readbacks[i];
 		if (size != 0 && !(vaddr < entry.end && entry.start < vaddr + size)) {
@@ -4721,7 +4907,7 @@ bool BufferCache::BarServable(Buffer& buffer, uint64_t vaddr, uint64_t size, uin
 			}
 			any = true;
 			total += end - start;
-			if (total > BarMaxBytes) fail = true;
+			if (total > BarMaxBytes()) fail = true;
 		});
 	});
 	return !fail && any;
@@ -4748,9 +4934,22 @@ std::pair<uint64_t, uint64_t> BufferCache::ReadRange(Buffer& buffer, uint64_t va
 	return servable(p_lo, p_hi) ? std::pair {p_lo, p_hi} : std::pair {lo, hi};
 }
 
+uint64_t BufferCache::BarMaxBytes() noexcept {
+	static const uint64_t limit = [] {
+		const uint64_t bytes = ParseBarLimitBytes(std::getenv("KYTY_PERF_BAR_LIMIT_KIB"));
+		if (std::getenv("KYTY_PERF_BAR_LIMIT_KIB") != nullptr) {
+			std::fprintf(stderr, "BAR_LIMIT_KIB=%llu (%llu bytes)\n",
+			             static_cast<unsigned long long>(bytes >> 10u),
+			             static_cast<unsigned long long>(bytes));
+		}
+		return bytes;
+	}();
+	return limit;
+}
+
 int BufferCache::TryBarDownload(Buffer& buffer, uint64_t vaddr, uint64_t size) {
 	// Larger reads copy faster through the GPU into cached host memory than from the BAR mapping.
-	const uint64_t MaxBytes = BarMaxBytes;
+	const uint64_t MaxBytes = BarMaxBytes();
 	// Outcomes: 0 read from the mapping, 1 unknown write tick, 2 written by the open command buffer,
 	// 3 write not recorded yet, 4 too large, 5 outside the buffer, 6 nothing GPU-written.
 	static std::array<uint64_t, 7> outcomes {};

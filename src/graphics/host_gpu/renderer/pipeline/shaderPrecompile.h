@@ -310,6 +310,8 @@ public:
 	void Record(const PrecompileStageRecord& record);
 	// GPU thread, after it created a graphics pipeline from recorded stages: appended unless already recorded.
 	void RecordPipeline(const PrecompileGraphicsRecord& record);
+	// Flushes journals and disk reuse store (safe during quick_exit shutdown).
+	void FlushForQuickExit();
 
 private:
 	enum class JobState : uint8_t { Queued, Running, Done, Dropped };

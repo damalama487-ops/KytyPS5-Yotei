@@ -45,8 +45,12 @@ public:
 	[[nodiscard]] Configuration* EditableConfiguration();
 	[[nodiscard]] bool           EditsGameSettings() const;
 	void                         CommitSettings();
+	[[nodiscard]] Configuration& GlobalConfiguration() { return m_global_info; }
+	[[nodiscard]] const Configuration& GlobalConfiguration() const { return m_global_info; }
+	void                         SetHostInputMapping(const QStringList& mapping);
 
 	[[nodiscard]] int GameCount() const;
+	[[nodiscard]] static QStringList ReadInputMapping();
 	// The PS5 user names of the global and per-game settings (left out of bug reports).
 	[[nodiscard]] QStringList UserNames() const;
 	// Adds a game folder (a game's own folder or a folder of games), rescans and selects its first game. A folder

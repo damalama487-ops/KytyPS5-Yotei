@@ -17,7 +17,11 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/host_gpu/renderer/debugSample.h"
+#include "graphics/host_gpu/renderer/gpuTimer.h"
+#include "graphics/host_gpu/renderer/scaleChainTrace.h"
 #include "graphics/host_gpu/renderer/syncTimeline.h"
+#include "graphics/host_gpu/renderer/waitBreakdown.h"
+#include "graphics/presentation/frameReadiness.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
@@ -144,6 +148,7 @@ public:
 		frame->busy = true;
 		m_mutex.Unlock();
 
+		WaitBreakdown::Scope wb_scope(WaitBreakdown::Site::Swapchain);
 		m_scheduler.Wait(frame->present_tick);
 		return frame;
 	}
@@ -270,8 +275,10 @@ void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
 	copy.extent         = {std::min(source.backing.extent.width, image.extent.width),
 	                       std::min(source.backing.extent.height, image.extent.height), 1};
 	EXIT_IF(copy.srcSubresource.layerCount != copy.dstSubresource.layerCount);
+	const auto sample = ScaleChainTrace::Enabled() ? GpuTimer::BeginCommand(command) : ~0u;
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
 	                  vk::ImageLayout::eTransferDstOptimal, copy);
+	if (sample != ~0u) GpuTimer::EndCommand(command, sample, 'v', copy.extent.width, copy.extent.height);
 }
 
 void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColorValue& color) {
@@ -295,7 +302,7 @@ public:
 	[[nodiscard]] bool   NeedsResize() const;
 	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler);
 	[[nodiscard]] bool   PrepareSystemOverlay();
-	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
+	void     RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present();
@@ -316,6 +323,20 @@ private:
 	void Destroy();
 	void DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
 	               const vk::Rect2D& rect);
+
+	void BeginScaleSample(CommandScheduler& scheduler, vk::CommandBuffer command);
+	void ScaleStamp(vk::CommandBuffer command, uint32_t step);
+	struct ScaleSample {
+		uint64_t tick = 0;
+		uint32_t frame = 0;
+		uint32_t width = 0, height = 0;
+		uint32_t destination_width = 0, destination_height = 0;
+	};
+	std::array<ScaleSample,32> m_scale_samples {};
+	vk::QueryPool m_scale_pool = nullptr;
+	uint32_t m_scale_bits = 0;
+	uint32_t m_scale_next = 0;
+	int32_t m_scale_active = -1;
 
 	WindowContext&   m_window;
 	vk::SwapchainKHR m_handle = nullptr;
@@ -557,6 +578,7 @@ void Swapchain::Create() {
 
 Swapchain::~Swapchain() {
 	Destroy();
+	if (m_scale_pool) m_window.graphic_ctx.device.destroyQueryPool(m_scale_pool);
 }
 
 void Swapchain::Destroy() {
@@ -641,7 +663,10 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	EXIT_IF(m_handle == nullptr || m_frame_index >= m_image_acquired.size());
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
 	// Wait for the submission that consumed this slot before signaling it again.
-	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
+	{
+		WaitBreakdown::Scope wb_scope(WaitBreakdown::Site::Swapchain);
+		scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
+	}
 	m_image_index     = static_cast<uint32_t>(-1);
 	const auto result = m_window.graphic_ctx.device.acquireNextImageKHR(
 	    m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr,
@@ -822,12 +847,59 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 	command.endRendering();
 }
 
-void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
+void Swapchain::BeginScaleSample(CommandScheduler& scheduler, vk::CommandBuffer command) {
+	auto& graphics = m_window.graphic_ctx;
+	auto& sample = m_scale_samples[m_scale_next];
+	if (!m_scale_pool) {
+		const auto families = graphics.physical_device.getQueueFamilyProperties();
+		m_scale_bits = families[graphics.queue_family].timestampValidBits;
+		if (m_scale_bits == 0) return;
+		vk::QueryPoolCreateInfo info {};
+		info.queryType = vk::QueryType::eTimestamp;
+		info.queryCount = static_cast<uint32_t>(4u * m_scale_samples.size());
+		const auto created = graphics.device.createQueryPool(info);
+		if (created.result != vk::Result::eSuccess) return;
+		m_scale_pool = created.value;
+	}
+	if (sample.tick != 0) {
+		if (!scheduler.IsFree(sample.tick)) return;
+		std::array<uint64_t,4> timestamps {};
+		const auto result = graphics.device.getQueryPoolResults(
+		    m_scale_pool, 4u*m_scale_next, 4u, sizeof(timestamps), timestamps.data(),
+		    sizeof(uint64_t), vk::QueryResultFlagBits::e64);
+		if (result == vk::Result::eNotReady) return;
+		if (result == vk::Result::eSuccess) {
+			const auto mask = m_scale_bits >= 64u ? ~0ull : ((1ull << m_scale_bits) - 1u);
+			const double scale = graphics.physical_device_properties.limits.timestampPeriod / 1000.0;
+			const double blit_us = ((timestamps[2]-timestamps[1]) & mask) * scale;
+			const double batch_us = ((timestamps[3]-timestamps[0]) & mask) * scale;
+			std::fprintf(stderr,
+			             "SCALE_PRESENT_GPU frame=%u src=%ux%u dst=%ux%u blit_us=%.3f record_us=%.3f\n",
+			             sample.frame, sample.width, sample.height,
+			             sample.destination_width, sample.destination_height, blit_us, batch_us);
+		}
+	}
+	sample = {};
+	m_scale_active = static_cast<int32_t>(m_scale_next);
+	m_scale_next = (m_scale_next + 1u) % m_scale_samples.size();
+	command.resetQueryPool(m_scale_pool, 4u*static_cast<uint32_t>(m_scale_active), 4u);
+	ScaleStamp(command, 0);
+}
+
+void Swapchain::ScaleStamp(vk::CommandBuffer command, uint32_t step) {
+	if (m_scale_active >= 0)
+		command.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, m_scale_pool,
+		                        4u*static_cast<uint32_t>(m_scale_active)+step);
+}
+
+void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer& command, Presenter::Frame* source,
                                       const Presenter::Layer& overlay, bool draw_system_overlay) {
 	EXIT_IF(m_image_index >= m_images.size());
 	auto       vk_command      = command.Handle();
 	const bool convert_source  = source != nullptr && source->hdr && !m_hdr_active;
 	const bool blit_source     = source != nullptr && !convert_source;
+	if (blit_source && ScaleChainTrace::Enabled() && ScaleChainTrace::world_frame.load(std::memory_order_relaxed) != 0)
+		BeginScaleSample(scheduler, vk_command);
 	// The overlays bind their own graphics pipelines and set their own dynamic state
 	// (KYTY_FIX_DRAW_STATE_FILTER).
 	command.InvalidateGraphicsState();
@@ -900,9 +972,25 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		region.dstOffsets[1].x = game_rect.offset.x + static_cast<int>(game_rect.extent.width);
 		region.dstOffsets[1].y = game_rect.offset.y + static_cast<int>(game_rect.extent.height);
 		region.dstOffsets[1].z               = 1;
+		if (m_scale_active >= 0) {
+			auto& sample = m_scale_samples[static_cast<uint32_t>(m_scale_active)];
+			sample.frame = DebugPresentCount().load(std::memory_order_relaxed);
+			sample.width = source->image.extent.width;
+			sample.height = source->image.extent.height;
+			sample.destination_width = game_rect.extent.width;
+			sample.destination_height = game_rect.extent.height;
+			ScaleStamp(vk_command, 1);
+		}
+		if (ScaleChainTrace::Detail()) {
+			std::fprintf(stderr, "SCALE_BLIT src=%ux%u dst=%dx%d..%dx%d swapchain=%ux%u filter=linear\n",
+			             source->image.extent.width, source->image.extent.height,
+			             region.dstOffsets[0].x, region.dstOffsets[0].y,
+			             region.dstOffsets[1].x, region.dstOffsets[1].y, m_extent.width, m_extent.height);
+		}
 		vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
 		                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
 		                     &region, vk::Filter::eLinear);
+		ScaleStamp(vk_command, 2);
 	}
 
 	vk::ImageMemoryBarrier to_present {};
@@ -959,6 +1047,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
 		                           &to_present);
 	}
+	ScaleStamp(vk_command, 3);
 }
 
 uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
@@ -968,6 +1057,10 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	submit.AddSignal(m_render_complete[m_image_index]);
 	const auto tick                       = scheduler.Submit(submit);
 	m_image_acquired_ticks[m_frame_index] = tick;
+	if (m_scale_active >= 0) {
+		m_scale_samples[static_cast<uint32_t>(m_scale_active)].tick = tick;
+		m_scale_active = -1;
+	}
 	return tick;
 }
 
@@ -983,10 +1076,16 @@ Swapchain::Status Swapchain::Present() {
 	present.waitSemaphoreCount = 1;
 
 	vk::Result result;
+	uint64_t present_qpc;
 	{
 		CommandRecorder::SyncQueue(); // before the queue lock
 		QueueLockGuard lock(m_window.graphic_ctx.queue_mutex, "swapchain.cpp:1019");
+		present_qpc = FrameReadiness::Stamp();
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
+	}
+	if (present_qpc != 0) {
+		FrameReadiness::Record({"present", FrameReadiness::present_id, present_qpc, 0, 0, 0, 0,
+		                        static_cast<int>(result)});
 	}
 	switch (result) {
 		case vk::Result::eSuccess: break;
@@ -1029,6 +1128,12 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	}
 	frame->Configure(m_impl->window.graphic_ctx,
 	                 {image.backing.extent.width, image.backing.extent.height}, frame_format);
+	if (ScaleChainTrace::Detail()) {
+		std::fprintf(stderr, "SCALE_PREPARED guest=%#llx:%ux%u backing=%ux%u prepared=%ux%u fmt=%u\n",
+		             static_cast<unsigned long long>(info.data.address), info.extent.width, info.extent.height,
+		             image.backing.extent.width, image.backing.extent.height, frame->image.extent.width,
+		             frame->image.extent.height, static_cast<uint32_t>(frame_format));
+	}
 	frame->CopyFrom(buffer, image);
 	TraceFrameTime(DebugPresentCount().fetch_add(1) + 1);
 	SyncTimeline::NoteFrame(DebugPresentCount().load()); // KYTY_TRACE_SYNC_TIMELINE
@@ -1137,7 +1242,8 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	// KYTY_TRACE_PROXY_COUNTS alone (renderCompute.cpp): its buffer dumps are written at each present.
 	static const bool proxy_counts_only = Common::EnvRead::ProxyCounts() &&
 	                                      !Common::EnvRead::Flips() && !DebugRtEnabled();
-	if (proxy_counts_only) DebugReadSamples(m_impl->window.graphic_ctx);
+	static const bool memory_probe_args = std::getenv("KYTY_MEMORY_PROBE_ARGS") != nullptr;
+	if (proxy_counts_only || memory_probe_args) DebugReadSamples(m_impl->window.graphic_ctx);
 	if (Common::EnvRead::Flips()) {
 		static uint32_t presented = 0;
 		const auto n = presented++;
@@ -1166,21 +1272,42 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 // KYTY_TRACE_FRAMETIME=1 (diagnostic): one "FRAMETIME frame=<n> ms=<time since the previous present>"
 // line per presented frame, for frame-time percentiles (scripts/analysis/frametime.py).
 #if defined(KYTY_PGO_GENERATE)
-extern "C" int __llvm_profile_write_file(void);
+extern "C" void __llvm_profile_reset_counters(void);
+extern "C" void __llvm_profile_set_filename(const char* path);
+extern "C" int __llvm_profile_dump(void);
+
+__attribute__((no_profile_instrument_function))
+static void CaptureTrainingProfile(uint32_t frame) {
+	static const char* const start_file = std::getenv("KYTY_PGO_START_FILE");
+	static const char* const output_path = std::getenv("LLVM_PROFILE_FILE");
+	constexpr uint32_t training_frames = 720;
+	static uint32_t start_frame = 0;
+	static bool finished = false;
+	if (finished || start_file == nullptr || output_path == nullptr || output_path[0] == '\0') return;
+	if (start_frame == 0) {
+		if (frame % 8 != 0) return;
+		auto* trigger = std::fopen(start_file, "rb");
+		if (trigger == nullptr) return;
+		std::fclose(trigger);
+		start_frame = frame;
+		__llvm_profile_set_filename(output_path);
+		__llvm_profile_reset_counters();
+		std::fprintf(stderr, "PGO_PROFILE_RESET frame=%u end=%u\n", frame, frame + training_frames);
+		std::fflush(stderr);
+	}
+	if (frame == start_frame + training_frames) {
+		finished = true;
+		// dump writes the current data and prevents a second write on process exit.
+		const int result = __llvm_profile_dump();
+		std::fprintf(stderr, "PGO_PROFILE_WRITTEN frame=%u result=%d\n", frame, result);
+		std::fflush(stderr);
+	}
+}
 #endif
 
 static void TraceFrameTime(uint32_t frame) {
 #if defined(KYTY_PGO_GENERATE)
-	// KYTY_PGO_WRITE_FRAME=<n> (instrumented PGO builds only): write the profile (LLVM_PROFILE_FILE) at every n-th
-	// presented frame; runs end with a forced stop, which skips the write at exit, and a long play must not lose it all.
-	static const uint32_t pgo_write_frame = [] {
-		const char* value = std::getenv("KYTY_PGO_WRITE_FRAME");
-		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
-	}();
-	if (pgo_write_frame != 0 && frame % pgo_write_frame == 0) {
-		const int result = __llvm_profile_write_file();
-		std::fprintf(stderr, "PGO_PROFILE_WRITTEN frame=%u result=%d\n", frame, result);
-	}
+	CaptureTrainingProfile(frame);
 #endif
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_TRACE_FRAMETIME");
@@ -1317,7 +1444,7 @@ void Presenter::Impl::Present() {
 			const bool draw_system_overlay =
 			    (overlay_visual.active || PerformanceOverlayEnabled()) &&
 			    swapchain.PrepareSystemOverlay();
-			swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
+			swapchain.RecordPresentCommands(present_scheduler, command, layers[0].frame, layers[1],
 			                                draw_system_overlay);
 			const auto submit_start = std::chrono::steady_clock::now();
 			const auto tick = swapchain.Submit(present_scheduler);

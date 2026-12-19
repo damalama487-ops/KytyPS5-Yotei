@@ -14,6 +14,7 @@
 #include "common/logging/log.h"
 #include "common/lookupMemo.h"
 #include "common/onceValue.h"
+#include "common/pipelineCacheDir.h"
 #include "common/profiler.h"
 #include "common/startupTrace.h"
 #include "common/threads.h"
@@ -726,6 +727,16 @@ struct PipelineCache::ProgramCache {
 		}
 	};
 
+	static std::vector<uint32_t> StripVariantStaticKey(std::span<const uint32_t> state) {
+		std::vector<uint32_t> base;
+		base.reserve(state.size());
+		for (const uint32_t w: state) {
+			if (w >= 0x9a1f0000u && w <= 0x9a1f000fu) continue;
+			base.push_back(w);
+		}
+		return base;
+	}
+
 	static constexpr std::size_t MaxStaticKeyWords = 32 + ShaderVertexInputInfo::RES_MAX * 6;
 
 	// The shader reuse: `reused` is CompileProgram's output for exactly these inputs, made by a background compile
@@ -757,6 +768,8 @@ struct PipelineCache::ProgramCache {
 		if (std::FILE* f = Common::EnvRead::ShaderStagesFile()) { std::fprintf(f, "STAGE emitted 0x%016llx%s\n", static_cast<unsigned long long>(options.shader_hash), fmt::format(" words={}", result.spirv.size()).c_str()); std::fclose(f); }
 		PipelineTrace::DumpModule(stage_name, options.shader_hash, result.spirv);
 		PipelineTrace::ReplaceSpirv(options.shader_hash, result.spirv);
+		if (std::getenv("KYTY_MEMORY_CALLS") != nullptr)
+			program.audit_module_hash = XXH3_64bits(result.spirv.data(), result.spirv.size() * sizeof(uint32_t));
 		if (!PipelineTrace::ValidateShaderSpirv(options.dump_label, options.shader_hash, result.spirv,
 		                         options.profile->maintenance8)) {
 			PipelineTrace::DumpShaderSpirv(stage_name, options.shader_hash, result.spirv);
@@ -887,9 +900,10 @@ struct PipelineCache::ProgramCache {
 				}
 			}
 			if (permutation != nullptr) {
-				input_info.stage = {.program       = &permutation->program,
-				                    .resources     = &out_resources,
-				                    .stagef_record = stagef_record};
+				input_info.stage = {.program        = &permutation->program,
+				                    .resources      = &out_resources,
+				                    .stagef_record  = stagef_record,
+				                    .specialization = &permutation->specialization};
 				permutation->program.bindings.AdvancePushData(push_data_cursor);
 				return permutation->handle;
 			}
@@ -1007,10 +1021,21 @@ struct PipelineCache::ProgramCache {
 				if (reused_plan.has_value()) return std::move(*reused_plan);
 				return ShaderRecompiler::IR::ExtractResourcePlan(translated->program);
 			}();
+			auto       base_static     = StripVariantStaticKey(lookup_key.static_state);
+			const bool has_variant_key = base_static != lookup_key.static_state;
+			bool       shared_from_base = false;
 			auto retained = !source.calls.empty() ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source)) : nullptr;
 			{
 				// The resolve thread reads `programs` from its own thread; the insert (which may rehash) excludes it.
 				std::unique_lock insert_lock(programs_mutex);
+				if (has_variant_key) {
+					ProgramKey base_key   = lookup_key;
+					base_key.static_state = base_static;
+					if (const auto base_it = programs.find(base_key); base_it != programs.end()) {
+						plan.null_formatted_live = base_it->second.resource_plan.null_formatted_live;
+						shared_from_base         = true;
+					}
+				}
 				entry = programs.try_emplace(lookup_key, std::move(plan), std::move(retained)).first;
 				if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 					entry->second.indirect_draw_resource_sgprs = IndirectDrawSgprsFeedResources(
@@ -1022,13 +1047,13 @@ struct PipelineCache::ProgramCache {
 			}
 			// The null share journal: the journal's last live values of the program's formatted buffers, before its
 			// first materialization (a program with a linked call is never recorded).
-			if (precompiler != nullptr && !entry->second.call_source) {
+			if (!shared_from_base && precompiler != nullptr && !entry->second.call_source) {
 				const PrecompileReuseIdentity identity = {.stage           = stage,
 				                                          .shader_hash     = params.hash,
 				                                          .user_data_count = params.user_data_count,
 				                                          .code            = params.code,
 				                                          .back_code       = params.back_code,
-				                                          .static_key      = lookup_key.static_state,
+				                                          .static_key      = base_static,
 				                                          .lds_storage     = ReuseLdsStorage(input_info)};
 				std::vector<std::array<uint32_t, 2>> journal_live;
 				std::vector<uint8_t>                 journal_multi;
@@ -1058,7 +1083,9 @@ struct PipelineCache::ProgramCache {
 			EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(entry->second.resource_plan, runtime,
 			                                                     entry->second.Resources(), entry->second.specialization));
 			if (auto* permutation = entry->second.FindPermutation<true>(push_data_cursor, entry->second.specialization)) {
-				input_info.stage = {.program = &permutation->program, .resources = &entry->second.Resources()};
+				input_info.stage = {.program        = &permutation->program,
+				                    .resources      = &entry->second.Resources(),
+				                    .specialization = &permutation->specialization};
 				permutation->program.bindings.AdvancePushData(push_data_cursor);
 				return permutation->handle;
 			}
@@ -1108,7 +1135,9 @@ struct PipelineCache::ProgramCache {
 			ShaderReuseNoteUsed(reused.compile_ms + (skip_translation ? reused.translate_ms : 0.0));
 		}
 		const auto& permutation = entry->second.permutations.back();
-		input_info.stage = {.program = &permutation.program, .resources = &entry->second.Resources()};
+		input_info.stage = {.program        = &permutation.program,
+		                    .resources      = &entry->second.Resources(),
+		                    .specialization = &permutation.specialization};
 		permutation.program.bindings.AdvancePushData(push_data_cursor);
 		if (precompile_key != 0) {
 			RecordPrecompileStage(stage, params, input_info, compile_push_start, permutation, precompile_key);
@@ -1298,9 +1327,10 @@ struct PipelineCache::ProgramCache {
 			permutation = entry->FindPermutationAhead(push_data_cursor, r.specialization);
 		}
 		r.permutation    = permutation;
-		input_info.stage = {.program       = permutation != nullptr ? &permutation->program : nullptr,
-		                    .resources     = &r.resources,
-		                    .stagef_record = r.record.get()};
+		input_info.stage = {.program        = permutation != nullptr ? &permutation->program : nullptr,
+		                    .resources      = &r.resources,
+		                    .stagef_record  = r.record.get(),
+		                    .specialization = permutation != nullptr ? &permutation->specialization : nullptr};
 		if (permutation != nullptr) {
 			out_program = permutation->handle;
 			permutation->program.bindings.AdvancePushData(push_data_cursor);
@@ -1322,8 +1352,9 @@ struct PipelineCache::ProgramCache {
 				t_adopt_refinds++; // KYTY_CHECK_PEEK=2 (S2d)
 				permutation = entry.FindPermutation<false>(cursor, r.specialization);
 				if (permutation == nullptr) return false;
-				r.out_stage->program = &permutation->program;
-				*r.out_program       = permutation->handle;
+				r.out_stage->program        = &permutation->program;
+				r.out_stage->specialization = &permutation->specialization;
+				*r.out_program              = permutation->handle;
 			}
 			permutation->program.bindings.AdvancePushData(cursor);
 		}
@@ -1500,6 +1531,11 @@ private:
 	std::vector<std::thread>          m_threads;
 };
 
+namespace {
+PipelineCache* g_quick_exit_pipeline_cache = nullptr;
+std::once_flag g_quick_exit_pipeline_cache_once;
+} // namespace
+
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap)
     : m_graphics(graphics), m_program_cache(std::make_unique<ProgramCache>(graphics, image_heap)) {
@@ -1542,6 +1578,14 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		                                                    m_precompiled_since_save, m_warm.get());
 		m_program_cache->precompiler = m_precompiler.get();
 	}
+	g_quick_exit_pipeline_cache = this;
+	std::call_once(g_quick_exit_pipeline_cache_once, [] {
+		std::at_quick_exit([] {
+			if (g_quick_exit_pipeline_cache != nullptr) {
+				g_quick_exit_pipeline_cache->FlushForQuickExit();
+			}
+		});
+	});
 }
 
 // The renderer is complete once the GPU thread asks for a pipeline (the bindless table is built after this cache).
@@ -1698,7 +1742,19 @@ PipelineCache::HostCensus PipelineCache::TakeHostCensus() const {
 	return census;
 }
 
+void PipelineCache::FlushForQuickExit() {
+	if (m_precompiler != nullptr) {
+		m_precompiler->FlushForQuickExit();
+	}
+	if (m_pipelines_since_save > 0 || m_precompiled_since_save.load(std::memory_order_relaxed) > 0) {
+		(void)Save(false);
+	}
+}
+
 PipelineCache::~PipelineCache() {
+	if (g_quick_exit_pipeline_cache == this) {
+		g_quick_exit_pipeline_cache = nullptr;
+	}
 	// KYTY_PERF_TABLE_ASYNC: its workers first (they use the precompiler, the driver cache and the programs' modules);
 	// the pipelines they made that no draw took yet are destroyed with the others.
 	m_table_workers.reset();
@@ -1756,7 +1812,7 @@ void PipelineCache::InitializeDriverCache() {
 		return;
 	}
 
-	m_driver_cache_path     = std::filesystem::path("_PipelineCache") / (title_id + ".bin");
+	m_driver_cache_path     = Common::PipelineCacheDirectory() / (title_id + ".bin");
 	const auto path         = Common::PathToString(m_driver_cache_path);
 	const bool cache_exists = Common::File::IsFileExisting(m_driver_cache_path);
 	if (cache_exists) {
@@ -1935,7 +1991,7 @@ bool PipelineCache::Save(bool background) {
 			const bool flushed = !file.IsInvalid() && file.Flush();
 			file.Close();
 			if (prefix_written != prefix.size() || payload_written != payload.size() || !flushed ||
-			    !Common::File::RenameFile(temp_path, path)) {
+			    !Common::AtomicReplaceFile(temp_path, path)) {
 				PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
 				                 Common::PathToString(path));
 				return false;
@@ -2222,20 +2278,21 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	prepare_timer.reset();
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
-	input_info.compute_variant = 0;
+	input_info.compute_variant = DefaultComputeVariant(params.hash);
 	uint32_t          push_data_cursor = 0;
 	return m_program_cache->Get(params, input_info, push_data_cursor);
 }
 
-// KYTY_DIAG_TWIN_DISPATCH (diagnostic): as GetComputeProgram, the variant bits `variant_xor` toggled (a key of its own: the
-// program and its resource snapshot are not the dispatch's own).
+// KYTY_DIAG_TWIN_DISPATCH (diagnostic): as GetComputeProgram, the variant bits `variant_xor` toggled against A's actual
+// compute_variant (PrepareProgram resets input_info fields via ShaderGetStaticInputInfoCS, so variant is set afterwards).
 ShaderProgram PipelineCache::GetComputeProgramTwin(const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh,
                                                    ShaderComputeInputInfo& input_info, uint8_t variant_xor) {
+	const uint8_t a_variant       = input_info.compute_variant;
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
 	const auto params             = PrepareProgram(regs, sh, input_info);
 	input_info.lds_storage        = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
-	input_info.compute_variant = variant_xor;
+	input_info.compute_variant = static_cast<uint8_t>(a_variant ^ variant_xor);
 	uint32_t push_data_cursor  = 0;
 	return m_program_cache->Get(params, input_info, push_data_cursor);
 }
@@ -2305,7 +2362,7 @@ void PipelineCache::ResolveDispatchPrograms(RenderContext& renderer, const HW::C
 	static const HW::ShaderRegisters no_shader_registers {};
 	const auto                       params = PrepareProgram(regs, no_shader_registers, input_info);
 	input_info.lds_storage     = input_info.lds_size_dwords * 4u > m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
-	input_info.compute_variant = 0;
+	input_info.compute_variant = DefaultComputeVariant(params.hash);
 	results.adoptable          = !indirect;
 	uint32_t push_data_cursor  = 0;
 	m_program_cache->Resolve(renderer, params, input_info, push_data_cursor, results, program);

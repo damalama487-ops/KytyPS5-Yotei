@@ -1,4 +1,6 @@
+#include "graphics/host_gpu/renderer/memoryAudit.h"
 #include "graphics/host_gpu/renderer/gpuTimer.h"
+#include "graphics/guest_gpu/command_processor/passCensus.h"
 
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -38,17 +40,17 @@ struct TimedCommand {
 	uint32_t after  = 0;
 	uint32_t marker = 0; // KYTY_TRACE_GPU_TIME_MARKERS: interned game marker path (0: none)
 	uint32_t queue  = 0; // KYTY_TRACE_GPU_TIMELINE: t_guest_queue when recorded
+	MemoryAudit::DispatchSample audit;
 };
 
-// KYTY_TRACE_GPU_TIME_MARKERS=1 (with KYTY_TRACE_GPU_TIME=1): the per-command GPU time is also summed by the game's
-// marker path at the command (GPUTIME_MARKERS line, top 40 per window).
-bool MarkersEnabled() {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_TRACE_GPU_TIME_MARKERS");
-		return value != nullptr && value[0] == '1';
-	}();
-	return on;
-}
+struct ClothEdge {
+	uint64_t id;
+	uint32_t query;
+	uint32_t frame;
+	uint32_t queue;
+	uint32_t calls;
+	bool begin;
+};
 
 struct Chunk {
 	vk::CommandBuffer         buffer   = nullptr;
@@ -65,6 +67,7 @@ struct Chunk {
 	int64_t                   cpu_submit  = 0;
 	std::vector<TimedCommand> commands;
 	std::vector<TimedCommand> marks; // emulator operations (Mark); 'after' unused
+	std::vector<ClothEdge> cloth_edges;
 };
 
 struct Key {
@@ -98,6 +101,12 @@ struct State {
 	std::deque<uint32_t>  pending; // submitted chunks in submission order
 	uint64_t              last_end = 0;
 	std::vector<uint64_t> results;
+	uint64_t next_cloth = 0;
+	uint64_t open_cloth = 0;
+	uint16_t cloth_pass = 0;
+	uint32_t cloth_frame = 0;
+	uint32_t cloth_queue = 0;
+	uint32_t cloth_calls = 0;
 	// Mode 3 alternates the per-command (1) and command-buffer-only (2) measurement every window.
 	int                   window_mode = 1;
 
@@ -115,6 +124,7 @@ struct State {
 	std::unordered_map<Key, Cost, KeyHash> costs;
 	// KYTY_TRACE_GPU_TIME_MARKERS
 	std::unordered_map<std::string, uint32_t> marker_ids;
+	std::unordered_map<uint16_t, uint32_t> guest_pass_markers;
 	std::vector<std::string>                  marker_names {std::string("-")};
 	std::vector<Cost>                         marker_costs {Cost {}};
 };
@@ -147,14 +157,22 @@ std::atomic<int64_t>   g_cpu_base {0}; // steady ns of the first timeline buffer
 std::atomic<bool>      g_cpu_waits_printed {false};
 
 uint32_t InternMarker(State& s) {
-	auto       path = DebugMarkerPath();
+	if (t_guest_pass != 0) {
+		const auto hit = s.guest_pass_markers.find(t_guest_pass);
+		if (hit != s.guest_pass_markers.end()) return hit->second;
+	}
+	auto path = t_guest_pass != 0 ? PassCensus::PassName(t_guest_pass) : DebugMarkerPath();
+	const auto remember = [&](uint32_t marker) {
+		if (t_guest_pass != 0) s.guest_pass_markers.emplace(t_guest_pass, marker);
+		return marker;
+	};
 	const auto it   = s.marker_ids.find(path);
-	if (it != s.marker_ids.end()) return it->second;
+	if (it != s.marker_ids.end()) return remember(it->second);
 	const auto id = static_cast<uint32_t>(s.marker_names.size());
 	s.marker_ids.emplace(path, id);
 	s.marker_names.push_back(std::move(path));
 	s.marker_costs.push_back({});
-	return id;
+	return remember(id);
 }
 
 State& GetState() {
@@ -189,7 +207,7 @@ bool Init(GraphicContext& graphics) {
 	}
 	s.pool        = created.value;
 	s.ns_per_tick = graphics.physical_device_properties.limits.timestampPeriod;
-	s.window_mode = Mode() == 2 ? 2 : 1;
+	s.window_mode = Mode() == 2 || Mode() == 4 ? Mode() : 1;
 	s.valid_mask  = bits >= 64u ? ~0ull : ((1ull << bits) - 1u);
 	s.results.resize(ChunkQueries);
 	std::fprintf(stderr, "GPUTIME mode=%d queries=%u ns_per_tick=%.3f valid_bits=%u\n", Mode(), info.queryCount, s.ns_per_tick,
@@ -249,6 +267,17 @@ void Accumulate(State& s, const Chunk& chunk) {
 	}
 	for (const auto& command: chunk.commands) {
 		s.costs[Key {command.kind, command.a, command.b}].count++;
+		if (command.audit.frame && command.marker < s.marker_names.size()) {
+			const auto begin = ts(command.before);
+			const auto end = ts(command.after);
+			const auto& a = command.audit;
+			if (end >= begin)
+				std::fprintf(stderr, "MEMGPU frame=%u [%s] hash=%016llx module=%016llx indirect=%llu "
+				                     "groups=%ux%ux%u bind_bytes=%llu bda_bytes=%llu ns=%.1f\n",
+				             a.frame, s.marker_names[command.marker].c_str(), MemoryAudit::Hex(command.a),
+				             MemoryAudit::Hex(a.module), MemoryAudit::Hex(command.b), a.x, a.y, a.z,
+				             MemoryAudit::Hex(a.input_bytes), MemoryAudit::Hex(a.bda_bytes), (end - begin) * s.ns_per_tick);
+		}
 		if (command.marker < s.marker_costs.size()) s.marker_costs[command.marker].count++;
 	}
 	for (const auto& command: chunk.marks) {
@@ -393,7 +422,7 @@ void Report(State& s) {
 		std::sort(order.begin(), order.end(),
 		          [&](uint32_t x, uint32_t y) { return s.marker_costs[x].ticks > s.marker_costs[y].ticks; });
 		std::fprintf(stderr, "GPUTIME_MARKERS frames=%u", frames);
-		for (size_t i = 0; i < order.size() && i < 40u; i++) {
+		for (size_t i = 0; i < order.size() && i < 1500u; i++) {
 			std::fprintf(stderr, " [%.1fms n=%llu %s]", ms(s.marker_costs[order[i]].ticks),
 			             static_cast<unsigned long long>(s.marker_costs[order[i]].count), s.marker_names[order[i]].c_str());
 		}
@@ -420,7 +449,14 @@ void Poll(State& s, CommandScheduler& scheduler) {
 		                                    : s.device.getQueryPoolResults(s.pool, ChunkBase(index), chunk.used,
 		                                                                   chunk.used * sizeof(uint64_t), s.results.data(),
 		                                                                   sizeof(uint64_t), vk::QueryResultFlagBits::e64);
-		if (result == vk::Result::eSuccess) {
+		if (result == vk::Result::eSuccess && Mode() == 4) {
+			for (const auto& edge: chunk.cloth_edges) {
+				std::fprintf(stderr, "CLOTH_EDGE id=%llu frame=%u queue=%u tick=%llu edge=%c calls=%u gpu=%llu ns_per_tick=%.6f\n",
+				             static_cast<unsigned long long>(edge.id), edge.frame, edge.queue,
+				             static_cast<unsigned long long>(chunk.tick), edge.begin ? 'b' : 'e', edge.calls,
+				             static_cast<unsigned long long>(s.results[edge.query] & s.valid_mask), s.ns_per_tick);
+			}
+		} else if (result == vk::Result::eSuccess) {
 			Accumulate(s, chunk);
 		} else {
 			s.untimed_cbs++;
@@ -432,6 +468,16 @@ void Poll(State& s, CommandScheduler& scheduler) {
 }
 
 } // namespace
+
+// KYTY_TRACE_GPU_TIME_MARKERS=1 (with KYTY_TRACE_GPU_TIME=1): the per-command GPU time is also summed by the game's
+// marker path at the command (GPUTIME_MARKERS line, top 40 per window).
+bool MarkersEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_TRACE_GPU_TIME_MARKERS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
 
 int Mode() {
 	static const int mode = [] {
@@ -461,7 +507,7 @@ void BeginCommandBuffer(CommandScheduler& scheduler, vk::CommandBuffer buffer) {
 		return;
 	}
 	s.next_chunk = (index + 1u) % Chunks;
-	buffer.resetQueryPool(s.pool, ChunkBase(index), chunk.reset);
+	if (Mode() != 4) buffer.resetQueryPool(s.pool, ChunkBase(index), chunk.reset);
 	chunk.buffer   = buffer;
 	chunk.used     = 0;
 	chunk.busy     = true;
@@ -476,11 +522,13 @@ void BeginCommandBuffer(CommandScheduler& scheduler, vk::CommandBuffer buffer) {
 	}
 	chunk.commands.clear();
 	chunk.marks.clear();
-	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, s.pool, ChunkBase(index) + chunk.used++);
+	chunk.cloth_edges.clear();
+	if (Mode() != 4) buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, s.pool, ChunkBase(index) + chunk.used++);
 	s.current = static_cast<int32_t>(index);
 }
 
 void EndCommandBuffer(vk::CommandBuffer buffer) {
+	if (Mode() == 4) return;
 	auto&            s = GetState();
 	std::scoped_lock lock(s.mutex);
 	if (s.current < 0 || s.chunks[s.current].buffer != buffer) {
@@ -496,10 +544,75 @@ void Submitted(vk::CommandBuffer buffer, uint64_t tick) {
 	if (s.current < 0 || s.chunks[s.current].buffer != buffer) {
 		return;
 	}
+	if (Mode() == 4 && s.chunks[s.current].used == 0) {
+		s.chunks[s.current].busy = false;
+		s.current = -1;
+		return;
+	}
 	s.chunks[s.current].tick        = tick;
 	s.chunks[s.current].cpu_handoff = SteadyNs();
 	s.pending.push_back(static_cast<uint32_t>(s.current));
 	s.current = -1;
+}
+
+namespace {
+
+bool RecordClothEdge(State& s, vk::CommandBuffer buffer, bool begin) {
+	if (s.current < 0 || s.chunks[s.current].buffer != buffer || s.chunks[s.current].used >= ChunkQueries) {
+		std::fprintf(stderr, "CLOTH_EDGE_DROP id=%llu edge=%c\n",
+		             static_cast<unsigned long long>(s.open_cloth), begin ? 'b' : 'e');
+		return false;
+	}
+	auto& chunk = s.chunks[s.current];
+	const auto base = ChunkBase(s.current);
+	if (chunk.used == 0) buffer.resetQueryPool(s.pool, base, chunk.reset);
+	const auto query = chunk.used++;
+	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, s.pool, base + query);
+	chunk.cloth_edges.push_back({s.open_cloth, query, s.cloth_frame, s.cloth_queue, s.cloth_calls, begin});
+	return true;
+}
+
+} // namespace
+
+bool ClothNeedsEnd(uint16_t next_pass, uint32_t next_queue) {
+	if (Mode() != 4) return false;
+	auto& s = GetState();
+	std::scoped_lock lock(s.mutex);
+	return s.open_cloth != 0 && (next_pass != s.cloth_pass || next_queue != s.cloth_queue ||
+	                            DebugPresentCount().load(std::memory_order_relaxed) != s.cloth_frame);
+}
+
+void ClothEnd(vk::CommandBuffer buffer) {
+	auto& s = GetState();
+	std::scoped_lock lock(s.mutex);
+	if (s.open_cloth == 0) return;
+	RecordClothEdge(s, buffer, false);
+	s.open_cloth = 0;
+}
+
+void NoteClothGlobalBarrier() {
+	const auto frame = DebugPresentCount().load(std::memory_order_relaxed);
+	if (MemoryAudit::Enabled() && MemoryAudit::Full(frame))
+		std::fprintf(stderr, "CLOTH_GLOBAL frame=%u queue=%u origin=CommandProcessor::RecordGlobalBarrier\n", frame, t_guest_queue);
+}
+
+void ClothDispatch(vk::CommandBuffer buffer) {
+	if (Mode() != 4 || MemoryAudit::Pass() != "CS Cloth") return;
+	const auto frame = DebugPresentCount().load(std::memory_order_relaxed);
+	const auto offset = MemoryAudit::Offset(frame);
+	if (offset < 300u || offset > 1100u) return;
+	auto& s = GetState();
+	std::scoped_lock lock(s.mutex);
+	if (s.open_cloth) {
+		++s.cloth_calls;
+		return;
+	}
+	s.cloth_pass = t_guest_pass;
+	s.cloth_frame = frame;
+	s.cloth_queue = t_guest_queue;
+	s.cloth_calls = 1;
+	s.open_cloth = ++s.next_cloth;
+	if (!RecordClothEdge(s, buffer, true)) s.open_cloth = 0;
 }
 
 void NoteQueueSubmit(uint64_t tick) {
@@ -560,7 +673,8 @@ void EndCommand(vk::CommandBuffer buffer, uint32_t slot, char kind, uint64_t a, 
 	auto&      chunk = s.chunks[s.current];
 	const auto query = chunk.used++;
 	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, s.pool, ChunkBase(s.current) + query);
-	chunk.commands.push_back({kind, a, b, slot & 0xffffu, query, MarkersEnabled() ? InternMarker(s) : 0u, t_guest_queue});
+	chunk.commands.push_back({kind, a, b, slot & 0xffffu, query, MarkersEnabled() ? InternMarker(s) : 0u, t_guest_queue,
+	                          kind == 'c' && MemoryAudit::GpuCalls() ? MemoryAudit::pending : MemoryAudit::DispatchSample {}});
 }
 
 } // namespace Libs::Graphics::GpuTimer
