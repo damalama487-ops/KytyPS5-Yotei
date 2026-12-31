@@ -1,10 +1,14 @@
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 
 #include "common/assert.h"
+#include "graphics/shader/recompiler/frontend/decode/ImageOps.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
 #include <fmt/format.h>
+#include <queue>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
@@ -278,6 +282,290 @@ struct InputUsage {
 		}
 	}
 };
+
+uint32_t ExactPvSpatialComponents(Decoder::ImageDimension dim) {
+	switch (dim) {
+		case Decoder::ImageDimension::Dim1D:
+		case Decoder::ImageDimension::Dim1DArray: return 1u;
+		case Decoder::ImageDimension::Dim2D:
+		case Decoder::ImageDimension::Dim2DArray:
+		case Decoder::ImageDimension::Dim2DMsaa:
+		case Decoder::ImageDimension::Dim2DMsaaArray: return 2u;
+		case Decoder::ImageDimension::Dim3D: return 3u;
+		default: return 2u;
+	}
+}
+
+uint32_t ExactPvCoordStart(const MemoryInfo& mem) {
+	uint32_t cursor = 0;
+	if (mem.image_sample_flags & Decoder::ImageSampleFlagOffset) cursor++;
+	if (mem.image_sample_flags & Decoder::ImageSampleFlagBias) cursor++;
+	if (mem.image_sample_flags & Decoder::ImageSampleFlagCompare) cursor++;
+	if (mem.image_sample_flags & Decoder::ImageSampleFlagDerivative) {
+		cursor += 2u * ExactPvSpatialComponents(mem.image_dimension);
+	}
+	return cursor;
+}
+
+bool ExactPvIsImplicitLodSample(const MemoryInfo& mem) {
+	constexpr uint32_t ExplicitMask = Decoder::ImageSampleFlagLod |
+	                                  Decoder::ImageSampleFlagDerivative |
+	                                  Decoder::ImageSampleFlagLevelZero;
+	return (mem.image_sample_flags & ExplicitMask) == 0u;
+}
+
+bool ExactPvIsFracOp(ValueOpcode op) {
+	return op == ValueOpcode::FPFract32 || op == ValueOpcode::FPFract64;
+}
+
+bool ExactPvIsIntPartOp(ValueOpcode op) {
+	switch (op) {
+		case ValueOpcode::FPFloor32:
+		case ValueOpcode::FPCeil32:
+		case ValueOpcode::FPTrunc32:
+		case ValueOpcode::FPRoundEven32:
+		case ValueOpcode::FPFloor64:
+		case ValueOpcode::FPCeil64:
+		case ValueOpcode::FPTrunc64:
+		case ValueOpcode::ConvertS32F32:
+		case ValueOpcode::ConvertU32F32: return true;
+		default: return false;
+	}
+}
+
+bool ExactPvIsPropagatableOp(ValueOpcode op) {
+	switch (op) {
+		case ValueOpcode::Identity:
+		case ValueOpcode::Phi:
+		case ValueOpcode::BitCastU32F32:
+		case ValueOpcode::BitCastF32U32:
+		case ValueOpcode::BitCastU16F16:
+		case ValueOpcode::BitCastF16U16:
+		case ValueOpcode::BitCastU64F64:
+		case ValueOpcode::BitCastF64U64:
+		case ValueOpcode::ConvertU16U32:
+		case ValueOpcode::ConvertU32U16:
+		case ValueOpcode::ConvertU8U32:
+		case ValueOpcode::ConvertU32U8:
+		case ValueOpcode::ConvertF32F16:
+		case ValueOpcode::ConvertF16F32:
+		case ValueOpcode::ConvertF32S32:
+		case ValueOpcode::ConvertF32U32:
+		case ValueOpcode::ConvertF64S32:
+		case ValueOpcode::ConvertF64U32:
+		case ValueOpcode::ConvertF32F64:
+		case ValueOpcode::ConvertF64F32:
+		case ValueOpcode::HalfToF32Arith:
+		case ValueOpcode::F32ToHalfArith:
+		case ValueOpcode::HalfPkAdd:
+		case ValueOpcode::HalfPkMul:
+		case ValueOpcode::HalfPkFma:
+		case ValueOpcode::HalfPkMin:
+		case ValueOpcode::HalfPkMax:
+		case ValueOpcode::HalfPkSaturate:
+		case ValueOpcode::FPAbs32:
+		case ValueOpcode::FPNeg32:
+		case ValueOpcode::FPSaturate32:
+		case ValueOpcode::FPAdd32:
+		case ValueOpcode::FPSub32:
+		case ValueOpcode::FPMul32:
+		case ValueOpcode::FPFma32:
+		case ValueOpcode::FPMad32:
+		case ValueOpcode::FPMin32:
+		case ValueOpcode::FPMax32:
+		case ValueOpcode::FPMinTri32:
+		case ValueOpcode::FPMaxTri32:
+		case ValueOpcode::FPMedTri32:
+		case ValueOpcode::FPRecip32:
+		case ValueOpcode::FPRecipIFlag32:
+		case ValueOpcode::FPAdd64:
+		case ValueOpcode::FPMul64:
+		case ValueOpcode::FPFma64:
+		case ValueOpcode::FPMin64:
+		case ValueOpcode::FPMax64:
+		case ValueOpcode::FPLdexp:
+		case ValueOpcode::FPFloor32:
+		case ValueOpcode::FPCeil32:
+		case ValueOpcode::FPTrunc32:
+		case ValueOpcode::FPRoundEven32:
+		case ValueOpcode::FPFract32:
+		case ValueOpcode::FPFloor64:
+		case ValueOpcode::FPCeil64:
+		case ValueOpcode::FPTrunc64:
+		case ValueOpcode::FPFract64:
+		case ValueOpcode::ConvertS32F32:
+		case ValueOpcode::ConvertU32F32:
+		case ValueOpcode::SelectU32:
+		case ValueOpcode::SelectF32:
+		case ValueOpcode::SelectF64:
+		case ValueOpcode::IAdd32:
+		case ValueOpcode::ISub32:
+		case ValueOpcode::IMul32:
+		case ValueOpcode::UDiv32:
+		case ValueOpcode::SMulHi:
+		case ValueOpcode::UMulHi:
+		case ValueOpcode::IAbs32:
+		case ValueOpcode::ShiftLeftLogical32:
+		case ValueOpcode::ShiftRightLogical32:
+		case ValueOpcode::ShiftRightArithmetic32:
+		case ValueOpcode::BitwiseAnd32:
+		case ValueOpcode::BitwiseOr32:
+		case ValueOpcode::BitwiseXor32:
+		case ValueOpcode::BitwiseNot32:
+		case ValueOpcode::BitFieldInsert:
+		case ValueOpcode::BitFieldUExtract:
+		case ValueOpcode::BitFieldSExtract:
+		case ValueOpcode::SMin32:
+		case ValueOpcode::UMin32:
+		case ValueOpcode::SMax32:
+		case ValueOpcode::UMax32:
+		case ValueOpcode::SMinTri32:
+		case ValueOpcode::UMinTri32:
+		case ValueOpcode::SMaxTri32:
+		case ValueOpcode::UMaxTri32:
+		case ValueOpcode::SMedTri32:
+		case ValueOpcode::UMedTri32:
+		case ValueOpcode::ReadFirstLane:
+		case ValueOpcode::ReadLane:
+		case ValueOpcode::CompositeConstructU32x2:
+		case ValueOpcode::CompositeExtractU32x2:
+		case ValueOpcode::CompositeConstructF32x2:
+		case ValueOpcode::PackHalf2x16:
+		case ValueOpcode::PackFloat2x16Rtz: return true;
+		default: return false;
+	}
+}
+
+// Detects smooth perspective f32 pixel input channels that split a scalar through both
+// fractional (Fract) and discrete integer (Floor/Ceil/Trunc/Round/FToI/FToU) operations
+// into >=2 spatial UV coordinates of an implicit-LOD ImageSampleRaw (e.g. flipbook/atlas
+// cell selection where host +/-1 ULP interpolation drift jumps across cell borders).
+bool ScalarFeedsAtlasImplicitUv(const Program& program, const std::vector<const Inst*>& attrs) {
+	constexpr uint8_t  kPlain    = 1u;
+	constexpr uint8_t  kFrac     = 2u;
+	constexpr uint8_t  kInt      = 4u;
+	constexpr uint8_t  kDisc     = kFrac | kInt;
+	constexpr uint32_t kMaxSteps = 4096u;
+
+	std::unordered_map<const Inst*, uint8_t>             seen;
+	std::queue<const Inst*>                              queue;
+	std::unordered_map<const Inst*, std::array<uint8_t, 4>> sample_uv;
+	for (const auto* inst: attrs) {
+		seen[inst] |= kPlain;
+		queue.push(inst);
+	}
+	uint32_t steps = 0;
+	while (!queue.empty() && steps++ < kMaxSteps) {
+		const auto*   cur = queue.front();
+		queue.pop();
+		const uint8_t state = seen[cur];
+		for (const auto& use: cur->Uses()) {
+			const auto* user = use.user;
+			const auto  op   = user->GetOpcode();
+			if (op == ValueOpcode::MakeImageAddress) {
+				if ((state & kDisc) == 0u) continue;
+				for (const auto& addr_use: user->Uses()) {
+					if (addr_use.user->GetOpcode() != ValueOpcode::ImageSampleRaw) continue;
+					const auto mem_idx = addr_use.user->Flags<MemoryFlags>().index;
+					if (mem_idx >= program.memory_info.size()) continue;
+					const auto& mem = program.memory_info[mem_idx];
+					if (!ExactPvIsImplicitLodSample(mem)) continue;
+					const uint32_t c0 = ExactPvCoordStart(mem);
+					const uint32_t sp = ExactPvSpatialComponents(mem.image_dimension);
+					if (use.operand >= c0 && use.operand < c0 + sp && (use.operand - c0) < 4u) {
+						sample_uv[addr_use.user][use.operand - c0] |= state;
+					}
+				}
+				continue;
+			}
+			// Do not propagate taint through Select condition operand.
+			if ((op == ValueOpcode::SelectU32 || op == ValueOpcode::SelectF32 ||
+			     op == ValueOpcode::SelectF64) &&
+			    use.operand == 0u) {
+				continue;
+			}
+			if (!ExactPvIsPropagatableOp(op)) continue;
+			uint8_t next = state;
+			if (ExactPvIsFracOp(op)) next |= kFrac;
+			if (ExactPvIsIntPartOp(op)) next |= kInt;
+			auto& prev = seen[user];
+			if ((prev | next) != prev) {
+				prev |= next;
+				queue.push(user);
+			}
+		}
+	}
+	for (const auto& [sample, coords]: sample_uv) {
+		(void)sample;
+		uint32_t uv_hit   = 0;
+		uint8_t  combined = 0;
+		for (uint32_t c = 0; c < 4u; c++) {
+			if ((coords[c] & kDisc) != 0u) {
+				uv_hit++;
+				combined |= coords[c];
+			}
+		}
+		if (uv_hit >= 2u && (combined & kFrac) != 0u && (combined & kInt) != 0u) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void CollectExactPerVertexPixelInputs(Program& program, const ShaderPixelInputInfo* pixel,
+                                      std::array<bool, 32>& per_vertex) {
+	if (pixel == nullptr || pixel->ps_no_perspective ||
+	    pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
+		return;
+	}
+	std::array<bool, 32> loc_blocked {};
+	for (uint32_t input = 0; input < pixel->input_num; input++) {
+		const uint32_t loc = ShaderPixelParameterMappedLocation(*pixel, input);
+		if (ShaderPixelParameterIsFlat(*pixel, input) ||
+		    ShaderPixelParameterIsCustom(*pixel, input) || per_vertex[input]) {
+			loc_blocked[loc] = true;
+		}
+	}
+	bool any_implicit_sample = false;
+	std::array<std::array<std::vector<const Inst*>, 4>, 32> attr_insts {};
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			if (op == ValueOpcode::GetAttribute) {
+				const uint32_t a = inst.Arg(0).U32();
+				const uint32_t c = inst.Arg(1).U32();
+				if (a < 32u && c < 4u) attr_insts[a][c].push_back(&inst);
+			} else if (op == ValueOpcode::ImageSampleRaw) {
+				const auto mem_idx = inst.Flags<MemoryFlags>().index;
+				if (mem_idx < program.memory_info.size() &&
+				    ExactPvIsImplicitLodSample(program.memory_info[mem_idx])) {
+					any_implicit_sample = true;
+				}
+			}
+		}
+	}
+	if (!any_implicit_sample) return;
+
+	std::array<bool, 32> promote_loc {};
+	for (uint32_t input = 0; input < pixel->input_num; input++) {
+		const uint32_t loc = ShaderPixelParameterMappedLocation(*pixel, input);
+		if (loc_blocked[loc] || promote_loc[loc]) continue;
+		for (uint32_t chan = 0; chan < 4u; chan++) {
+			if (attr_insts[input][chan].empty()) continue;
+			if (ScalarFeedsAtlasImplicitUv(program, attr_insts[input][chan])) {
+				promote_loc[loc] = true;
+				break;
+			}
+		}
+	}
+	for (uint32_t input = 0; input < pixel->input_num; input++) {
+		const uint32_t loc = ShaderPixelParameterMappedLocation(*pixel, input);
+		if (promote_loc[loc]) {
+			per_vertex[input] = true;
+			program.exact_per_vertex_mask |= (1u << input);
+		}
+	}
+}
 
 void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs,
            const Inst& inst) {
@@ -599,6 +887,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	    info.function_lds = info.function_scratch = info.pixel_valid_mask = info.buffer_int64_atomics =
 	    info.buffer_u8 = info.buffer_u16 = info.shared_int64_atomics = info.coherent_buffers = info.float64 = false;
 	info.buffer_writes = info.coherent_narrow = false;
+	program.exact_per_vertex_mask = 0u;
 	InputUsage inputs;
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
@@ -623,6 +912,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 		case ShaderType::TessellationEvaluation:
 		case ShaderType::Mesh: break;
 		case ShaderType::Pixel:
+			CollectExactPerVertexPixelInputs(program, input_info.pixel, inputs.per_vertex);
 			CollectPixelInputs(input_info.pixel, info, inputs.per_vertex, inputs.components);
 			// The ObjPrimID write: the slot the hardware writes VGT_OBJECT_ID (+ the primitive index) to; the guest
 			// pixel shader does not export it.

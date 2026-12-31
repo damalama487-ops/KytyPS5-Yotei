@@ -3,6 +3,7 @@
 #include <chrono>
 
 #include "common/assert.h"
+#include "common/cutsceneProfile.h"
 #include "common/common.h"
 #include "common/envRead.h"
 #include "common/liveAb.h"
@@ -216,8 +217,11 @@ bool ShaderComputeSkippedAsUnsupported(const HW::ComputeShaderInfo& regs) {
 		std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(live_hash));
 		if (live_list.find(text) != std::string::npos) return true;
 	}
-	if ((!enabled && skip_list.empty()) || regs.cs_regs.data_addr == 0) return false;
+	const bool profile = CutsceneProfile::HasSkips();
+	if ((!enabled && skip_list.empty() && !profile) || regs.cs_regs.data_addr == 0) return false;
 	const auto [data, hash] = ShaderGetMappedData(regs.cs_regs.data_addr, "ShaderComputeSkippedAsUnsupported():");
+	if (profile && CutsceneProfile::ShouldSkip(hash)) return true;
+	if (!enabled && skip_list.empty()) return false;
 	// Workaround W9 removed: the particle-emit CS 142383a7de1e5111 was skipped since 06.10 (a device loss then,
 	// before the wave64 loop fixes; its pair b629e577 runs fine since 23.10). It runs rarely (once in all logs: storm over
 	// the village, 21.10). If the GPU hangs or the device is lost right after this line, look here first.

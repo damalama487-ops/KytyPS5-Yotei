@@ -984,11 +984,19 @@ void DefineModule(EmitterState& state) {
 		state.builder.RequireExtension("SPV_KHR_fragment_shader_barycentric");
 	}
 	state.builder.RequireExtension("SPV_KHR_float_controls");
+	const bool use_vmm = state.vmm_l1_mode != 0u;
+	if (use_vmm) {
+		state.builder.RequireExtension("SPV_KHR_vulkan_memory_model");
+		state.builder.RequireCapability(spv::CapabilityVulkanMemoryModel);
+		state.builder.RequireCapability(spv::CapabilityVulkanMemoryModelDeviceScope);
+		state.vmm_workgroup_scope_id = ConstantU32(state, spv::ScopeWorkgroup);
+		state.vmm_device_scope_id    = ConstantU32(state, spv::ScopeDevice);
+	}
 	state.builder.AddMemoryModel(state.program.info.uses_dma || state.program.info.uses_image_heap ||
 	                                     !state.program.info.srt_gpu_words.empty()
 	                                 ? spv::AddressingModelPhysicalStorageBuffer64
 	                                 : spv::AddressingModelLogical,
-	                             spv::MemoryModelGLSL450);
+	                             use_vmm ? spv::MemoryModelVulkan : spv::MemoryModelGLSL450);
 	// GCN/RDNA arithmetic preserves 32-bit signed zero, infinity, and NaN. Declaring that
 	// contract prevents host compilers from treating synthesized IEEE values as finite.
 	state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,

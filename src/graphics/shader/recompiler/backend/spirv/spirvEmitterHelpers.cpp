@@ -254,6 +254,31 @@ uint32_t EmitPairExchange(EmitterState& state, uint32_t value) {
 	                                             spv::MemorySemanticsWorkgroupMemoryMask);
 	const auto acquire  = ConstantU32(state, spv::MemorySemanticsAcquireMask |
 	                                             spv::MemorySemanticsWorkgroupMemoryMask);
+	const auto partner_sequence = PairSlotPointer(state, PairSlotIndex(state, wave, parity, other, 1));
+	const auto partner_value    = PairSlotPointer(state, PairSlotIndex(state, wave, parity, other, 0));
+	// KYTY_PERF_VMM_PAIR_NOATOMIC=1: on the barrier path (64-thread workgroup = 1 guest wave, uniform control flow),
+	// the workgroup OpControlBarrier(AcquireRelease | WorkgroupMemory) already orders writes before partner reads, so
+	// plain OpStore/OpLoad avoid the dead sequence atomic store and heavy Workgroup atomic ops under MemoryModelVulkan.
+	if (PerfVmmPairNoAtomic() && state.pair_barrier && state.guard_depth == 0u) {
+		const auto my_value = PairSlotPointer(state, PairSlotIndex(state, wave, parity, half, 0));
+		if (state.vmm_l1_mode != 0u) {
+			state.builder.AddFunction(spv::OpStore, my_value, value,
+			                          static_cast<uint32_t>(spv::MemoryAccessNonPrivatePointerMask));
+		} else {
+			state.builder.AddFunction(spv::OpStore, my_value, value);
+		}
+		state.builder.AddFunction(spv::OpControlBarrier, scope, scope,
+		                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask |
+		                                                 spv::MemorySemanticsWorkgroupMemoryMask));
+		const auto result = state.builder.AllocateId();
+		if (state.vmm_l1_mode != 0u) {
+			state.builder.AddFunction(spv::OpLoad, TypeU32(state), result, partner_value,
+			                          static_cast<uint32_t>(spv::MemoryAccessNonPrivatePointerMask));
+		} else {
+			state.builder.AddFunction(spv::OpLoad, TypeU32(state), result, partner_value);
+		}
+		return result;
+	}
 	// The value (a vote, a ballot, one lane's value) and the sequence number are the same in the whole subgroup, so every
 	// invocation publishes them: no branch. The order against the partner comes from the barrier or the spin below.
 	state.builder.AddFunction(spv::OpAtomicStore,
@@ -262,8 +287,6 @@ uint32_t EmitPairExchange(EmitterState& state, uint32_t value) {
 	state.builder.AddFunction(spv::OpAtomicStore,
 	                          PairSlotPointer(state, PairSlotIndex(state, wave, parity, half, 1)),
 	                          scope, release, sequence);
-	const auto partner_sequence = PairSlotPointer(state, PairSlotIndex(state, wave, parity, other, 1));
-	const auto partner_value    = PairSlotPointer(state, PairSlotIndex(state, wave, parity, other, 0));
 	// In a paired shader whose workgroup is one guest wave (64 threads: the two host subgroups are the whole workgroup),
 	// outside per-invocation guards every invocation of the workgroup is here, so a workgroup barrier orders the elected
 	// stores above before the partner's loads below (Volfog 0.99 -> 0.88 ms; 97.8M exchanges checked, 0 sequence

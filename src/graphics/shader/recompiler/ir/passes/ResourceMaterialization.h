@@ -137,6 +137,9 @@ struct ReadLog {
 
 	std::vector<Entry>   entries;
 	std::vector<uint8_t> bytes;
+	uint64_t             guard_epoch = 0;
+	uint64_t             checked_epoch = 0;
+	size_t               checked_count = 0;
 	// Starts a new log (the reads the stages of one operation repeat are logged once, while they read the same bytes).
 	void Clear();
 
@@ -210,10 +213,12 @@ enum class FastVerifyResult : uint8_t {
 
 // What the fast verifier did (all counted by the GPU thread, plain integers).
 struct FastAdoptStats {
-	uint64_t calls        = 0; // ReadsUnchangedFast calls
-	uint64_t entries_fast = 0; // log entries proven by a memcmp
-	uint64_t runs         = 0; // memcmp runs they were compared in (entries_fast - runs entries were merged into a neighbour)
-	uint64_t entries_slow = 0; // log entries that went through the readers
+	uint32_t motion_mask = 0, motion_frame = 0, motion_mode = 0;
+	uint64_t calls                    = 0; // ReadsUnchangedFast calls
+	uint64_t entries_fast             = 0; // log entries proven by a memcmp
+	uint64_t runs                     = 0; // memcmp runs they were compared in (entries_fast - runs entries were merged into a neighbour)
+	uint64_t entries_slow             = 0; // log entries that went through the readers
+	bool     event_guard_fast_assumed = false; // true when EventGuard bypassed verification in FAST mode
 };
 
 using FastVerifyHook = FastVerifyResult (*)(const ReadLog& log, size_t begin, size_t& stop, FastAdoptStats& stats);

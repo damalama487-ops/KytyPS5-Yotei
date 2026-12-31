@@ -9,11 +9,13 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -182,14 +184,82 @@ public:
 	bool Run(Value value) { return Validate(value); }
 
 private:
+	// O(V + E) iterative reachability check for non-uniform dependency validation.
+	// Avoids O(2^N) exponential blowup when a loop Phi cycle sets m_cycle_hits and suppresses m_dep_memo.
+	bool ValidateDependencies(Value root) {
+		root = root.Resolve();
+		if (m_type != RuntimeValueType::Any && TypesOverlap(root.GetType(), Type::F16 | Type::F32 | Type::F32x2))
+			return false;
+		const auto* root_inst = root.TryInstruction();
+		if (root_inst == nullptr) return true;
+		if (const auto it = m_dep_memo.find(root_inst); it != m_dep_memo.end()) return it->second;
+		std::unordered_set<const Inst*> visited;
+		std::vector<const Inst*>        stack;
+		visited.insert(root_inst);
+		stack.push_back(root_inst);
+		while (!stack.empty()) {
+			const Inst* inst = stack.back();
+			stack.pop_back();
+			const auto op = inst->GetOpcode();
+			if (m_type == RuntimeValueType::ImmutableInteger &&
+			    (op == ValueOpcode::ReadConst || BufferAccessOf(op) != BufferAccess::None ||
+			     AddressOpcodeInfoOf(op).access != AddressAccess::None ||
+			     ImageOpcodeInfoOf(op).access != ImageAccess::None ||
+			     SharedAccessOf(op) != SharedAccess::None)) {
+				m_dep_memo.emplace(inst, false);
+				m_dep_memo.emplace(root_inst, false);
+				return false;
+			}
+			if (op == ValueOpcode::ReadConst) {
+				const auto slot = inst->NumArgs() == 2 ? inst->Arg(1).Resolve() : Value {};
+				if (inst->NumArgs() != 2 || inst->Arg(0).Resolve().TryInstruction() == nullptr ||
+				    inst->Arg(0).Resolve().TryInstruction()->GetOpcode() != ValueOpcode::GetSrtResource ||
+				    !slot.IsImmediate() || slot.GetType() != Type::U32 || slot.U32() >= m_program.srt_reads.size()) {
+					m_dep_memo.emplace(inst, false);
+					m_dep_memo.emplace(root_inst, false);
+					return false;
+				}
+				if (m_type != RuntimeValueType::Any) {
+					const auto active_mask = m_active_mask;
+					m_active_mask          = {};
+					const bool valid       = Validate(m_program.srt_reads[slot.U32()].value);
+					m_active_mask          = active_mask;
+					if (!valid) {
+						m_dep_memo.emplace(inst, false);
+						m_dep_memo.emplace(root_inst, false);
+						return false;
+					}
+				}
+			}
+			for (size_t index = 0; index < inst->NumArgs(); index++) {
+				const Value arg = inst->Arg(index).Resolve();
+				if (m_type != RuntimeValueType::Any && TypesOverlap(arg.GetType(), Type::F16 | Type::F32 | Type::F32x2)) {
+					m_dep_memo.emplace(inst, false);
+					m_dep_memo.emplace(root_inst, false);
+					return false;
+				}
+				const auto* arg_inst = arg.TryInstruction();
+				if (arg_inst == nullptr) continue;
+				if (const auto it = m_dep_memo.find(arg_inst); it != m_dep_memo.end()) {
+					if (!it->second) { m_dep_memo.emplace(root_inst, false); return false; }
+					continue;
+				}
+				if (visited.insert(arg_inst).second) stack.push_back(arg_inst);
+			}
+		}
+		for (const Inst* node: visited) m_dep_memo.emplace(node, true);
+		return true;
+	}
+
 	bool ValidateArguments(const Inst& inst, bool require_uniform) {
 		for (size_t index = 0; index < inst.NumArgs(); index++) {
-			if (!Validate(inst.Arg(index), require_uniform)) return false;
+			if (!(require_uniform ? Validate(inst.Arg(index), true) : ValidateDependencies(inst.Arg(index)))) return false;
 		}
 		return true;
 	}
 
 	bool Validate(Value value, bool require_uniform = true) {
+		if (!require_uniform) return ValidateDependencies(value);
 		value = value.Resolve();
 		// Host floating-point evaluation does not model shader rounding/denormal modes.
 		if (m_type != RuntimeValueType::Any &&
@@ -211,13 +281,23 @@ private:
 		}
 		if (require_uniform && !m_active_mask.IsEmpty() && value == m_active_mask) return true;
 		// Integer-only dependency checks do not depend on the active EXEC mask.
-		if (!require_uniform && m_validated_dependencies.contains(inst)) return true;
+		if (!require_uniform) {
+			if (const auto it = m_dep_memo.find(inst); it != m_dep_memo.end()) return it->second;
+		} else {
+			const auto key = UniformMemoKey(inst);
+			if (const auto it = m_uniform_memo.find(key); it != m_uniform_memo.end()) return it->second;
+		}
 		if (!m_visiting.insert(inst).second) {
+			++m_cycle_hits;
 			return !require_uniform;
 		}
+		const uint32_t cycles_before = m_cycle_hits;
 		const auto finish = [&](bool valid) {
 			m_visiting.erase(inst);
-			if (valid && !require_uniform) m_validated_dependencies.insert(inst);
+			if (m_cycle_hits == cycles_before) {
+				if (!require_uniform) m_dep_memo.emplace(inst, valid);
+				else m_uniform_memo.emplace(UniformMemoKey(inst), valid);
+			}
 			return valid;
 		};
 		const auto op = inst->GetOpcode();
@@ -245,7 +325,6 @@ private:
 				if (!valid) return finish(false);
 			}
 		}
-		if (!require_uniform) return finish(ValidateArguments(*inst, false));
 		if (!m_active_mask.IsEmpty() && IsRuntimeSelect(op) && inst->NumArgs() == 3 &&
 		    inst->Arg(0).Resolve() == m_active_mask) {
 			// Empty EXEC reads lane zero, so ignored operands still require integer types.
@@ -352,8 +431,22 @@ private:
 	const ResourcePlan&             m_program;
 	RuntimeValueType                m_type;
 	Value                           m_active_mask;
-	std::unordered_set<const Inst*> m_visiting;
-	std::unordered_set<const Inst*> m_validated_dependencies;
+	struct PairHash {
+		size_t operator()(const std::pair<const Inst*, uintptr_t>& k) const noexcept {
+			const size_t h1 = std::hash<const Inst*>{}(k.first);
+			const size_t h2 = std::hash<uintptr_t>{}(k.second);
+			return h1 ^ (h2 * 0x9e3779b97f4a7c15ULL + 0x9e3779b9ULL + (h1 << 6) + (h1 >> 2));
+		}
+	};
+	[[nodiscard]] std::pair<const Inst*, uintptr_t> UniformMemoKey(const Inst* inst) const noexcept {
+		if (m_active_mask.IsEmpty()) return {inst, 0u};
+		if (const auto* m = m_active_mask.TryInstruction(); m != nullptr) return {inst, reinterpret_cast<uintptr_t>(m)};
+		return {inst, m_active_mask.GetType() == Type::U1 ? (m_active_mask.U1() ? 1u : 2u) : 3u};
+	}
+	std::unordered_set<const Inst*>                                             m_visiting;
+	std::unordered_map<const Inst*, bool>                                       m_dep_memo;
+	std::unordered_map<std::pair<const Inst*, uintptr_t>, bool, PairHash>       m_uniform_memo;
+	uint32_t                                                                    m_cycle_hits = 0;
 };
 
 

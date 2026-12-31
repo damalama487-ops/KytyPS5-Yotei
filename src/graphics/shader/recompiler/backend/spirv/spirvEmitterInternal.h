@@ -235,6 +235,8 @@ struct EmitterState {
 	std::unordered_map<uint32_t, uint32_t>                      back_edge_counters;
 	uint32_t                   subgroup_local_invocation_id_variable = 0;
 	uint32_t                   helper_invocation_variable            = 0; // upstream 5429888d4
+	// Cached entry-block vec4 results of exact RDNA2-style per-vertex pixel inputs (variable_id -> vec4 id).
+	std::unordered_map<uint32_t, uint32_t> exact_per_vertex_values;
 	// Paired shaders: a wave64 compute shader runs one guest lane per host invocation on a
 	// 32-wide host subgroup; the two subgroups of a guest wave exchange whole-wave values
 	// (ballots, lane reads) through workgroup memory (see EmitPairExchange).
@@ -250,6 +252,11 @@ struct EmitterState {
 	uint32_t                   indirect_guard                        = 0;     // IndirectCallWord3
 	// EmitPairLdsWriteSync: no LDS read since the last pair LDS barrier (false after a read and at every label).
 	bool                       lds_pair_synced                       = true;
+	// Wave 1+2 winner (KYTY_PERF_VMM_L1_CACHE): 0 = GLSL450 stock, 1 = VulkanMemoryModel (plain loads in L1,
+	// GLC/stores/atomics Device-scoped), 2 = + Workgroup-scoped loads for single-workgroup cloth shaders.
+	uint32_t                   vmm_l1_mode                           = 0;
+	uint32_t                   vmm_workgroup_scope_id                = 0;
+	uint32_t                   vmm_device_scope_id                   = 0;
 	uint32_t                   per_vertex_variable                   = 0;
 	uint32_t                   point_size_variable                   = 0;
 	uint32_t                   clip_distance_variable                = 0;
@@ -660,6 +667,12 @@ uint32_t EmitPairHalf(EmitterState& state);
 uint32_t EmitPairExchange(EmitterState& state, uint32_t value);
 void     EmitPairInitialize(EmitterState& state);
 bool     WavePairRequested(uint64_t shader_hash);
+// KYTY_PERF_VMM_L1_CACHE env reader (cached once per process; default 0 = stock).
+uint32_t PerfVmmL1Mode();
+// KYTY_PERF_VMM_PAIR_NOATOMIC env reader (non-atomic workgroup exchange on pair_barrier path; default false).
+bool     PerfVmmPairNoAtomic();
+// KYTY_DIAG_VMM_LOG_ALL env reader (do not cap VMM_L1_CACHE logs at 64 lines; default false).
+bool     PerfVmmLogAll();
 // The pair rule: a compute workgroup of `threads` (64: one guest wave) and `code_words` of guest code it pairs.
 bool     WavePairRule(uint32_t threads, size_t code_words);
 void     NoteRulePaired(uint64_t shader_hash);
@@ -821,6 +834,7 @@ inline constexpr auto EmitFAbsValue = EmitGlsl<GLSLstd450FAbs, IR::Type::F32, ui
 uint32_t EmitF16BitsToF32(EmitterState& state, uint32_t bits);
 
 void EmitProgram(EmitterState& state);
+void EmitExactPerVertexInputs(EmitterState& state);
 
 void DefineGetBdaPointer(EmitterState& state);
 // KYTY_PERF_BDA_ENTRY_SHARE: the Function variables of state.bda_memo_page / bda_memo_base, in the entry block of the

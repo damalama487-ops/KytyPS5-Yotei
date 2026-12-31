@@ -1,10 +1,13 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
+#include "common/adoptEventGuard.h"
 #include "common/assert.h"
+#include "common/cpuWave1Flags.h"
 #include "common/envRead.h"
 #include "common/liveAb.h"
 #include "common/workaroundHits.h"
 #include "common/shaderEnv.h"
+#include "common/zmPack1Flags.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
@@ -2382,8 +2385,10 @@ void SeedNullFormattedShare(const ResourcePlan& program, std::span<const std::ar
 	if (seeded == 0) {
 		shared.journal.clear();
 		shared.journal_checked.clear();
+		shared.has_journal.store(false, std::memory_order_release);
 		return;
 	}
+	shared.has_journal.store(true, std::memory_order_release);
 	g_null_share_journal.programs.fetch_add(1, std::memory_order_relaxed);
 	g_null_share_journal.bindings.fetch_add(seeded, std::memory_order_relaxed);
 	g_null_share_journal.journal_multi.fetch_add(multi, std::memory_order_relaxed);
@@ -2431,7 +2436,9 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
 		return MaterializeFailAt(__LINE__);
 	}
 	MatBegin(); // KYTY_TRACE_CHUNK_LEAD (N2.0b)
-	if (RecordsNullShare()) program.ThreadScratch().null_share_kinds.assign(program.info.buffers.size(), 0u);
+	const bool records_null_share = RecordsNullShare();
+	bool       any_null_share     = false;
+	if (records_null_share) program.ThreadScratch().null_share_kinds.assign(program.info.buffers.size(), 0u);
 	const bool capture_reads = program.capture_specialization_reads || !program.source_reads.empty();
 	auto& reads = snapshot.specialization_reads;
 	// A linked call's function code is a captured read of every materialization.
@@ -2482,6 +2489,20 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
 	if (!(tape != nullptr ? tape_walker->RefreshFlatBuffer(program, snapshot.flattened_srt)
 	                      : walker->RefreshFlatBuffer(snapshot.flattened_srt))) {
 		return MaterializeFailAt(__LINE__);
+	}
+	snapshot.srt_gpu_word_addrs.clear();
+	if (Common::ZmPack1::SrtAddrs() && !program.info.srt_gpu_words.empty()) {
+		const auto& flat  = snapshot.flattened_srt;
+		const auto& words = program.info.srt_gpu_words;
+		for (uint32_t wi = 0; wi < words.size(); ++wi) {
+			const auto& word = words[wi];
+			EXIT_IF(word.slot >= flat.size() || word.hi >= flat.size());
+			const uint64_t address = (uint64_t {flat[word.hi]} << 32u) | flat[word.slot];
+			if (address != 0u) snapshot.srt_gpu_word_addrs.emplace_back(address, wi);
+		}
+		if (!std::ranges::is_sorted(snapshot.srt_gpu_word_addrs)) {
+			std::ranges::sort(snapshot.srt_gpu_word_addrs);
+		}
 	}
 	MatMark(MpFlat);
 	const auto active = std::span<const uint8_t>(program.ThreadScratch().active_sources);
@@ -2574,17 +2595,19 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
 		// binding's last live V#; the emitter returns zeros (the null V#'s DST_SEL 0) when the run-time stride is 0.
 		// Other zero-stride V#s keep their own specialization (their result depends on their own format and DST_SEL).
 		if (base.formatted && i < program.info.buffers.size() &&
-		    program.null_formatted_live != nullptr && RecordsNullShare()) {
+		    program.null_formatted_live != nullptr && records_null_share) {
 			// The resolve thread: only what the GPU thread applies in order (ApplyNullFormattedShare).
 			auto& kinds = program.ThreadScratch().null_share_kinds;
 			if (kinds.size() < program.info.buffers.size()) kinds.resize(program.info.buffers.size(), 0u);
 			const bool all_zero = std::ranges::all_of(std::span(descriptor_value.dwords).first(4),
 			                                          [](uint32_t word) { return word == 0u; });
 			if (buffer.zero_stride_oob && all_zero) {
-				kinds[i] = 1u;
+				kinds[i]       = 1u;
+				any_null_share = true;
 			} else if (!buffer.zero_stride_oob && (buffer.packed_stride >> 31u) != 0u &&
 			           buffer.descriptor_format != Prospero::BufferFormat::kInvalid) {
-				kinds[i] = 2u;
+				kinds[i]       = 2u;
+				any_null_share = true;
 			}
 			continue;
 		}
@@ -2608,6 +2631,10 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
 				NoteNullShareJournalLive(program, shared, i, shared.live[i], static_cast<uint32_t>(buffer.descriptor_format),
 				                         buffer.descriptor_swizzle);
 				shared.live[i] = {static_cast<uint32_t>(buffer.descriptor_format), buffer.descriptor_swizzle};
+				if (shared.shadow_live.size() < shared.live.size()) {
+					shared.shadow_live.resize(shared.live.size(), {0u, 0u});
+				}
+				shared.shadow_live[i] = shared.live[i];
 			}
 			continue;
 		}
@@ -2632,6 +2659,9 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
 				sticky[i] = {static_cast<uint32_t>(buffer.descriptor_format), buffer.descriptor_swizzle};
 			}
 		}
+	}
+	if (records_null_share && !any_null_share && Common::CpuWave1::SrwPrecheck()) {
+		program.ThreadScratch().null_share_kinds.clear();
 	}
 	MatMark(MpBuffers);
 	snapshot.images.resize(program.info.images.size());
@@ -2845,9 +2875,36 @@ static void ApplyNullShareTo(const ResourcePlan& program, const std::vector<uint
 void ApplyNullFormattedShare(const ResourcePlan& program, const std::vector<uint8_t>& kinds,
                              ResourceSpecialization& specialization) {
 	if (program.null_formatted_live == nullptr || kinds.empty()) return;
-	auto&            shared = *program.null_formatted_live;
+	auto& shared = *program.null_formatted_live;
+	if (Common::CpuWave1::SrwPrecheck() && !shared.has_journal.load(std::memory_order_acquire)) {
+		bool needs_lock = false;
+		for (size_t i = 0; i < kinds.size() && i < specialization.buffers.size(); i++) {
+			const uint8_t kind = kinds[i];
+			if (kind == 1u) {
+				if (i < shared.shadow_live.size() && shared.shadow_live[i][0] != 0u) {
+					needs_lock = true;
+					break;
+				}
+			} else if (kind == 2u) {
+				const auto&                   buf = specialization.buffers[i];
+				const std::array<uint32_t, 2> val {static_cast<uint32_t>(buf.descriptor_format), buf.descriptor_swizzle};
+				if (i >= shared.shadow_live.size() || shared.shadow_live[i] != val) {
+					needs_lock = true;
+					break;
+				}
+			}
+		}
+		if (!needs_lock) return;
+	}
 	std::scoped_lock lock(shared.mutex);
 	ApplyNullShareTo(program, kinds, shared.live, specialization, &shared);
+	if (shared.shadow_live.size() != shared.live.size()) {
+		shared.shadow_live = shared.live;
+	} else {
+		for (size_t i = 0; i < kinds.size() && i < shared.live.size(); i++) {
+			if (kinds[i] == 2u) shared.shadow_live[i] = shared.live[i];
+		}
+	}
 }
 
 void PeekNullFormattedShare(const ResourcePlan& program, const std::vector<uint8_t>& kinds,
@@ -2904,6 +2961,7 @@ bool MaterializeResourcesAhead(const ResourcePlan& program, const SrtRuntime& ru
 void ReadLog::Clear() {
 	entries.clear();
 	bytes.clear();
+	guard_epoch = 0;
 	t_ahead_epoch++;
 }
 
@@ -2958,6 +3016,28 @@ bool ReadsUnchangedFast(const ReadLog& log, const SrtRuntime& runtime, FastAdopt
 	if (t_ahead.log != nullptr) return false;
 	if (AssumeReadsUnchanged()) return true;
 	t_srt_changed_entry = SIZE_MAX; // KYTY_TRACE_SRT_CLASSES
+	const auto& eg_cfg  = Common::AdoptEventGuard::GetConfig();
+	Common::AdoptEventGuard::ShadowDecision captured_shadow {};
+	bool                                    have_captured_shadow = false;
+	if (eg_cfg.check) {
+		Common::AdoptEventGuard::ShadowSlot() = {};
+	}
+	const auto finish_shadow = [&](bool ok) noexcept -> bool {
+		if (eg_cfg.check && have_captured_shadow) {
+			uint64_t addr = 0;
+			uint32_t size = 0;
+			uint32_t kind = 0;
+			if (!ok && t_srt_changed_entry < log.entries.size()) {
+				const auto& e = log.entries[t_srt_changed_entry];
+				addr          = e.address;
+				size          = e.size;
+				kind          = static_cast<uint32_t>(e.kind);
+			}
+			Common::AdoptEventGuard::NoteShadowResult(captured_shadow, ok, log.entries.size(), t_srt_changed_entry,
+			                                          addr, size, kind, log.guard_epoch);
+		}
+		return ok;
+	};
 	FastAdoptStats  local;
 	FastAdoptStats& counted = stats != nullptr ? *stats : local;
 	++counted.calls;
@@ -2973,11 +3053,16 @@ bool ReadsUnchangedFast(const ReadLog& log, const SrtRuntime& runtime, FastAdopt
 		if (hook != nullptr) {
 			size_t     stop  = index;
 			const auto found = hook(log, index, stop, counted);
+			if (!have_captured_shadow && index == 0u && eg_cfg.check) {
+				captured_shadow      = Common::AdoptEventGuard::ShadowSlot();
+				Common::AdoptEventGuard::ShadowSlot() = {};
+				have_captured_shadow = captured_shadow.valid;
+			}
 			switch (found) {
-				case FastVerifyResult::Unchanged: return true;
+				case FastVerifyResult::Unchanged: return finish_shadow(true);
 				case FastVerifyResult::Changed:
 					t_srt_changed_entry = stop;
-					return false;
+					return finish_shadow(false);
 				case FastVerifyResult::NeedsReader: break;
 			}
 			// Entries [index, stop) are proven; entry `stop` is for the readers. Progress is guaranteed.
@@ -2989,11 +3074,11 @@ bool ReadsUnchangedFast(const ReadLog& log, const SrtRuntime& runtime, FastAdopt
 		t_srt_read_class = 0u;
 		if (!same) {
 			t_srt_changed_entry = index;
-			return false;
+			return finish_shadow(false);
 		}
 		++index;
 	}
-	return true;
+	return finish_shadow(true);
 }
 
 const char* AheadResultDifference(const ResourceSnapshot& ahead, const ResourceSpecialization& ahead_specialization,

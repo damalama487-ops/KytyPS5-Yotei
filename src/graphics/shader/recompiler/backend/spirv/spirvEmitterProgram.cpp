@@ -1179,6 +1179,7 @@ void EmitProgram(EmitterState& state) {
 	}
 	EmitMemoryOffsets(state);
 	EmitPairInitialize(state);
+	EmitExactPerVertexInputs(state);
 	if (state.objprim_output_variable != 0) {
 		EmitObjprimIdOutput(state);
 	}

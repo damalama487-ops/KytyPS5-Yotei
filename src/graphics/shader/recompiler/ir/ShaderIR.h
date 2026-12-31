@@ -91,6 +91,7 @@ struct MemoryInfo {
 	bool                    idxen                                                 = false;
 	bool                    offen                                                 = false;
 	bool                    coherent                                              = false;
+	bool                    workgroup_coherent                                    = false;
 	bool                    planning_only                                         = false;
 	// Record-keyed V#s: a BDA access through a record-keyed V# (its guest ranges are listed per
 	// materialization), so its stores and atomics are no writes through unknown addresses.
@@ -1156,6 +1157,9 @@ struct ResourcePlan {
 	struct NullFormattedLive {
 		std::mutex                           mutex;
 		std::vector<std::array<uint32_t, 2>> live;
+		// KYTY_PERF_SRW_PRECHECK: GPU-thread-only shadow copy of `live` (single writer).
+		std::vector<std::array<uint32_t, 2>> shadow_live;
+		std::atomic<bool>                    has_journal {false};
 		// The null share journal: the journal's last live values ({0, 0}: none; empty: no record of the program),
 		// and per binding whether this session has had a live V# of it (its first is checked against the journal).
 		std::vector<std::array<uint32_t, 2>> journal;
@@ -1204,6 +1208,10 @@ struct Program: ResourcePlan {
 	std::vector<ExportInfo>       export_info;
 	bool                          has_address_writes = false;
 	bool                          shader_info_complete = false;
+	// Transient per-compilation mask of smooth pixel inputs promoted to exact RDNA2-style
+	// per-vertex interpolation (P0 + (P1 - P0)*w1 + (P2 - P0)*w2 with NoContraction).
+	// Not serialized in StageInput or GraphicsSchemaFingerprint.
+	uint32_t                      exact_per_vertex_mask = 0;
 	Bindings                      bindings;
 
 };

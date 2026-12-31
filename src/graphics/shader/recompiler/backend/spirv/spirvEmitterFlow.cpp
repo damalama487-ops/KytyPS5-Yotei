@@ -181,6 +181,72 @@ uint32_t LoadVertexParameter(EmitterState& state, const InputBinding& input, uin
 	return value;
 }
 
+uint32_t LoadVertexParameterVec4(EmitterState& state, const InputBinding& input, uint32_t vertex) {
+	const auto vec4_type = TypeF32Vector(state, 4);
+	const auto pointer   = state.builder.AllocateId();
+	const auto value     = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain,
+	                          TypePointer(state, spv::StorageClassInput, vec4_type), pointer,
+	                          input.variable_id, ConstantU32(state, vertex));
+	state.builder.AddFunction(spv::OpLoad, vec4_type, value, pointer);
+	return value;
+}
+
+} // namespace
+
+// Evaluates promoted smooth per-vertex inputs once in the entry block using the RDNA2 form
+// P0 + (P1 - P0) * w1 + (P2 - P0) * w2 with NoContraction, so equal vertex values stay bit-exact.
+void EmitExactPerVertexInputs(EmitterState& state) {
+	if (state.program.stage != ShaderType::Pixel || state.program.exact_per_vertex_mask == 0u) {
+		return;
+	}
+	const auto barycentric = InputVariableForKind(state, IR::StageInputKind::BaryCoordSmooth);
+	if (barycentric == 0u) {
+		return;
+	}
+	uint32_t w1 = 0u;
+	uint32_t w2 = 0u;
+	const auto f32_type  = TypeF32(state);
+	const auto vec4_type = TypeF32Vector(state, 4);
+	const auto load_bary = [&](uint32_t index) {
+		const auto ptr = state.builder.AllocateId();
+		const auto val = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain,
+		                          TypePointer(state, spv::StorageClassInput, f32_type), ptr,
+		                          barycentric, ConstantU32(state, index));
+		state.builder.AddFunction(spv::OpLoad, f32_type, val, ptr);
+		return val;
+	};
+	const auto nocontract = [&](uint32_t id) {
+		state.builder.AddAnnotation(spv::OpDecorate, id, spv::DecorationNoContraction);
+		return id;
+	};
+	for (const auto& input: state.inputs) {
+		if (input.kind != IR::StageInputKind::Parameter || input.location >= 32u ||
+		    input.variable_id == 0u || !input.per_vertex ||
+		    (state.program.exact_per_vertex_mask & (1u << input.location)) == 0u ||
+		    state.exact_per_vertex_values.contains(input.variable_id)) {
+			continue;
+		}
+		if (w1 == 0u) {
+			w1 = load_bary(1u);
+			w2 = load_bary(2u);
+		}
+		const auto p0  = LoadVertexParameterVec4(state, input, 0u);
+		const auto p1  = LoadVertexParameterVec4(state, input, 1u);
+		const auto p2  = LoadVertexParameterVec4(state, input, 2u);
+		const auto d10 = nocontract(Binary(state, spv::OpFSub, vec4_type, p1, p0));
+		const auto d20 = nocontract(Binary(state, spv::OpFSub, vec4_type, p2, p0));
+		const auto w10 = nocontract(Binary(state, spv::OpVectorTimesScalar, vec4_type, d10, w1));
+		const auto w20 = nocontract(Binary(state, spv::OpVectorTimesScalar, vec4_type, d20, w2));
+		const auto i01 = nocontract(Binary(state, spv::OpFAdd, vec4_type, p0, w10));
+		const auto val = nocontract(Binary(state, spv::OpFAdd, vec4_type, i01, w20));
+		state.exact_per_vertex_values.emplace(input.variable_id, val);
+	}
+}
+
+namespace {
+
 // Interpolates a pixel input channel to f32. A half (0 low, 1 high) selects one f16 of a packed
 // FP16_INTERP_MODE dword before blending; smooth inputs read by halves are always per-vertex.
 uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint32_t attr,
@@ -210,6 +276,15 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 		const auto vertex =
 		    state.input_info.pixel->parameter_mode == ShaderPixelParameterMode::LastVertex ? 2u : 0u;
 		return select(LoadVertexParameter(state, input, vertex, chan));
+	}
+	if (!half) {
+		if (const auto exact = state.exact_per_vertex_values.find(input.variable_id);
+		    exact != state.exact_per_vertex_values.end()) {
+			const auto component = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), component,
+			                          exact->second, chan & 3u);
+			return component;
+		}
 	}
 	const auto barycentric_kind = state.input_info.pixel->ps_no_perspective
 	                                  ? IR::StageInputKind::BaryCoordNoPerspective

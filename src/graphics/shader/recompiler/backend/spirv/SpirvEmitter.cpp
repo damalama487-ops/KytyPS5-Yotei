@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/shaderEnv.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
+#include "graphics/shader/recompiler/backend/spirv/vmmL1Rewrite.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
@@ -13,9 +14,73 @@
 #include <cstring>
 #include <optional>
 
+namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
+
+uint32_t PerfVmmL1Mode() {
+	static const uint32_t mode = [] {
+		const char* v = Common::ShaderEnv::Read("KYTY_PERF_VMM_L1_CACHE");
+		const auto  m = (v != nullptr && v[0] != '\0') ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 0u;
+		if (m != 0u) std::fprintf(stderr, "PERF_VMM_L1_CACHE mode=%u\n", m);
+		return m;
+	}();
+	return mode;
+}
+
+bool PerfVmmPairNoAtomic() {
+	static const bool on = [] {
+		const char* v = Common::ShaderEnv::Read("KYTY_PERF_VMM_PAIR_NOATOMIC");
+		const bool  e = (v != nullptr && v[0] == '1' && v[1] == '\0');
+		if (e) std::fprintf(stderr, "PERF_VMM_PAIR_NOATOMIC enabled=1\n");
+		return e;
+	}();
+	return on;
+}
+
+bool PerfVmmLogAll() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_DIAG_VMM_LOG_ALL");
+		return (v != nullptr && v[0] == '1' && v[1] == '\0');
+	}();
+	return on;
+}
+
+} // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter
+
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
 
 namespace {
+
+bool IsYoteiClothSolver(uint64_t shader_hash) {
+	return shader_hash == 0xc2a548aaae05d492ull || shader_hash == 0x79b0066f0cd1f3cdull ||
+	       shader_hash == 0x70e4b6d3c4da3b63ull || shader_hash == 0x0d379b929614fe48ull ||
+	       shader_hash == 0x292d503e3264d620ull || shader_hash == 0x3a988f16f416723cull;
+}
+
+bool SeesOnlyOwnWorkgroup(const IR::Program& program, ShaderStageInputInfo input_info) {
+	if (program.stage != ShaderType::Compute ||
+	    (input_info.compute != nullptr && input_info.compute->lds_storage) ||
+	    program.info.uses_gds || program.has_address_writes || !program.info.images.empty()) {
+		return false;
+	}
+	bool found = false;
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			const auto op     = inst.GetOpcode();
+			const auto access = IR::BufferAccessOf(op);
+			if (op == IR::ValueOpcode::DataCacheInvalidate ||
+			    op == IR::ValueOpcode::StoreCompletion || access == IR::BufferAccess::Atomic) {
+				return false;
+			}
+			if (access == IR::BufferAccess::Read) {
+				const auto index = inst.Flags<IR::MemoryFlags>().index;
+				if (index < program.memory_info.size()) {
+					found |= program.memory_info[index].workgroup_coherent;
+				}
+			}
+		}
+	}
+	return found;
+}
 
 [[noreturn]] void Fail(const IR::Program& program, const char* reason) {
 	EXIT("SPIR-V validation failed: hash=0x%016" PRIx64 " stage=%u reason=%s\n",
@@ -314,7 +379,9 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u
 	        ? 2u
 	        : 1u;
-	const uint8_t cvar       = input_info.compute != nullptr ? input_info.compute->compute_variant : 0u;
+	const uint8_t cvar       = (program.stage == ShaderType::Compute && input_info.compute != nullptr)
+	                               ? input_info.compute->compute_variant
+	                               : 0u;
 	const bool    pair_off   = (cvar & ComputeVariantPairOff) != 0;
 	const bool    pair_force = (cvar & ComputeVariantPairForce) != 0;
 	const uint32_t threads = workgroup == nullptr ? 0u
@@ -379,9 +446,26 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 		             mode_str, static_cast<unsigned>(cvar), pair_ok ? 1 : 0,
 		             reason_str != nullptr ? reason_str : "unknown");
 	}
+	const bool lds_storage = program.stage == ShaderType::Compute &&
+	                         input_info.compute != nullptr && input_info.compute->lds_storage;
+	const uint32_t vmm_req = PerfVmmL1Mode();
+	const bool     per_access_coherence =
+	    program.info.coherent_buffers && !program.info.buffer_writes &&
+	    !program.info.coherent_narrow && !program.has_address_writes;
+	// Wave 1+2 finding: VulkanMemoryModel regresses wave_pair shaders with heavy Workgroup atomics (e.g. 75cf672a,
+	// b5783df9, Eval non-RT Probes). Allow wave_pair for known CS Cloth solvers under mode >= 2, or when
+	// KYTY_PERF_VMM_PAIR_NOATOMIC=1 replaces the barrier-path atomics with plain Workgroup store/load.
+	const bool vmm_safe_pair =
+	    !state.wave_pair ||
+	    (vmm_req >= 2u && IsYoteiClothSolver(program.shader_hash)) ||
+	    (PerfVmmPairNoAtomic() && state.pair_barrier);
+	if (vmm_req != 0u && vmm_safe_pair && program.stage == ShaderType::Compute &&
+	    program.info.coherent_buffers && !lds_storage && !program.info.uses_gds &&
+	    !per_access_coherence) {
+		state.vmm_l1_mode = vmm_req;
+	}
 	DefineModule(state);
-	ValidateNativeProgram(program, program.stage == ShaderType::Compute &&
-	                                   input_info.compute != nullptr && input_info.compute->lds_storage);
+	ValidateNativeProgram(program, lds_storage);
 	EmitProgram(state);
 	if (state.subword_indirect_sites > 0u || state.subword_bda_sites > 0u) {
 		std::fprintf(stderr, "SUBWORD_STORE hash=%016llx stage=%d variant=0x%02x direct=%d indirect=%u bda=%u\n",
@@ -400,7 +484,25 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
 	                            "main", state.interface_variables);
 
-	return state.builder.Build();
+	auto module = state.builder.Build();
+	if (state.vmm_l1_mode != 0u) {
+		const bool wg_relax = state.vmm_l1_mode >= 2u &&
+		                      (IsYoteiClothSolver(program.shader_hash) ||
+		                       SeesOnlyOwnWorkgroup(program, input_info));
+		VmmL1::RewriteStats stats {};
+		module = VmmL1::RewriteModule(module, state.vmm_workgroup_scope_id,
+		                              state.vmm_device_scope_id, wg_relax, &stats);
+		static std::atomic_uint vmm_logged {0};
+		if (PerfVmmLogAll() || vmm_logged.fetch_add(1, std::memory_order_relaxed) < 64u) {
+			std::fprintf(stderr,
+			             "VMM_L1_CACHE hash=%016llx mode=%u wg_relax=%d coh_drop=%u plain_l1=%u vol_wg=%u vol_dev=%u store_dev=%u align=%u\n",
+			             static_cast<unsigned long long>(program.shader_hash), state.vmm_l1_mode,
+			             wg_relax ? 1 : 0, stats.dropped_coherent, stats.plain_loads_l1,
+			             stats.volatile_loads_wg, stats.volatile_loads_dev, stats.stores_dev,
+			             stats.aligned_preserved);
+		}
+	}
+	return module;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv
