@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/logging/log.h"
 
+#include <csetjmp>
 #include <cstdlib>
 #include <string_view>
 
@@ -30,6 +31,24 @@ void DbgExit(int status);
 // Diagnostic: abort() / an uncaught exception (SIGABRT), an invalid CRT parameter and a pure virtual call print
 // FATAL_ABORT with the call stack (FATAL_FRAMES) before the process ends; without them it ends silently (0xC0000409).
 void InstallAbortReporters();
+
+// Thread-local setjmp/longjmp frame: when active on a --precompile-only worker thread,
+// EXIT/EXIT_IF/EXIT_NOT_IMPLEMENTED longjmp back to the frame instead of terminating the process.
+// Works regardless of /EHsc or -fno-exceptions.
+class PrecompileSoftExitFrame {
+public:
+	PrecompileSoftExitFrame();
+	~PrecompileSoftExitFrame();
+	PrecompileSoftExitFrame(const PrecompileSoftExitFrame&)            = delete;
+	PrecompileSoftExitFrame& operator=(const PrecompileSoftExitFrame&) = delete;
+	[[nodiscard]] std::jmp_buf& Buf() { return m_buf; }
+
+private:
+	std::jmp_buf  m_buf {};
+	std::jmp_buf* m_prev = nullptr;
+};
+
+[[nodiscard]] const char* LastPrecompileSoftExitMessage();
 
 } // namespace Common
 

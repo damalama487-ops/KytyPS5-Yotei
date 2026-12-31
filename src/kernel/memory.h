@@ -149,7 +149,14 @@ bool                   GuestBackingOffset(uint64_t vaddr, uint64_t size, uint64_
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 // Diagnostics: guest virtual ranges (address, size) mapping the same direct memory as the range.
 std::vector<std::pair<uint64_t, uint64_t>> FindDirectMemoryAliases(uint64_t vaddr, uint64_t size);
-bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
+// Обработчик действует синхронно под блокировками карты. Отказ возвращает обычную копию.
+struct PageCopy {
+    void* ctx;
+    bool (*fill)(void*, const uint8_t* const*, uint8_t*);
+    bool done=false;
+    bool visited=false;
+};
+bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size, PageCopy* op=nullptr);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size);
 // M109 crash report: what the caller binds when ClampRangeSize exits on an invalid address (shader, resource, V#), printed
@@ -182,6 +189,7 @@ void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t s
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;
+[[nodiscard]] bool TryHandleGpuWriteOverlay(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 // The fatal report of an access no handler took (runtimeLinker.cpp): the page as the host, the guest kernel and the
 // renderer see it, the replacement in progress (KYTY_FIX_REPLACE_GAP) and the recent unmaps over it. Crash path only.
 void ReportUnhandledFaultPage(uint64_t vaddr) noexcept;

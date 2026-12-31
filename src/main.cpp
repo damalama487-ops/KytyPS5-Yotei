@@ -7,6 +7,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "emulator.h"
+#include "graphics/presentation/streamlineDlss.h"
 #include "kytyGitVersion.h"
 
 #include <algorithm>
@@ -125,6 +126,7 @@ static void PrintUsage() {
 	::printf("  --import-hints <file>                Find the code of a hints file in the --game folder, add\n"
 	         "                                       the shaders found to the recorded ones, then precompile.\n"
 	         "                                       Implies --precompile-only.\n");
+	::printf("  --dlss-check                         Verify KYTY_STREAMLINE_DIR DLLs and RTX DLSS-G/SR support and exit.\n");
 }
 
 static bool NextArg(int argc, char* argv[], int& index, std::string& out) {
@@ -497,6 +499,10 @@ static int Main(int argc, char* argv[]) {
 	if (argc < 2) {
 		PrintUsage();
 		return 0;
+	}
+
+	if (std::string_view(argv[1]) == "--dlss-check") {
+		return Libs::Graphics::StreamlineDlss::RunSelfCheck();
 	}
 
 	if (!ParseArgs(argc, argv, options, show_help)) {

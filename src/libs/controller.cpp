@@ -8,6 +8,7 @@
 #include "common/emulatorConfig.h"
 #include "common/hostGamepadBindings.h"
 #include "common/logging/log.h"
+#include "common/r3Diagnostics.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "kernel/pthread.h"
@@ -1169,6 +1170,18 @@ static bool ApplyPadReplay(ControllerState& state) {
 	if (records.empty()) return false;
 	const int64_t ms = MsSinceGameplay();
 	if (ms < 0) return false;
+	static const bool handoff = [] {
+		const auto* flag = std::getenv("KYTY_TEST_PAD_HANDOFF");
+		return flag && flag[0] == '1' && !flag[1];
+	}();
+	if (handoff && ms >= 70500) {
+		static bool notified = false;
+		if (!notified) {
+			notified = true;
+			std::fprintf(stderr, "TEST_PAD_HANDOFF real_input=1 ms=%lld\n", static_cast<long long>(ms));
+		}
+		return false;
+	}
 	static size_t index = 0; // reads are serialised by the controller mutex
 	while (index + 1 < records.size() && records[index + 1].ms <= ms) index++;
 	if (records[index].ms > ms) {
@@ -1212,6 +1225,48 @@ static bool ApplyPadScript(ControllerState& state) {
 	return false;
 }
 
+// Optional continuous button hold for combat benchmarks (e.g. KYTY_TEST_PAD_HOLD_HEX=400 for L1 block).
+// Activates as soon as DebugPresentCount >= KYTY_TEST_PAD_HOLD_AFTER_FRAME (default 120) OR GameplayStartNs != 0,
+// guaranteeing continuous L1 hold from the first controllable frame without any release gap.
+static bool ApplyPadHold(ControllerState& state) {
+	static const uint32_t hold_mask = []() -> uint32_t {
+		const char* v = std::getenv("KYTY_TEST_PAD_HOLD_HEX");
+		if (v == nullptr || v[0] == '\0') return 0u;
+		const uint32_t m = static_cast<uint32_t>(std::strtoul(v, nullptr, 16));
+		if (m != 0u) {
+			std::fprintf(stderr, "TEST_PAD_HOLD mask=0x%x\n", m);
+			std::fflush(stderr);
+		}
+		return m;
+	}();
+	if (hold_mask == 0u) return false;
+	static const uint32_t after_frame = []() -> uint32_t {
+		const char* v = std::getenv("KYTY_TEST_PAD_HOLD_AFTER_FRAME");
+		return (v != nullptr && v[0] != '\0') ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 120u;
+	}();
+	const uint32_t frame = Libs::Graphics::DebugPresentCount().load(std::memory_order_relaxed);
+	if (frame < after_frame && Libs::Graphics::GameplayStartNs().load(std::memory_order_acquire) == 0) {
+		return false;
+	}
+	state.buttons |= hold_mask;
+	state.time = LibKernel::KernelGetProcessTime();
+	return true;
+}
+
+static void RecordR3PadDelivery(const ControllerState& delivered, bool connected, uint8_t source) {
+	if (!Common::R3Diag::PadEnabled()) return;
+	static std::atomic<uint64_t> sample_seq {0};
+	Common::R3Diag::PadRow row {};
+	row.sample_id  = sample_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+	row.qpc        = Common::R3Diag::NowQpc();
+	row.frame_id   = Libs::Graphics::DebugPresentCount().load(std::memory_order_relaxed);
+	row.source     = source;
+	row.connected  = connected ? 1u : 0u;
+	row.buttons    = delivered.buttons;
+	row.l1_pressed = ((delivered.buttons & 0x400u) != 0u) ? 1u : 0u;
+	Common::R3Diag::Store::Instance().RecordPad(row);
+}
+
 void GameController::ReadState(ControllerState* state, bool* flag, int* count) {
 	EXIT_IF(flag == nullptr);
 	EXIT_IF(count == nullptr);
@@ -1223,10 +1278,22 @@ void GameController::ReadState(ControllerState* state, bool* flag, int* count) {
 	*count = m_connected_count;
 	*state = m_state;
 	RecordPad(m_state); // KYTY_TEST_PAD_RECORD
-	if (ApplyPadReplay(*state) || ApplyPadScript(*state)) {
+	uint8_t src = 0u;
+	if (ApplyPadReplay(*state)) {
+		src    = 1u;
+		*flag  = true;
+		*count = std::max(*count, 1);
+	} else if (ApplyPadScript(*state)) {
+		src    = 2u;
 		*flag  = true;
 		*count = std::max(*count, 1);
 	}
+	if (ApplyPadHold(*state)) {
+		src    = (src == 0u) ? 3u : src;
+		*flag  = true;
+		*count = std::max(*count, 1);
+	}
+	RecordR3PadDelivery(*state, *flag, src);
 }
 
 int GameController::ReadStates(ControllerState* states, int states_num, bool* flag, int* count) {
@@ -1243,12 +1310,25 @@ int GameController::ReadStates(ControllerState* states, int states_num, bool* fl
 	int ret_num = 0;
 
 	RecordPad(m_state); // KYTY_TEST_PAD_RECORD
-	// KYTY_TEST_PAD_SCRIPT / KYTY_TEST_PAD_REPLAY: one fresh scripted state per read while active.
-	if (ControllerState scripted = m_state; ApplyPadReplay(scripted) || ApplyPadScript(scripted)) {
-		*flag     = true;
-		*count    = std::max(*count, 1);
-		states[0] = scripted;
-		return 1;
+	// KYTY_TEST_PAD_SCRIPT / KYTY_TEST_PAD_REPLAY / KYTY_TEST_PAD_HOLD_HEX: one fresh scripted state per read while active.
+	{
+		ControllerState scripted = m_state;
+		uint8_t         src      = 0u;
+		if (ApplyPadReplay(scripted)) {
+			src = 1u;
+		} else if (ApplyPadScript(scripted)) {
+			src = 2u;
+		}
+		if (ApplyPadHold(scripted)) {
+			src = (src == 0u) ? 3u : src;
+		}
+		if (src != 0u) {
+			*flag     = true;
+			*count    = std::max(*count, 1);
+			states[0] = scripted;
+			RecordR3PadDelivery(states[0], *flag, src);
+			return 1;
+		}
 	}
 
 	if (m_connected) {
@@ -1265,6 +1345,11 @@ int GameController::ReadStates(ControllerState* states, int states_num, bool* fl
 				}
 			}
 		}
+	}
+	if (ret_num > 0) {
+		RecordR3PadDelivery(states[ret_num - 1], *flag, 0u);
+	} else {
+		RecordR3PadDelivery(m_state, *flag, 0u);
 	}
 
 	return ret_num;

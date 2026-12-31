@@ -1,10 +1,14 @@
+// Modified 2026-12-20: M15 Block A0+A1 PhysicalMemory VA index + Block D diagnostics (GPL-2.0-only).
 #include "common/profiler.h"
 #include "graphics/host_gpu/renderer/perfCounters.h"
 #include "kernel/memory.h"
 #include "kernel/memoryTrace.h"
 #include "kernel/pthread.h"
 
+#include "common/adoptEventGuard.h"
+#include "common/cutsceneProfile.h"
 #include "common/assert.h"
+#include "common/cpuWave1Flags.h"
 #include "common/liveAb.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -28,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <xmmintrin.h>
+#include <list>
 #include <magic_enum.hpp>
 #include <map>
 #include <memory>
@@ -67,6 +72,13 @@ namespace Libs::Graphics {
 namespace Libs::LibKernel::Memory {
 
 namespace VirtualMemory = Common::VirtualMemory;
+static bool RangePilot() {
+	static const bool active = [] {
+		const char* v = std::getenv("KYTY_TEST_VM_RANGE");
+		return v && std::strcmp(v, "1") == 0;
+	}();
+	return active;
+}
 
 LIB_NAME("libkernel", "libkernel");
 
@@ -100,11 +112,50 @@ static bool IsGpuAddressRange(uint64_t vaddr, uint64_t size) {
 	return Graphics::GuestRange {vaddr, size}.Valid();
 }
 
+static bool BatchMapTraceEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_TRACE_BATCH_MAP");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+
+static uint64_t BatchMapCoalesceLimitBytes() {
+	static const uint64_t limit = []() -> uint64_t {
+		const char* v = std::getenv("KYTY_BATCH_MAP_COALESCE");
+		if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+		const uint64_t n = std::strtoull(v, nullptr, 10);
+		if (n <= 1ull) return UINT64_MAX;
+		return n << 20ull;
+	}();
+	return limit;
+}
+
+struct BatchMapTimers {
+	bool     active            = false;
+	uint64_t gpu_unmap_ns      = 0;
+	uint32_t gpu_unmap_calls   = 0;
+	uint64_t gpu_map_ns        = 0;
+	uint32_t gpu_map_calls     = 0;
+	uint64_t owner_unmap_ns    = 0;
+	uint32_t owner_unmap_calls = 0;
+};
+
+static thread_local BatchMapTimers t_batch_map_timers;
+
 static void MapGpuRange(uint64_t vaddr, uint64_t size) {
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 	if (g_test_gpu_range != nullptr) g_test_gpu_range(true, vaddr, size);
 #endif
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+		return;
+	}
+	if (t_batch_map_timers.active) {
+		const auto t0 = std::chrono::steady_clock::now();
+		GetGpuResources().MapMemory(vaddr, size);
+		t_batch_map_timers.gpu_map_ns += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		t_batch_map_timers.gpu_map_calls++;
 		return;
 	}
 	GetGpuResources().MapMemory(vaddr, size);
@@ -294,6 +345,14 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size, UnmapCaller caller) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return;
 	}
+	if (t_batch_map_timers.active) {
+		const auto t0 = std::chrono::steady_clock::now();
+		GetGpuResources().UnmapMemory(vaddr, size);
+		t_batch_map_timers.gpu_unmap_ns += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		t_batch_map_timers.gpu_unmap_calls++;
+		return;
+	}
 	GetGpuResources().UnmapMemory(vaddr, size);
 }
 
@@ -369,6 +428,64 @@ static bool VirtualRangesOverlap(uint64_t left_start, uint64_t left_size, uint64
 	    (UINT64_MAX - right_start < right_size ? UINT64_MAX : right_start + right_size);
 
 	return left_start < right_end && right_start < left_end;
+}
+
+// ASTRA-63 Block A0+A1: PhysicalMemory::Unmap mode (KYTY_PERF_PHYS_UNMAP_MODE=off|a0|a1, default off).
+enum class PhysUnmapMode : uint8_t { Off = 0, A0 = 1, A1 = 2 };
+
+static PhysUnmapMode GetPhysUnmapMode() {
+	static const PhysUnmapMode mode = []() {
+		const char* v = std::getenv("KYTY_PERF_PHYS_UNMAP_MODE");
+		if (v == nullptr || v[0] == '\0') {
+			return PhysUnmapMode::Off;
+		}
+		if (std::strcmp(v, "a1") == 0 || std::strcmp(v, "A1") == 0) {
+			return PhysUnmapMode::A1;
+		}
+		if (std::strcmp(v, "a0") == 0 || std::strcmp(v, "A0") == 0) {
+			return PhysUnmapMode::A0;
+		}
+		return PhysUnmapMode::Off;
+	}();
+	return mode;
+}
+
+// ASTRA-63 Block D: M15 memory & view diagnostics (KYTY_DIAG_M15_MEM=0|1, default 0, zero overhead when 0).
+static bool DiagM15MemEnabled() {
+	static const bool enabled = []() {
+		const char* v = std::getenv("KYTY_DIAG_M15_MEM");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return enabled;
+}
+
+static uint64_t DiagM15NowQpc() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	LARGE_INTEGER li {};
+	QueryPerformanceCounter(&li);
+	return static_cast<uint64_t>(li.QuadPart);
+#else
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+#endif
+}
+
+static uint64_t DiagM15NowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+static void DiagM15LogVaRegion(const char* tag, const char* op, uint64_t vaddr, uint64_t size,
+                               uint64_t offset, uint64_t lifetime_ns) {
+	if (!DiagM15MemEnabled()) {
+		return;
+	}
+	std::fprintf(stderr,
+	             "DIAG_M15_VA qpc=%" PRIu64 " tag=%s op=%s vaddr=0x%016" PRIx64 " size=%" PRIu64
+	             " offset=0x%" PRIx64 " life_ns=%" PRIu64 "\n",
+	             DiagM15NowQpc(), tag, op, vaddr, size, offset, lifetime_ns);
 }
 
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
@@ -571,7 +688,7 @@ public:
 	bool Add(uint64_t start, uint64_t size, uint64_t offset, int protection, int memory_type,
 	         VirtualRangeType type, const char* name, bool disallow_merge = false) {
 		Common::LockGuard lock(m_mutex);
-		const ChangeScope change(*this);
+		const ChangeScope change(*this, start, size);
 
 		// A range that wraps past the end of the address space is rejected (upstream f7ae86c98).
 		if (start == 0 || size == 0 || size > UINT64_MAX - start) {
@@ -606,7 +723,7 @@ public:
 
 	bool Remove(uint64_t start, uint64_t size) {
 		Common::LockGuard lock(m_mutex);
-		const ChangeScope change(*this);
+		const ChangeScope change(*this, start, size);
 		m_committed.Set(start, size, false);
 
 		auto position = LowerBound(start);
@@ -642,7 +759,7 @@ public:
 
 	bool ReleaseReserved(uint64_t start, uint64_t size) {
 		Common::LockGuard lock(m_mutex);
-		const ChangeScope change(*this);
+		const ChangeScope change(*this, start, size);
 
 		// Starts are unique (the ranges never overlap and are never empty): the one range starting at `start`.
 		auto position = LowerBound(start);
@@ -657,7 +774,7 @@ public:
 	                 uint64_t offset, int protection, int memory_type, VirtualRangeType type,
 	                 const char* name, bool disallow_merge = false) {
 		Common::LockGuard lock(m_mutex);
-		const ChangeScope change(*this);
+		const ChangeScope change(*this, start, size);
 
 		if (start == 0 || size == 0 || size > UINT64_MAX - start) {
 			return false;
@@ -703,7 +820,7 @@ public:
 
 	void Rename(uint64_t start, uint64_t size, const char* name) {
 		Common::LockGuard lock(m_mutex);
-		const ChangeScope change(*this);
+		const ChangeScope change(*this, start, size);
 
 		auto position = LowerBound(start);
 		if (position != m_ranges.end() && position->start == start && position->size == size) {
@@ -716,7 +833,7 @@ public:
 
 	void Protect(uint64_t start, uint64_t size, int protection) {
 		Common::LockGuard lock(m_mutex);
-		const ChangeScope change(*this);
+		const ChangeScope change(*this, start, size);
 
 		EditUnlocked(start, size, [protection](Range* r) { r->protection = protection; });
 	}
@@ -1190,16 +1307,27 @@ private:
 	// change is in progress and even otherwise, so ClampRangeSizeAt's lock-free path can tell a stable map.
 	class ChangeScope {
 	public:
-		explicit ChangeScope(VirtualRanges& ranges): m_ranges(ranges) {
+		ChangeScope(VirtualRanges& ranges, uint64_t start, uint64_t size): m_ranges(ranges), m_addr(start), m_bytes(size) {
+			if (RangePilot() && Common::AdoptEventGuard::GetConfig().enabled &&
+			    Libs::Graphics::GameplayStartNs().load(std::memory_order_acquire) && !CutsceneProfile::IsActive())
+				m_token = Common::AdoptEventGuard::Global().CaptureVm();
+			Common::AdoptEventGuard::OnVmMutationEnter();
 			m_ranges.m_generation.fetch_add(1, std::memory_order_relaxed);
 			std::atomic_thread_fence(std::memory_order_release);
 		}
-		~ChangeScope() { m_ranges.m_generation.fetch_add(1, std::memory_order_release); }
+		~ChangeScope() {
+			m_ranges.m_generation.fetch_add(1, std::memory_order_release);
+			Common::AdoptEventGuard::OnVmMutationLeave();
+			if (m_token.hot && !CutsceneProfile::IsActive())
+				Common::AdoptEventGuard::Global().LocalizeVm(m_token, m_addr, m_bytes);
+		}
 		ChangeScope(const ChangeScope&)            = delete;
 		ChangeScope& operator=(const ChangeScope&) = delete;
 
 	private:
 		VirtualRanges& m_ranges;
+		uint64_t m_addr, m_bytes;
+		Common::AdoptEventGuard::EventGuard::VmToken m_token {};
 	};
 
 
@@ -1240,11 +1368,44 @@ public:
 		char                name[KERNEL_MAXIMUM_NAME_LENGTH];
 	};
 
+	struct DiagM15Stats {
+		uint64_t unmap_calls             = 0;
+		uint64_t unmap_ok                = 0;
+		uint64_t unmap_miss              = 0;
+		uint64_t unmap_exact             = 0;
+		uint64_t unmap_split             = 0;
+		uint64_t unmap_trim_left         = 0;
+		uint64_t unmap_trim_right        = 0;
+		uint64_t map_calls               = 0;
+		uint64_t protect_calls           = 0;
+		uint64_t find_va_calls           = 0;
+		uint64_t v2p_calls               = 0;
+		uint64_t rename_calls            = 0;
+		uint64_t live_mappings           = 0;
+		uint64_t peak_mappings           = 0;
+		uint64_t search_steps            = 0;
+		uint64_t host_scans              = 0;
+		uint64_t host_comparisons        = 0;
+		uint64_t shifted_blocks          = 0;
+		uint64_t shifted_bytes           = 0;
+		uint64_t vec_reallocs            = 0;
+		uint64_t reclaim_automatic_calls = 0;
+		uint64_t reclaim_automatic_scans = 0;
+		uint64_t index_fallbacks         = 0;
+		uint64_t mutex_hold_ns_total     = 0;
+		uint64_t mutex_hold_ns_max       = 0;
+	};
+
 	PhysicalMemory() {
 		EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 		m_free.emplace(0, Size());
+		m_va_index_active = (m_unmap_mode == PhysUnmapMode::A1);
 	}
-	virtual ~PhysicalMemory() = default;
+	virtual ~PhysicalMemory() {
+		if (DiagM15MemEnabled()) {
+			DumpDiagM15Summary();
+		}
+	}
 
 	KYTY_CLASS_NO_COPY(PhysicalMemory);
 
@@ -1284,19 +1445,59 @@ public:
 	[[nodiscard]] const std::map<uint64_t, AllocatedBlock>& GetPhysicalBlocks() const {
 		return m_physical;
 	}
-	[[nodiscard]] const std::vector<AllocatedBlock>& GetMappings() const { return m_mappings; }
+	template <typename Fn>
+	void ForEachMapping(Fn&& fn) const {
+		if (UseListStorage()) {
+			for (const auto& b: m_mappings_list) {
+				fn(b);
+			}
+		} else {
+			for (const auto& b: m_mappings_vec) {
+				fn(b);
+			}
+		}
+	}
+	[[nodiscard]] PhysUnmapMode                    GetUnmapMode() const { return m_unmap_mode; }
+	[[nodiscard]] bool                             IsVaIndexActive() const { return m_va_index_active; }
+	[[nodiscard]] DiagM15Stats                     GetDiagM15Stats() {
+		Common::LockGuard lock(m_mutex);
+		return m_diag_stats;
+	}
 
 private:
+	using MappingList     = std::list<AllocatedBlock>;
+	using MappingIterator = MappingList::iterator;
+
+	[[nodiscard]] bool UseListStorage() const { return m_unmap_mode == PhysUnmapMode::A1; }
+	[[nodiscard]] size_t MappingCountUnlocked() const {
+		return UseListStorage() ? m_mappings_list.size() : m_mappings_vec.size();
+	}
+
 	static void RemoveFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start,
 	                            uint64_t size);
 	static void AddFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start, uint64_t size);
 	void        ReclaimAutomatic(uint64_t start, uint64_t size);
+	bool        CanInsertVaIndexUnlocked(uint64_t vaddr, uint64_t size,
+	                                     std::map<uint64_t, MappingIterator>::iterator* hint_out);
+	void        DisableVaIndexUnlocked(const char* reason, uint64_t vaddr, uint64_t size);
+	bool        FindContainingIndexedUnlocked(uint64_t vaddr, uint64_t size,
+	                                          std::map<uint64_t, MappingIterator>::iterator* map_it_out,
+	                                          uint64_t* comparisons_out);
+	void        DiagUpdateLiveMappingsUnlocked(size_t prev_vec_cap);
+	void        DiagRecordMutexHoldUnlocked(uint64_t start_ns);
+	void        DumpDiagM15Summary() const;
 
-	std::map<uint64_t, AllocatedBlock> m_physical;
-	std::map<uint64_t, uint64_t>       m_free;
-	std::map<uint64_t, uint64_t>       m_automatic_free;
-	std::vector<AllocatedBlock>        m_mappings;
-	Common::Mutex                      m_mutex;
+	std::map<uint64_t, AllocatedBlock>      m_physical;
+	std::map<uint64_t, uint64_t>            m_free;
+	std::map<uint64_t, uint64_t>            m_automatic_free;
+	std::vector<AllocatedBlock>             m_mappings_vec;
+	MappingList                             m_mappings_list;
+	std::map<uint64_t, MappingIterator>     m_va_index;
+	PhysUnmapMode                           m_unmap_mode {GetPhysUnmapMode()};
+	bool                                    m_va_index_active {false};
+	uint64_t                                m_va_index_fallbacks {0};
+	DiagM15Stats                            m_diag_stats {};
+	Common::Mutex                           m_mutex;
 };
 
 class FlexibleMemory {
@@ -1486,10 +1687,19 @@ bool GuestBackingOffset(uint64_t vaddr, uint64_t size, uint64_t* offset) {
 // one. A pending eager readback would change what WaitPendingReadbacks does for a clean page, but only
 // the GPU thread queues them, and not inside the call.
 struct OrdinaryReadPageCache {
-	static constexpr size_t kSlots = 8;
-	uint32_t                depth  = 0;
-	bool                    active = false;
-	uint64_t                pages[kSlots] = {~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull};
+	static constexpr size_t kSlotsLegacy = 8;
+	static constexpr size_t kSlots       = 64;
+	uint32_t                depth        = 0;
+	bool                    active       = false;
+	std::array<uint64_t, kSlots> pages = [] {
+		std::array<uint64_t, kSlots> init;
+		init.fill(~0ull);
+		return init;
+	}();
+
+	[[nodiscard]] static size_t ActiveSlots() noexcept {
+		return Common::CpuWave1::FastReadChecks() ? kSlots : kSlotsLegacy;
+	}
 };
 
 static thread_local OrdinaryReadPageCache t_ordinary_read_pages;
@@ -1513,7 +1723,8 @@ static void SrtReadSession(bool begin) {
 		return;
 	}
 	++cache.depth;
-	std::fill(std::begin(cache.pages), std::end(cache.pages), ~0ull);
+	const size_t active_slots = OrdinaryReadPageCache::ActiveSlots();
+	std::fill(cache.pages.begin(), cache.pages.begin() + static_cast<ptrdiff_t>(active_slots), ~0ull);
 	cache.active = g_gpu_resources != nullptr && Graphics::GuestGpu::IsGpuThread();
 }
 
@@ -1531,7 +1742,8 @@ static bool OrdinaryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size)
 	const bool     one_page = size != 0u && ((vaddr + size - 1u) >> 12u) == page;
 	const bool     classes  = Graphics::ShaderRecompiler::IR::SrtClassTrace() && Graphics::GuestGpu::IsGpuThread();
 	if (classes) SrtClassesNoteRead(vaddr, size); // KYTY_TRACE_SRT_CLASSES
-	if (cache.active && one_page && cache.pages[page % OrdinaryReadPageCache::kSlots] == page) {
+	const size_t   slot_mask = OrdinaryReadPageCache::ActiveSlots() - 1u;
+	if (cache.active && one_page && cache.pages[page & slot_mask] == page) {
 		if (SrtPageCacheVerify()) {
 			// KYTY_FIX_SRT_TAPE_VERIFY=1: every hit is re-checked against the tracker.
 			static std::atomic_uint hits {0};
@@ -1566,7 +1778,7 @@ static bool OrdinaryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size)
 			// The tracker answers per 4 KiB page, so the whole page is clean; any read inside a valid page
 			// passes the same address validation.
 			if (cache.active && one_page && IsGpuAddressRange(page << 12u, 4096u)) {
-				cache.pages[page % OrdinaryReadPageCache::kSlots] = page;
+				cache.pages[page & slot_mask] = page;
 			}
 			return false;
 		}
@@ -1702,6 +1914,56 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 		stop = count;
 		return Result::Unchanged;
 	}
+	// ADOPT PURE EVENT GUARD: zero per-read work, zero bloom, zero min/max, zero ReadLog scan.
+	// Decision is made strictly at begin == 0u so NeedsReader retries never bypass or overwrite ShadowSlot.
+	const auto& eg_cfg = Common::AdoptEventGuard::GetConfig();
+	if (eg_cfg.enabled && begin == 0u) {
+		const uint64_t hot      = Common::AdoptEventGuard::Global().HotState();
+		const bool eligible = Common::AdoptEventGuard::EventGuard::CanFastAdopt(hot, log.guard_epoch);
+		const bool ahead = log.checked_epoch && log.checked_epoch == log.guard_epoch && log.checked_count == log.entries.size();
+		const bool eg_allow = eligible && (!RangePilot() || ahead || Common::AdoptEventGuard::Global().OutsideVm(hot, log.entries));
+		if (eg_cfg.causes) {
+			auto& tracker = Common::AdoptEventGuard::Global();
+			stats.motion_frame = tracker.CurrentFrame();
+			stats.motion_mask = tracker.Why(stats.motion_frame);
+			stats.motion_mode = eg_allow ? 1u : (hot & 1u) ? 2u : eligible ? 3u : 4u;
+		}
+		if (eg_cfg.check && ahead && eligible && !Common::AdoptEventGuard::Global().OutsideVm(hot, log.entries) &&
+		    Common::AdoptEventGuard::Global().HotState() == hot) {
+			std::fprintf(stderr, "VM_AHEAD_CONFLICT epoch=%llu\n", static_cast<unsigned long long>(log.guard_epoch));
+		}
+		if (RangePilot() && eg_cfg.stats) {
+			static thread_local uint64_t n = 0, direct = 0, overlap = 0;
+			direct += eligible;
+			overlap += eligible && !eg_allow;
+			if (++n == 100000u) {
+				std::fprintf(stderr,"VM_RANGE qpc=%llu evaluated=%llu eligible=%llu blocked=%llu\n",
+				    static_cast<unsigned long long>(Common::AdoptEventGuard::NowQpc()),
+				    static_cast<unsigned long long>(n), static_cast<unsigned long long>(direct), static_cast<unsigned long long>(overlap));
+				n = direct = overlap = 0;
+			}
+		}
+		if (!eg_cfg.check) {
+			if (eg_cfg.stats) {
+				Common::AdoptEventGuard::Global().RecordNonShadowDecision(eg_allow, hot, log.guard_epoch);
+			}
+			if (eg_allow) {
+				stats.entries_fast += count - begin;
+				stats.event_guard_fast_assumed = true;
+				stop = count;
+				return Result::Unchanged;
+			}
+		} else {
+			Common::AdoptEventGuard::ShadowSlot() = {
+			    .valid      = true,
+			    .allow_fast = eg_allow,
+			    .guarded    = (hot & Common::AdoptEventGuard::EventGuard::kGuardedBit) != 0u,
+			    .block      = Common::AdoptEventGuard::EventGuard::ClassifyBlock(hot, log.guard_epoch),
+			    .log_epoch  = log.guard_epoch,
+			    .hot_epoch  = hot >> 1u,
+			};
+		}
+	}
 	// Off the GPU thread nothing can be proven here. Without an active session page cache a
 	// per-call cache is used: every page is still asked the
 	// ordinary hook's questions (pending readback waited for, GPU-modified) once, and no eager readback is issued
@@ -1709,8 +1971,13 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 	if (g_gpu_resources == nullptr || g_guest_address_space == nullptr || !Graphics::GuestGpu::IsGpuThread()) {
 		return Result::NeedsReader;
 	}
-	uint64_t  local_pages[OrdinaryReadPageCache::kSlots] = {~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull};
-	uint64_t* pages = cache.active ? cache.pages : local_pages;
+	const size_t active_slots = OrdinaryReadPageCache::ActiveSlots();
+	const size_t slot_mask    = active_slots - 1u;
+	std::array<uint64_t, OrdinaryReadPageCache::kSlots> local_pages;
+	if (!cache.active) {
+		std::fill(local_pages.begin(), local_pages.begin() + static_cast<ptrdiff_t>(active_slots), ~0ull);
+	}
+	uint64_t* pages = cache.active ? cache.pages.data() : local_pages.data();
 	auto&          buffers    = GetGpuResources().GetBufferCache();
 	const uint64_t byte_count = log.bytes.size();
 	constexpr size_t kMaxPending = 32;
@@ -1788,7 +2055,7 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 				if (page == last_page) {
 					continue;
 				}
-				auto& slot = pages[page % OrdinaryReadPageCache::kSlots];
+				auto& slot = pages[page & slot_mask];
 				if (slot != page) {
 					const uint64_t base = page << 12u;
 					if (!IsGpuAddressRange(base, 4096u)) {
@@ -1934,6 +2201,10 @@ bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noex
 	return WaitReplaceGap(fault_vaddr); // KYTY_FIX_REPLACE_GAP
 }
 
+bool TryHandleGpuWriteOverlay(uint64_t vaddr, const void* data, uint64_t size) noexcept {
+	return g_gpu_resources != nullptr && g_gpu_resources->TryHandleWriteOverlay(vaddr, data, size);
+}
+
 // KYTY_TRACE_REPLACE_LIVE=1 (diagnostic): every MAP_FIXED map or reserve that replaces mapped memory (on Windows through
 // ReplaceFixedRangeWithReserved, with a gap), the first 64 in full, then a count every 256: the call, the range, how much
 // of it was mapped, the calling guest thread, and for a direct map whether every replaced direct range already maps the
@@ -2025,12 +2296,19 @@ void ReportUnhandledFaultPage(uint64_t vaddr) noexcept {
 }
 
 void ReadGuestPlain(void* dst, uint64_t vaddr, uint64_t size) {
+	if (size == 0) {
+		return;
+	}
 	if (g_gpu_resources == nullptr) {
 		std::memcpy(dst, reinterpret_cast<const void*>(vaddr), size);
 		return;
 	}
 	constexpr uint64_t page_size = 0x1000;
 	const auto&        pages     = g_gpu_resources->GetPageManager();
+	if (Common::CpuWave1::CoalesceAndKey() && !pages.ImageReadArmedInRange(vaddr, size)) {
+		std::memcpy(dst, reinterpret_cast<const void*>(vaddr), size);
+		return;
+	}
 	const uint64_t     last      = vaddr + size;
 	auto*              out       = static_cast<uint8_t*>(dst);
 	for (uint64_t address = vaddr; address < last;) {
@@ -2125,8 +2403,8 @@ static bool IsInPrtAperture(uint64_t address, uint64_t size = 1) {
 	return false;
 }
 
-bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
-	return g_guest_address_space->CopySparseMemory<false>(vaddr, data, size);
+bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size, PageCopy* op) {
+	return g_guest_address_space->CopySparseMemory<false>(vaddr, data, size, op);
 }
 
 bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size) {
@@ -2227,11 +2505,11 @@ void RegisterCallbacks(callback_func_t alloc_func, callback_func_t free_func) {
 	g_free_callback  = free_func;
 
 	g_physical_memory->GetMutex().Lock();
-	for (const auto& b: g_physical_memory->GetMappings()) {
+	g_physical_memory->ForEachMapping([](const auto& b) {
 		if (b.map_vaddr != 0 && b.map_size != 0) {
 			g_alloc_callback(b.map_vaddr, b.map_size);
 		}
-	}
+	});
 	g_physical_memory->GetMutex().Unlock();
 
 	g_flexible_memory->GetMutex().Lock();
@@ -2413,6 +2691,10 @@ void PhysicalMemory::RestoreAutomatic(const PhysicalRanges& ranges) {
 }
 
 void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
+	const bool diag = DiagM15MemEnabled();
+	if (diag) {
+		m_diag_stats.reclaim_automatic_calls++;
+	}
 	const auto end   = start + size;
 	auto       owner = m_physical.upper_bound(start);
 	if (owner != m_physical.begin()) {
@@ -2430,14 +2712,136 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 		automatic = true;
 	}
 	if (automatic) {
-		for (const auto& mapping: m_mappings) {
+		if (diag) {
+			m_diag_stats.reclaim_automatic_scans += MappingCountUnlocked();
+		}
+		auto visit_mapping = [&](const AllocatedBlock& mapping) {
 			const auto first = std::max(start, mapping.start_addr);
 			const auto last  = std::min(end, mapping.start_addr + mapping.size);
 			if (first < last) {
 				RemoveFreeRange(m_automatic_free, first, last - first);
 			}
+		};
+		if (UseListStorage()) {
+			for (const auto& mapping: m_mappings_list) {
+				visit_mapping(mapping);
+			}
+		} else {
+			for (const auto& mapping: m_mappings_vec) {
+				visit_mapping(mapping);
+			}
 		}
 	}
+}
+
+bool PhysicalMemory::CanInsertVaIndexUnlocked(
+    uint64_t vaddr, uint64_t size, std::map<uint64_t, MappingIterator>::iterator* hint_out) {
+	if (size == 0 || UINT64_MAX - vaddr < size) {
+		return false;
+	}
+	const uint64_t end  = vaddr + size;
+	auto           next = m_va_index.lower_bound(vaddr);
+	if (next != m_va_index.end()) {
+		if (next->first == vaddr || end > next->first) {
+			return false;
+		}
+	}
+	if (next != m_va_index.begin()) {
+		const auto  prev = std::prev(next);
+		const auto& pb   = *prev->second;
+		if (UINT64_MAX - pb.map_vaddr < pb.map_size || pb.map_vaddr + pb.map_size > vaddr) {
+			return false;
+		}
+	}
+	if (hint_out != nullptr) {
+		*hint_out = next;
+	}
+	return true;
+}
+
+void PhysicalMemory::DisableVaIndexUnlocked(const char* reason, uint64_t vaddr, uint64_t size) {
+	m_va_index_active = false;
+	m_va_index.clear();
+	m_va_index_fallbacks++;
+	m_diag_stats.index_fallbacks++;
+	std::fprintf(stderr,
+	             "PHYS_VA_INDEX_FALLBACK reason=%s vaddr=0x%016" PRIx64 " size=0x%" PRIx64
+	             " mappings=%zu fallbacks=%" PRIu64 "\n",
+	             reason, vaddr, size, m_mappings_list.size(), m_va_index_fallbacks);
+}
+
+bool PhysicalMemory::FindContainingIndexedUnlocked(
+    uint64_t vaddr, uint64_t size, std::map<uint64_t, MappingIterator>::iterator* map_it_out,
+    uint64_t* comparisons_out) {
+	if (UINT64_MAX - vaddr < size || m_va_index.empty()) {
+		return false;
+	}
+	if (comparisons_out != nullptr) {
+		// Upper bound on red-black tree comparisons (~log2(N) + 1) for diagnostics.
+		uint64_t sz = m_va_index.size();
+		uint64_t lg = 1;
+		while (sz > 1) {
+			sz >>= 1u;
+			lg++;
+		}
+		*comparisons_out += lg;
+	}
+	auto next = m_va_index.upper_bound(vaddr);
+	if (next == m_va_index.begin()) {
+		return false;
+	}
+	auto        prev = std::prev(next);
+	const auto& b    = *prev->second;
+	if (vaddr < b.map_vaddr || vaddr >= b.map_vaddr + b.map_size ||
+	    size > b.map_vaddr + b.map_size - vaddr) {
+		return false;
+	}
+	*map_it_out = prev;
+	return true;
+}
+
+void PhysicalMemory::DiagUpdateLiveMappingsUnlocked(size_t prev_vec_cap) {
+	const uint64_t live = MappingCountUnlocked();
+	m_diag_stats.live_mappings = live;
+	if (live > m_diag_stats.peak_mappings) {
+		m_diag_stats.peak_mappings = live;
+	}
+	if (!UseListStorage() && m_mappings_vec.capacity() != prev_vec_cap) {
+		m_diag_stats.vec_reallocs++;
+	}
+}
+
+void PhysicalMemory::DiagRecordMutexHoldUnlocked(uint64_t start_ns) {
+	const uint64_t now_ns = DiagM15NowNs();
+	const uint64_t held   = (now_ns >= start_ns ? now_ns - start_ns : 0);
+	m_diag_stats.mutex_hold_ns_total += held;
+	if (held > m_diag_stats.mutex_hold_ns_max) {
+		m_diag_stats.mutex_hold_ns_max = held;
+	}
+}
+
+void PhysicalMemory::DumpDiagM15Summary() const {
+	const char* mode_str = (m_unmap_mode == PhysUnmapMode::A1
+	                            ? "a1"
+	                            : (m_unmap_mode == PhysUnmapMode::A0 ? "a0" : "off"));
+	std::fprintf(
+	    stderr,
+	    "DIAG_M15_PHYS mode=%s index_active=%d live=%" PRIu64 " peak=%" PRIu64
+	    " unmap=%" PRIu64 " ok=%" PRIu64 " miss=%" PRIu64 " exact=%" PRIu64 " split=%" PRIu64
+	    " trim_l=%" PRIu64 " trim_r=%" PRIu64 " map=%" PRIu64 " protect=%" PRIu64
+	    " search_steps=%" PRIu64 " host_scans=%" PRIu64 " host_cmp=%" PRIu64
+	    " shifted_blocks=%" PRIu64 " shifted_bytes=%" PRIu64 " reallocs=%" PRIu64
+	    " reclaim_calls=%" PRIu64 " reclaim_scans=%" PRIu64 " fallbacks=%" PRIu64
+	    " mutex_hold_ns=%" PRIu64 " mutex_max_ns=%" PRIu64 "\n",
+	    mode_str, m_va_index_active ? 1 : 0, m_diag_stats.live_mappings, m_diag_stats.peak_mappings,
+	    m_diag_stats.unmap_calls, m_diag_stats.unmap_ok, m_diag_stats.unmap_miss,
+	    m_diag_stats.unmap_exact, m_diag_stats.unmap_split, m_diag_stats.unmap_trim_left,
+	    m_diag_stats.unmap_trim_right, m_diag_stats.map_calls, m_diag_stats.protect_calls,
+	    m_diag_stats.search_steps, m_diag_stats.host_scans, m_diag_stats.host_comparisons,
+	    m_diag_stats.shifted_blocks, m_diag_stats.shifted_bytes, m_diag_stats.vec_reallocs,
+	    m_diag_stats.reclaim_automatic_calls, m_diag_stats.reclaim_automatic_scans,
+	    m_diag_stats.index_fallbacks, m_diag_stats.mutex_hold_ns_total,
+	    m_diag_stats.mutex_hold_ns_max);
 }
 
 bool PhysicalMemory::Release(uint64_t start, size_t len, uint64_t* vaddr, uint64_t* size,
@@ -2534,14 +2938,25 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len, int pro
                          VirtualMemory::Mode mode, GpuAccessMode gpu_mode, const char* name,
                          int memory_type) {
 	Common::LockGuard lock(m_mutex);
+	const bool        diag     = DiagM15MemEnabled();
+	const uint64_t    start_ns = diag ? DiagM15NowNs() : 0;
+	if (diag) {
+		m_diag_stats.map_calls++;
+	}
 
 	if (len == 0 || UINT64_MAX - phys_addr < len) {
+		if (diag) {
+			DiagRecordMutexHoldUnlocked(start_ns);
+		}
 		return false;
 	}
 
 	auto current = phys_addr;
 	auto next    = m_physical.upper_bound(current);
 	if (next == m_physical.begin()) {
+		if (diag) {
+			DiagRecordMutexHoldUnlocked(start_ns);
+		}
 		return false;
 	}
 	auto first = std::prev(next);
@@ -2549,12 +2964,18 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len, int pro
 	while (current < phys_addr + len) {
 		auto block = m_physical.upper_bound(current);
 		if (block == m_physical.begin()) {
+			if (diag) {
+				DiagRecordMutexHoldUnlocked(start_ns);
+			}
 			return false;
 		}
 		--block;
 		const auto block_end = block->second.start_addr + block->second.size;
 		if (block->second.kind == AllocationKind::Pooled || current < block->second.start_addr ||
 		    current >= block_end) {
+			if (diag) {
+				DiagRecordMutexHoldUnlocked(start_ns);
+			}
 			return false;
 		}
 		has_automatic |= block->second.kind == AllocationKind::Automatic;
@@ -2562,6 +2983,9 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len, int pro
 		if (current < phys_addr + len) {
 			const auto following = std::next(block);
 			if (following == m_physical.end() || following->second.start_addr != current) {
+				if (diag) {
+					DiagRecordMutexHoldUnlocked(start_ns);
+				}
 				return false;
 			}
 		}
@@ -2579,9 +3003,36 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len, int pro
 	mapping.gpu_mode       = gpu_mode;
 	mapping.memory_type    = memory_type;
 	CopyVirtualRangeName(mapping.name, name);
-	m_mappings.push_back(mapping);
+
+	const size_t prev_vec_cap = m_mappings_vec.capacity();
+	if (UseListStorage()) {
+		// Prepare list node before publishing so m_mappings_list and m_va_index stay consistent on OOM.
+		MappingList staged;
+		staged.push_back(mapping);
+		auto staged_it = staged.begin();
+
+		if (m_va_index_active) {
+			std::map<uint64_t, MappingIterator>::iterator hint;
+			if (CanInsertVaIndexUnlocked(vaddr, len, &hint)) {
+				m_va_index.emplace_hint(hint, vaddr, staged_it);
+				m_mappings_list.splice(m_mappings_list.end(), staged);
+			} else {
+				m_mappings_list.splice(m_mappings_list.end(), staged);
+				DisableVaIndexUnlocked("map_overlap", vaddr, len);
+			}
+		} else {
+			m_mappings_list.splice(m_mappings_list.end(), staged);
+		}
+	} else {
+		m_mappings_vec.push_back(mapping);
+	}
+
 	if (has_automatic) {
 		RemoveFreeRange(m_automatic_free, phys_addr, len);
+	}
+	if (diag) {
+		DiagUpdateLiveMappingsUnlocked(prev_vec_cap);
+		DiagRecordMutexHoldUnlocked(start_ns);
 	}
 
 	return true;
@@ -2686,27 +3137,200 @@ bool PhysicalMemory::Unmap(uint64_t vaddr, uint64_t size, GpuAccessMode* gpu_mod
 	EXIT_IF(gpu_mode == nullptr);
 
 	Common::LockGuard lock(m_mutex);
+	const bool        diag     = DiagM15MemEnabled();
+	const uint64_t    start_ns = diag ? DiagM15NowNs() : 0;
+	if (diag) {
+		m_diag_stats.unmap_calls++;
+	}
 
 	if (host_vaddr_to_release != nullptr) {
 		*host_vaddr_to_release = 0;
 	}
 
-	auto set_host_release_if_last = [this, host_vaddr_to_release](uint64_t host_vaddr,
-	                                                              uint64_t host_size) {
+	auto set_host_release_if_last = [this, host_vaddr_to_release, diag](uint64_t host_vaddr,
+	                                                                    uint64_t host_size) {
 		if (host_vaddr_to_release == nullptr || host_vaddr == 0 || host_size == 0) {
 			return;
 		}
-		const bool still_mapped = std::any_of(
-		    m_mappings.begin(), m_mappings.end(), [host_vaddr, host_size](const auto& block) {
-			    return block.host_vaddr == host_vaddr && block.host_size == host_size;
-		    });
+		if (diag) {
+			m_diag_stats.host_scans++;
+		}
+		bool still_mapped = false;
+		if (UseListStorage()) {
+			for (const auto& block: m_mappings_list) {
+				if (diag) {
+					m_diag_stats.host_comparisons++;
+				}
+				if (block.host_vaddr == host_vaddr && block.host_size == host_size) {
+					still_mapped = true;
+					break;
+				}
+			}
+		} else {
+			for (const auto& block: m_mappings_vec) {
+				if (diag) {
+					m_diag_stats.host_comparisons++;
+				}
+				if (block.host_vaddr == host_vaddr && block.host_size == host_size) {
+					still_mapped = true;
+					break;
+				}
+			}
+		}
 		if (!still_mapped) {
 			*host_vaddr_to_release = host_vaddr;
 		}
 	};
 
-	for (size_t index = 0; index < m_mappings.size(); ++index) {
-		auto& b = m_mappings[index];
+	if (UseListStorage()) {
+		if (m_va_index_active) {
+			std::map<uint64_t, MappingIterator>::iterator map_it;
+			uint64_t* cmp_ptr = diag ? &m_diag_stats.search_steps : nullptr;
+			if (!FindContainingIndexedUnlocked(vaddr, size, &map_it, cmp_ptr)) {
+				if (diag) {
+					m_diag_stats.unmap_miss++;
+					DiagRecordMutexHoldUnlocked(start_ns);
+				}
+				return false;
+			}
+			auto        it         = map_it->second;
+			auto&       b          = *it;
+			*gpu_mode              = b.gpu_mode;
+			const auto  phys_addr  = b.start_addr + vaddr - b.map_vaddr;
+			const auto  host_vaddr = b.host_vaddr;
+			const auto  host_size  = b.host_size;
+			if (vaddr == b.map_vaddr && size == b.map_size) {
+				m_va_index.erase(map_it);
+				m_mappings_list.erase(it);
+				set_host_release_if_last(host_vaddr, host_size);
+				if (diag) {
+					m_diag_stats.unmap_exact++;
+				}
+			} else if (vaddr > b.map_vaddr && vaddr + size < b.map_vaddr + b.map_size) {
+				AllocatedBlock right = b;
+				right.start_addr += (vaddr + size) - b.map_vaddr;
+				right.size      = b.map_vaddr + b.map_size - (vaddr + size);
+				right.map_size  = right.size;
+				right.map_vaddr = vaddr + size;
+
+				MappingList staged;
+				staged.push_back(right);
+				auto staged_it = staged.begin();
+
+				b.size     = vaddr - b.map_vaddr;
+				b.map_size = b.size;
+
+				std::map<uint64_t, MappingIterator>::iterator hint;
+				if (CanInsertVaIndexUnlocked(right.map_vaddr, right.map_size, &hint)) {
+					m_va_index.emplace_hint(hint, right.map_vaddr, staged_it);
+					m_mappings_list.splice(m_mappings_list.end(), staged);
+				} else {
+					m_mappings_list.splice(m_mappings_list.end(), staged);
+					DisableVaIndexUnlocked("unmap_split_overlap", right.map_vaddr, right.map_size);
+				}
+				if (diag) {
+					m_diag_stats.unmap_split++;
+				}
+			} else if (vaddr == b.map_vaddr) {
+				const uint64_t new_vaddr = b.map_vaddr + size;
+				auto           node      = m_va_index.extract(map_it);
+				node.key()               = new_vaddr;
+				auto ins                 = m_va_index.insert(std::move(node));
+				b.start_addr += size;
+				b.size -= size;
+				b.map_vaddr = new_vaddr;
+				b.map_size -= size;
+				if (!ins.inserted) {
+					DisableVaIndexUnlocked("unmap_trim_left_dup", new_vaddr, b.map_size);
+				}
+				if (diag) {
+					m_diag_stats.unmap_trim_left++;
+				}
+			} else {
+				b.size     = vaddr - b.map_vaddr;
+				b.map_size = b.size;
+				if (diag) {
+					m_diag_stats.unmap_trim_right++;
+				}
+			}
+			ReclaimAutomatic(phys_addr, size);
+			if (diag) {
+				m_diag_stats.unmap_ok++;
+				DiagUpdateLiveMappingsUnlocked(0);
+				DiagRecordMutexHoldUnlocked(start_ns);
+			}
+			return true;
+		}
+
+		// A1 linear fallback after index disable (preserves list order).
+		for (auto it = m_mappings_list.begin(); it != m_mappings_list.end(); ++it) {
+			if (diag) {
+				m_diag_stats.search_steps++;
+			}
+			auto& b = *it;
+			if (vaddr < b.map_vaddr || vaddr >= b.map_vaddr + b.map_size ||
+			    size > b.map_vaddr + b.map_size - vaddr) {
+				continue;
+			}
+			*gpu_mode             = b.gpu_mode;
+			const auto phys_addr  = b.start_addr + vaddr - b.map_vaddr;
+			const auto host_vaddr = b.host_vaddr;
+			const auto host_size  = b.host_size;
+			if (vaddr == b.map_vaddr && size == b.map_size) {
+				m_mappings_list.erase(it);
+				set_host_release_if_last(host_vaddr, host_size);
+				if (diag) {
+					m_diag_stats.unmap_exact++;
+				}
+			} else if (vaddr > b.map_vaddr && vaddr + size < b.map_vaddr + b.map_size) {
+				AllocatedBlock right = b;
+				right.start_addr += (vaddr + size) - b.map_vaddr;
+				right.size      = b.map_vaddr + b.map_size - (vaddr + size);
+				right.map_size  = right.size;
+				right.map_vaddr = vaddr + size;
+				b.size          = vaddr - b.map_vaddr;
+				b.map_size      = b.size;
+				m_mappings_list.push_back(right);
+				if (diag) {
+					m_diag_stats.unmap_split++;
+				}
+			} else if (vaddr == b.map_vaddr) {
+				b.start_addr += size;
+				b.size -= size;
+				b.map_vaddr += size;
+				b.map_size -= size;
+				if (diag) {
+					m_diag_stats.unmap_trim_left++;
+				}
+			} else {
+				b.size     = vaddr - b.map_vaddr;
+				b.map_size = b.size;
+				if (diag) {
+					m_diag_stats.unmap_trim_right++;
+				}
+			}
+			ReclaimAutomatic(phys_addr, size);
+			if (diag) {
+				m_diag_stats.unmap_ok++;
+				DiagUpdateLiveMappingsUnlocked(0);
+				DiagRecordMutexHoldUnlocked(start_ns);
+			}
+			return true;
+		}
+		if (diag) {
+			m_diag_stats.unmap_miss++;
+			DiagRecordMutexHoldUnlocked(start_ns);
+		}
+		return false;
+	}
+
+	// Off / A0: exact Step1 std::vector storage, linear scan, and real memmove on erase.
+	const size_t prev_vec_cap = m_mappings_vec.capacity();
+	for (size_t index = 0; index < m_mappings_vec.size(); ++index) {
+		if (diag) {
+			m_diag_stats.search_steps++;
+		}
+		auto& b = m_mappings_vec[index];
 		if (vaddr < b.map_vaddr || vaddr >= b.map_vaddr + b.map_size ||
 		    size > b.map_vaddr + b.map_size - vaddr) {
 			continue;
@@ -2716,44 +3340,212 @@ bool PhysicalMemory::Unmap(uint64_t vaddr, uint64_t size, GpuAccessMode* gpu_mod
 		const auto host_vaddr = b.host_vaddr;
 		const auto host_size  = b.host_size;
 		if (vaddr == b.map_vaddr && size == b.map_size) {
-			m_mappings.erase(m_mappings.begin() + static_cast<std::ptrdiff_t>(index));
+			if (diag && m_mappings_vec.size() > index + 1) {
+				const uint64_t shifted = m_mappings_vec.size() - index - 1;
+				m_diag_stats.shifted_blocks += shifted;
+				m_diag_stats.shifted_bytes += shifted * sizeof(AllocatedBlock);
+			}
+			m_mappings_vec.erase(m_mappings_vec.begin() + static_cast<std::ptrdiff_t>(index));
 			set_host_release_if_last(host_vaddr, host_size);
+			if (diag) {
+				m_diag_stats.unmap_exact++;
+			}
 		} else if (vaddr > b.map_vaddr && vaddr + size < b.map_vaddr + b.map_size) {
 			AllocatedBlock right = b;
 			right.start_addr += (vaddr + size) - b.map_vaddr;
 			right.size      = b.map_vaddr + b.map_size - (vaddr + size);
 			right.map_size  = right.size;
 			right.map_vaddr = vaddr + size;
-			b.size     = vaddr - b.map_vaddr;
-			b.map_size = b.size;
-			m_mappings.push_back(right);
+			b.size          = vaddr - b.map_vaddr;
+			b.map_size      = b.size;
+			m_mappings_vec.push_back(right);
+			if (diag) {
+				m_diag_stats.unmap_split++;
+			}
 		} else if (vaddr == b.map_vaddr) {
 			b.start_addr += size;
 			b.size -= size;
 			b.map_vaddr += size;
 			b.map_size -= size;
+			if (diag) {
+				m_diag_stats.unmap_trim_left++;
+			}
 		} else {
 			b.size     = vaddr - b.map_vaddr;
 			b.map_size = b.size;
+			if (diag) {
+				m_diag_stats.unmap_trim_right++;
+			}
 		}
 		ReclaimAutomatic(phys_addr, size);
+		if (diag) {
+			m_diag_stats.unmap_ok++;
+			DiagUpdateLiveMappingsUnlocked(prev_vec_cap);
+			DiagRecordMutexHoldUnlocked(start_ns);
+		}
 		return true;
 	}
 
+	if (diag) {
+		m_diag_stats.unmap_miss++;
+		DiagRecordMutexHoldUnlocked(start_ns);
+	}
 	return false;
 }
 
 void PhysicalMemory::ProtectMapping(uint64_t vaddr, uint64_t size, int prot,
                                     VirtualMemory::Mode mode, GpuAccessMode gpu_mode) {
 	Common::LockGuard lock(m_mutex);
+	const bool        diag     = DiagM15MemEnabled();
+	const uint64_t    start_ns = diag ? DiagM15NowNs() : 0;
+	if (diag) {
+		m_diag_stats.protect_calls++;
+	}
 	if (size == 0 || UINT64_MAX - vaddr < size) {
+		if (diag) {
+			DiagRecordMutexHoldUnlocked(start_ns);
+		}
 		return;
 	}
 
-	const auto                  end = vaddr + size;
+	const auto end = vaddr + size;
+
+	if (UseListStorage()) {
+		if (m_va_index_active) {
+			std::vector<std::map<uint64_t, MappingIterator>::iterator> affected;
+			auto it = m_va_index.lower_bound(vaddr);
+			if (it != m_va_index.begin()) {
+				auto prev = std::prev(it);
+				if (prev->second->map_vaddr + prev->second->map_size > vaddr) {
+					it = prev;
+				}
+			}
+			for (; it != m_va_index.end() && it->first < end; ++it) {
+				if (VirtualRangesOverlap(vaddr, size, it->second->map_vaddr,
+				                         it->second->map_size)) {
+					affected.push_back(it);
+				}
+			}
+			bool fell_back = false;
+			for (auto map_it: affected) {
+				auto                 list_it   = map_it->second;
+				const AllocatedBlock block     = *list_it;
+				const auto           block_end = block.map_vaddr + block.map_size;
+				const auto           ov_start  = std::max(vaddr, block.map_vaddr);
+				const auto           ov_end    = std::min(end, block_end);
+
+				MappingList replacement;
+				if (block.map_vaddr < ov_start) {
+					auto left     = block;
+					left.size     = ov_start - block.map_vaddr;
+					left.map_size = left.size;
+					replacement.push_back(left);
+				}
+				auto middle       = block;
+				middle.start_addr = block.start_addr + ov_start - block.map_vaddr;
+				middle.size       = ov_end - ov_start;
+				middle.map_vaddr  = ov_start;
+				middle.map_size   = middle.size;
+				middle.prot       = prot;
+				middle.mode       = mode;
+				middle.gpu_mode   = gpu_mode;
+				replacement.push_back(middle);
+				if (ov_end < block_end) {
+					auto right       = block;
+					right.start_addr = block.start_addr + ov_end - block.map_vaddr;
+					right.size       = block_end - ov_end;
+					right.map_vaddr  = ov_end;
+					right.map_size   = right.size;
+					replacement.push_back(right);
+				}
+
+				// First entry always keeps block.map_vaddr; additional entries get new keys.
+				auto rep_first = replacement.begin();
+				std::vector<std::map<uint64_t, MappingIterator>::iterator> inserted_extra;
+				bool index_ok = true;
+				for (auto rep_it = std::next(rep_first); rep_it != replacement.end(); ++rep_it) {
+					auto [new_map_it, ok] = m_va_index.emplace(rep_it->map_vaddr, rep_it);
+					if (!ok) {
+						index_ok = false;
+						break;
+					}
+					inserted_extra.push_back(new_map_it);
+				}
+				if (index_ok) {
+					map_it->second = rep_first;
+					m_mappings_list.splice(list_it, replacement);
+					m_mappings_list.erase(list_it);
+				} else {
+					for (auto extra_it: inserted_extra) {
+						m_va_index.erase(extra_it);
+					}
+					m_mappings_list.splice(list_it, replacement);
+					m_mappings_list.erase(list_it);
+					DisableVaIndexUnlocked("protect_dup_key", block.map_vaddr, block.map_size);
+					fell_back = true;
+					break;
+				}
+			}
+			if (!fell_back) {
+				if (diag) {
+					DiagUpdateLiveMappingsUnlocked(0);
+					DiagRecordMutexHoldUnlocked(start_ns);
+				}
+				return;
+			}
+			// Fall through into the idempotent linear m_mappings_list pass to finish remaining blocks.
+		}
+
+		for (auto it = m_mappings_list.begin(); it != m_mappings_list.end();) {
+			const auto& block = *it;
+			if (!VirtualRangesOverlap(vaddr, size, block.map_vaddr, block.map_size)) {
+				++it;
+				continue;
+			}
+			const auto  block_end     = block.map_vaddr + block.map_size;
+			const auto  overlap_start = std::max(vaddr, block.map_vaddr);
+			const auto  overlap_end   = std::min(end, block_end);
+			MappingList replacement;
+			if (block.map_vaddr < overlap_start) {
+				auto left     = block;
+				left.size     = overlap_start - block.map_vaddr;
+				left.map_size = left.size;
+				replacement.push_back(left);
+			}
+			auto middle       = block;
+			middle.start_addr = block.start_addr + overlap_start - block.map_vaddr;
+			middle.size       = overlap_end - overlap_start;
+			middle.map_vaddr  = overlap_start;
+			middle.map_size   = middle.size;
+			middle.prot       = prot;
+			middle.mode       = mode;
+			middle.gpu_mode   = gpu_mode;
+			replacement.push_back(middle);
+			if (overlap_end < block_end) {
+				auto right       = block;
+				right.start_addr = block.start_addr + overlap_end - block.map_vaddr;
+				right.size       = block_end - overlap_end;
+				right.map_vaddr  = overlap_end;
+				right.map_size   = right.size;
+				replacement.push_back(right);
+			}
+			auto next_it = std::next(it);
+			m_mappings_list.splice(it, replacement);
+			m_mappings_list.erase(it);
+			it = next_it;
+		}
+		if (diag) {
+			DiagUpdateLiveMappingsUnlocked(0);
+			DiagRecordMutexHoldUnlocked(start_ns);
+		}
+		return;
+	}
+
+	// Off / A0: exact Step1 std::vector ProtectMapping.
+	const size_t                prev_vec_cap = m_mappings_vec.capacity();
 	std::vector<AllocatedBlock> updated;
-	updated.reserve(m_mappings.size() + 2);
-	for (const auto& block: m_mappings) {
+	updated.reserve(m_mappings_vec.size() + 2);
+	for (const auto& block: m_mappings_vec) {
 		const auto block_end = block.map_vaddr + block.map_size;
 		if (!VirtualRangesOverlap(vaddr, size, block.map_vaddr, block.map_size)) {
 			updated.push_back(block);
@@ -2785,7 +3577,11 @@ void PhysicalMemory::ProtectMapping(uint64_t vaddr, uint64_t size, int prot,
 			updated.push_back(right);
 		}
 	}
-	m_mappings = std::move(updated);
+	m_mappings_vec = std::move(updated);
+	if (diag) {
+		DiagUpdateLiveMappingsUnlocked(prev_vec_cap);
+		DiagRecordMutexHoldUnlocked(start_ns);
+	}
 }
 
 bool PhysicalMemory::Find(uint64_t phys_addr, bool next, AllocatedBlock* out) {
@@ -2815,19 +3611,28 @@ std::vector<PhysicalMemory::AllocatedBlock> PhysicalMemory::FindMappings(uint64_
 	Common::LockGuard lock(m_mutex);
 
 	std::vector<AllocatedBlock> mappings;
-	for (const auto& m: m_mappings) {
-		if (!VirtualRangesOverlap(phys_addr, len, m.start_addr, m.size)) {
-			continue;
-		}
+	auto                        visit = [&](const AllocatedBlock& m) {
+        if (!VirtualRangesOverlap(phys_addr, len, m.start_addr, m.size)) {
+            return;
+        }
 
-		const uint64_t overlap_start = std::max<uint64_t>(phys_addr, m.start_addr);
-		const uint64_t overlap_end   = std::min<uint64_t>(phys_addr + len, m.start_addr + m.size);
-		AllocatedBlock part          = m;
-		part.start_addr              = overlap_start;
-		part.size                    = overlap_end - overlap_start;
-		part.map_vaddr += overlap_start - m.start_addr;
-		part.map_size = part.size;
-		mappings.push_back(part);
+        const uint64_t overlap_start = std::max<uint64_t>(phys_addr, m.start_addr);
+        const uint64_t overlap_end   = std::min<uint64_t>(phys_addr + len, m.start_addr + m.size);
+        AllocatedBlock part          = m;
+        part.start_addr              = overlap_start;
+        part.size                    = overlap_end - overlap_start;
+        part.map_vaddr += overlap_start - m.start_addr;
+        part.map_size = part.size;
+        mappings.push_back(part);
+	};
+	if (UseListStorage()) {
+		for (const auto& m: m_mappings_list) {
+			visit(m);
+		}
+	} else {
+		for (const auto& m: m_mappings_vec) {
+			visit(m);
+		}
 	}
 
 	std::sort(mappings.begin(), mappings.end(),
@@ -2837,7 +3642,29 @@ std::vector<PhysicalMemory::AllocatedBlock> PhysicalMemory::FindMappings(uint64_
 
 bool PhysicalMemory::VirtualToPhysical(uint64_t vaddr, uint64_t* phys_addr) {
 	Common::LockGuard lock(m_mutex);
-	for (const auto& b: m_mappings) {
+	const bool        diag = DiagM15MemEnabled();
+	if (diag) {
+		m_diag_stats.v2p_calls++;
+	}
+	if (UseListStorage()) {
+		if (m_va_index_active) {
+			std::map<uint64_t, MappingIterator>::iterator map_it;
+			if (FindContainingIndexedUnlocked(vaddr, 1, &map_it, nullptr)) {
+				const auto& b = *map_it->second;
+				*phys_addr    = b.start_addr + (vaddr - b.map_vaddr);
+				return true;
+			}
+			return false;
+		}
+		for (const auto& b: m_mappings_list) {
+			if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
+				*phys_addr = b.start_addr + (vaddr - b.map_vaddr);
+				return true;
+			}
+		}
+		return false;
+	}
+	for (const auto& b: m_mappings_vec) {
 		if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
 			*phys_addr = b.start_addr + (vaddr - b.map_vaddr);
 			return true;
@@ -2849,36 +3676,80 @@ bool PhysicalMemory::VirtualToPhysical(uint64_t vaddr, uint64_t* phys_addr) {
 bool PhysicalMemory::Find(uint64_t vaddr, uint64_t* base_addr, size_t* len, int* prot,
                           VirtualMemory::Mode* mode, GpuAccessMode* gpu_mode) {
 	Common::LockGuard lock(m_mutex);
-
-	return std::any_of(m_mappings.begin(), m_mappings.end(),
-	                   [vaddr, base_addr, len, prot, mode, gpu_mode](auto& b) {
-		                   if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
-			                   if (base_addr != nullptr) {
-				                   *base_addr = b.map_vaddr;
-			                   }
-			                   if (len != nullptr) {
-				                   *len = b.map_size;
-			                   }
-			                   if (prot != nullptr) {
-				                   *prot = b.prot;
-			                   }
-			                   if (mode != nullptr) {
-				                   *mode = b.mode;
-			                   }
-			                   if (gpu_mode != nullptr) {
-				                   *gpu_mode = b.gpu_mode;
-			                   }
-
-			                   return true;
-		                   }
-		                   return false;
-	                   });
+	const bool        diag = DiagM15MemEnabled();
+	if (diag) {
+		m_diag_stats.find_va_calls++;
+	}
+	auto match_block = [vaddr, base_addr, len, prot, mode, gpu_mode](const AllocatedBlock& b) {
+		if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
+			if (base_addr != nullptr) {
+				*base_addr = b.map_vaddr;
+			}
+			if (len != nullptr) {
+				*len = b.map_size;
+			}
+			if (prot != nullptr) {
+				*prot = b.prot;
+			}
+			if (mode != nullptr) {
+				*mode = b.mode;
+			}
+			if (gpu_mode != nullptr) {
+				*gpu_mode = b.gpu_mode;
+			}
+			return true;
+		}
+		return false;
+	};
+	if (UseListStorage()) {
+		if (m_va_index_active) {
+			std::map<uint64_t, MappingIterator>::iterator map_it;
+			if (FindContainingIndexedUnlocked(vaddr, 1, &map_it, nullptr)) {
+				return match_block(*map_it->second);
+			}
+			return false;
+		}
+		return std::any_of(m_mappings_list.begin(), m_mappings_list.end(), match_block);
+	}
+	return std::any_of(m_mappings_vec.begin(), m_mappings_vec.end(), match_block);
 }
 
 void PhysicalMemory::SetVirtualRangeName(uint64_t vaddr, uint64_t len, const char* name) {
 	Common::LockGuard lock(m_mutex);
+	const bool        diag = DiagM15MemEnabled();
+	if (diag) {
+		m_diag_stats.rename_calls++;
+	}
+	if (len == 0) {
+		return;
+	}
+	if (UseListStorage()) {
+		if (m_va_index_active) {
+			const uint64_t end = (UINT64_MAX - vaddr < len ? UINT64_MAX : vaddr + len);
+			auto           it  = m_va_index.lower_bound(vaddr);
+			if (it != m_va_index.begin()) {
+				auto prev = std::prev(it);
+				if (prev->second->map_vaddr + prev->second->map_size > vaddr) {
+					it = prev;
+				}
+			}
+			for (; it != m_va_index.end() && it->first < end; ++it) {
+				if (VirtualRangesOverlap(vaddr, len, it->second->map_vaddr,
+				                         it->second->map_size)) {
+					CopyVirtualRangeName(it->second->name, name);
+				}
+			}
+			return;
+		}
+		for (auto& b: m_mappings_list) {
+			if (VirtualRangesOverlap(vaddr, len, b.map_vaddr, b.map_size)) {
+				CopyVirtualRangeName(b.name, name);
+			}
+		}
+		return;
+	}
 
-	for (auto& b: m_mappings) {
+	for (auto& b: m_mappings_vec) {
 		if (VirtualRangesOverlap(vaddr, len, b.map_vaddr, b.map_size)) {
 			CopyVirtualRangeName(b.name, name);
 		}
@@ -3741,8 +4612,14 @@ static int UnmapMemoryOwner(const VirtualRanges::Range& range, uint64_t vaddr, s
 		if (DecodeMemoryProtection(range.protection, &direct_mode, &direct_gpu) &&
 		    g_guest_address_space->BackingContains(vaddr, len) &&
 		    g_guest_address_space->UnmapBacking(vaddr, len)) {
-			uint64_t ignored_host = 0;
-			if (g_physical_memory->Unmap(vaddr, len, &gpu_mode, &ignored_host)) {
+			bool phys_unmapped = false;
+			if (g_physical_memory->GetUnmapMode() == PhysUnmapMode::Off) {
+				uint64_t ignored_host = 0;
+				phys_unmapped = g_physical_memory->Unmap(vaddr, len, &gpu_mode, &ignored_host);
+			} else {
+				phys_unmapped = g_physical_memory->Unmap(vaddr, len, &gpu_mode);
+			}
+			if (phys_unmapped) {
 				owner_unmapped = true;
 			} else {
 				EXIT_IF(!g_guest_address_space->MapBacking(vaddr, len, direct_offset, direct_mode));
@@ -3774,7 +4651,16 @@ static int UnmapMemoryOwner(const VirtualRanges::Range& range, uint64_t vaddr, s
 static int UnmapMemoryRange(const VirtualRanges::Range& range, uint64_t vaddr, size_t len,
                             UnmapCaller caller = UnmapCaller::Other) {
 	UnmapGpuRange(vaddr, len, caller);
-	const int result = UnmapMemoryOwner(range, vaddr, len);
+	int result = OK;
+	if (t_batch_map_timers.active) {
+		const auto t0 = std::chrono::steady_clock::now();
+		result = UnmapMemoryOwner(range, vaddr, len);
+		t_batch_map_timers.owner_unmap_ns += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		t_batch_map_timers.owner_unmap_calls++;
+	} else {
+		result = UnmapMemoryOwner(range, vaddr, len);
+	}
 	if (result != OK && IsCommittedRangeType(range.type)) MapGpuRange(vaddr, len);
 	return result;
 }
@@ -4264,11 +5150,11 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 			uint64_t covered = 0;
 			{
 				Common::LockGuard lock(g_physical_memory->GetMutex());
-				for (const auto& mapping: g_physical_memory->GetMappings()) {
+				g_physical_memory->ForEachMapping([&](const auto& mapping) {
 					const auto start = std::max(in_addr, mapping.map_vaddr);
 					const auto end = std::min(in_addr + len, mapping.map_vaddr + mapping.map_size);
 					if (start >= end) {
-						continue;
+						return;
 					}
 					auto old = mapping;
 					old.start_addr += start - old.map_vaddr;
@@ -4276,7 +5162,7 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 					old.size = old.map_size = end - start;
 					covered += old.map_size;
 					replaced_mappings.push_back(old);
-				}
+				});
 			}
 			if (covered != len) {
 				return KERNEL_ERROR_EBUSY;
@@ -5210,7 +6096,51 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	int processed = 0;
+	int      processed = 0;
+
+	constexpr int  GUEST_MAP_FIXED = 0x10;
+	const uint64_t coalesce_limit  = BatchMapCoalesceLimitBytes();
+	const bool     is_fixed        = (flags & GUEST_MAP_FIXED) != 0;
+
+	const bool trace_batch = BatchMapTraceEnabled();
+	const auto trace_start = trace_batch ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	struct BatchMapTraceScope {
+		bool     enabled = false;
+		bool     prev    = false;
+		BatchMapTimers prev_timers {};
+		explicit BatchMapTraceScope(bool on) : enabled(on) {
+			if (enabled) {
+				prev        = t_batch_map_timers.active;
+				prev_timers = t_batch_map_timers;
+				t_batch_map_timers = BatchMapTimers {};
+				t_batch_map_timers.active = true;
+			}
+		}
+		~BatchMapTraceScope() {
+			if (enabled) {
+				t_batch_map_timers        = prev_timers;
+				t_batch_map_timers.active = prev;
+			}
+		}
+	};
+	BatchMapTraceScope trace_scope(trace_batch);
+	uint32_t op_cnt[5]      = {};
+	uint64_t op_ns[5]       = {};
+	int      runs           = 0;
+	int      prev_op        = -1;
+	uint64_t prev_end       = 0;
+	uint64_t prev_phys_end  = 0;
+	uint32_t prev_prot      = 0;
+	uint32_t prev_type      = 0;
+	uint32_t contig_dir     = 0;
+	uint32_t contig_unm     = 0;
+	uint32_t contig_phys    = 0;
+	uint32_t contig_va_only = 0;
+	uint32_t merged_saved   = 0;
+	uint64_t dir_bytes      = 0;
+	uint64_t unm_bytes      = 0;
+	int      final_ret      = OK;
+	static std::atomic<int> sample_left {12};
 
 	for (int i = 0; i < num_entries; i++, processed++) {
 		auto* entry = &entries[i];
@@ -5226,8 +6156,88 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 			break;
 		}
 
+		const auto     op       = entry->operation;
+		const uint64_t cur_addr = reinterpret_cast<uint64_t>(entry->start);
+		const uint64_t cur_len  = entry->length;
+		const uint64_t cur_off  = entry->offset;
+		const uint32_t cur_prot = static_cast<uint32_t>(entry->protection);
+		const uint32_t cur_type = static_cast<uint32_t>(entry->type);
+		const auto     op_t0    = trace_batch ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+		if (trace_batch) {
+			op_cnt[op]++;
+			if (num_entries >= 100 && op_cnt[MAP_OP_MAP_DIRECT] <= 10 && sample_left.load(std::memory_order_relaxed) > 0) {
+				if (sample_left.fetch_sub(1, std::memory_order_relaxed) > 0) {
+					std::fprintf(stderr, "BATCH_MAP_SAMPLE idx=%d op=%d va=0x%llx off=0x%llx len=0x%llx prot=0x%x type=%u\n",
+					             i, static_cast<int>(op),
+					             static_cast<unsigned long long>(cur_addr),
+					             static_cast<unsigned long long>(cur_off),
+					             static_cast<unsigned long long>(cur_len),
+					             cur_prot, cur_type);
+				}
+			}
+			if (op != prev_op) {
+				runs++;
+			} else if (prev_end == cur_addr) {
+				if (op == MAP_OP_MAP_DIRECT) {
+					contig_dir++;
+					if (prev_prot == cur_prot && prev_type == cur_type) {
+						if (prev_phys_end == cur_off) contig_phys++;
+						else contig_va_only++;
+					}
+				} else if (op == MAP_OP_UNMAP) {
+					contig_unm++;
+				}
+			}
+			if (op == MAP_OP_MAP_DIRECT) dir_bytes += cur_len;
+			else if (op == MAP_OP_UNMAP) unm_bytes += cur_len;
+			prev_op       = op;
+			prev_end      = cur_addr + cur_len;
+			prev_phys_end = cur_off + cur_len;
+			prev_prot     = cur_prot;
+			prev_type     = cur_type;
+		}
+
+		if (coalesce_limit != 0 && is_fixed && op == MAP_OP_MAP_DIRECT) {
+			int      run_end    = i + 1;
+			uint64_t merged_len = cur_len;
+			while (run_end < num_entries) {
+				const auto& next = entries[run_end];
+				if (next.operation != MAP_OP_MAP_DIRECT || next.length == 0) break;
+				const uint64_t next_addr = reinterpret_cast<uint64_t>(next.start);
+				if (next_addr != cur_addr + merged_len || next.offset != cur_off + merged_len ||
+				    next.protection != entry->protection || next.type != entry->type ||
+				    next.length > coalesce_limit - merged_len) {
+					break;
+				}
+				merged_len += next.length;
+				run_end++;
+			}
+			if (run_end - i > 1) {
+				void*     merged_start = entry->start;
+				const int merged_res   = MapDirectMemory(&merged_start, merged_len, entry->protection, flags,
+				                                         static_cast<int64_t>(cur_off), 0, "anon");
+				if (merged_res == OK) {
+					const uint32_t extra = static_cast<uint32_t>(run_end - i - 1);
+					if (trace_batch) {
+						op_cnt[MAP_OP_MAP_DIRECT] += extra;
+						contig_dir                += extra;
+						contig_phys               += extra;
+						dir_bytes                 += (merged_len - cur_len);
+						prev_end                   = cur_addr + merged_len;
+						prev_phys_end              = cur_off + merged_len;
+						merged_saved              += extra;
+						op_ns[MAP_OP_MAP_DIRECT]  += static_cast<uint64_t>(
+						    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - op_t0).count());
+					}
+					processed += static_cast<int>(extra);
+					i          = run_end - 1;
+					continue;
+				}
+			}
+		}
+
 		int result = OK;
-		switch (entry->operation) {
+		switch (op) {
 			case MAP_OP_MAP_DIRECT:
 				result = MapDirectMemory(&entry->start, entry->length, entry->protection, flags,
 				                         static_cast<int64_t>(entry->offset), 0, "anon");
@@ -5245,17 +6255,48 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 				break;
 			default: result = KERNEL_ERROR_EINVAL; break;
 		}
+		if (trace_batch) {
+			op_ns[op] += static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - op_t0).count());
+		}
 
 		if (result != OK) {
-			if (num_entries_out != nullptr) {
-				*num_entries_out = processed;
-			}
-			return result;
+			final_ret = result;
+			break;
+		}
+	}
+
+	if (trace_batch) {
+		const double tot_ms = static_cast<double>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - trace_start).count()) / 1e6;
+		if (tot_ms >= 2.0 || num_entries >= 16) {
+			std::fprintf(stderr,
+			             "BATCH_MAP frame=%u n=%d runs=%d ops[dir=%u unmap=%u prot=%u flex=%u tprot=%u] "
+			             "contig[dir=%u unmap=%u phys_contig=%u va_only=%u merged_saved=%u] kb[dir=%llu unmap=%llu] "
+			             "ms[tot=%.2f dir=%.2f unmap=%.2f gpu_unmap=%.2f/%u owner_unmap=%.2f/%u gpu_map=%.2f/%u]\n",
+			             Graphics::DebugPresentCount().load(), num_entries, runs,
+			             op_cnt[0], op_cnt[1], op_cnt[2], op_cnt[3], op_cnt[4],
+			             contig_dir, contig_unm, contig_phys, contig_va_only, merged_saved,
+			             static_cast<unsigned long long>(dir_bytes >> 10u),
+			             static_cast<unsigned long long>(unm_bytes >> 10u),
+			             tot_ms,
+			             static_cast<double>(op_ns[MAP_OP_MAP_DIRECT]) / 1e6,
+			             static_cast<double>(op_ns[MAP_OP_UNMAP]) / 1e6,
+			             static_cast<double>(t_batch_map_timers.gpu_unmap_ns) / 1e6,
+			             t_batch_map_timers.gpu_unmap_calls,
+			             static_cast<double>(t_batch_map_timers.owner_unmap_ns) / 1e6,
+			             t_batch_map_timers.owner_unmap_calls,
+			             static_cast<double>(t_batch_map_timers.gpu_map_ns) / 1e6,
+			             t_batch_map_timers.gpu_map_calls);
 		}
 	}
 
 	if (num_entries_out != nullptr) {
 		*num_entries_out = processed;
+	}
+
+	if (final_ret != OK) {
+		return final_ret;
 	}
 
 	return (processed == num_entries ? OK : KERNEL_ERROR_EINVAL);
@@ -5647,9 +6688,9 @@ DebugStats GetDebugStats() {
 					break;
 			}
 		}
-		for (const auto& mapping: g_physical_memory->GetMappings()) {
+		g_physical_memory->ForEachMapping([&](const auto& mapping) {
 			stats.direct_mapped += mapping.map_size;
-		}
+		});
 	}
 	if (g_flexible_memory != nullptr) {
 		stats.flexible_used = stats.flexible_total - g_flexible_memory->Available();

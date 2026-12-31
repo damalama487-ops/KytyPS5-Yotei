@@ -12,6 +12,8 @@
 #include "common/subsystems.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/dlss/dlssNgxBridge.h"
+#include "graphics/presentation/streamlineDlss.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
 #include "kernel/fileSystem.h"
@@ -35,6 +37,12 @@
 #include <filesystem>
 #include <string_view>
 #include <thread>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace Emulator {
 
@@ -123,6 +131,22 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	subsystems.Initialize<Libs::LibKernel::PthreadLifecycle>();
 	subsystems.Initialize<Profiler::Lifecycle>();
 	subsystems.Initialize<Libs::Network::Lifecycle>();
+	const bool need_sl_preinit  = Libs::Graphics::StreamlineDlss::Requested();
+	const bool need_ngx_preinit = !need_sl_preinit && Libs::Graphics::Dlss::WantsNgx();
+	if (need_sl_preinit || need_ngx_preinit) {
+		// Pre-create Vulkan device (+ Streamline interposer / VK_NVX_binary_import) before Memory::Lifecycle
+		// reserves PS5 40-bit VA placeholders so NVIDIA CUDA/NVX UVA initialization does not collide with
+		// any PS5 guest address range (0x0800000000..0xfc00000000).
+		void* dmem_guard = need_sl_preinit
+		                       ? Libs::Graphics::StreamlineDlss::ReservePreInitGuard(0x800000000ull, 0xf400000000ull)
+		                       : Libs::Graphics::Dlss::ReservePreInitGuard(0x800000000ull, 0xf400000000ull);
+		Libs::Graphics::WindowPreInit(Config::GetScreenWidth(), Config::GetScreenHeight());
+		if (need_sl_preinit) {
+			Libs::Graphics::StreamlineDlss::ReleasePreInitGuard(dmem_guard);
+		} else {
+			Libs::Graphics::Dlss::ReleasePreInitGuard(dmem_guard);
+		}
+	}
 	subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
 	subsystems.Initialize<Libs::LibKernel::FileSystem::Lifecycle>();
 	subsystems.Initialize<Libs::Controller::Lifecycle>();
@@ -195,6 +219,16 @@ static void Execute(const std::filesystem::path& game_patch) {
 	    },
 	    &patch_path);
 	Libs::Graphics::WindowRun();
+#if defined(_WIN32)
+	const char* fast_exit = std::getenv("KYTY_STREAMLINE_FAST_EXIT");
+	if ((fast_exit == nullptr || fast_exit[0] != '0') &&
+	    Libs::Graphics::StreamlineDlss::IsInitialized()) {
+		Common::Subsystems::EmergencyShutdownActive();
+		std::fflush(stdout);
+		std::fflush(stderr);
+		::TerminateProcess(::GetCurrentProcess(), 0);
+	}
+#endif
 	std::quick_exit(0);
 }
 

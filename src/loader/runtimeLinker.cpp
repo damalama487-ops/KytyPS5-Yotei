@@ -1,7 +1,9 @@
 #include "loader/runtimeLinker.h"
 
 #include "common/assert.h"
+#include "common/cutsceneProfile.h"
 #include "common/common.h"
+#include "common/computeOptFlags.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -20,6 +22,7 @@
 #include "kernel/pthread.h"
 #include "loader/elf.h"
 #include "loader/gamePatch.h"
+#include "loader/systemContent.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/jit.h"
 #include "loader/symbolDatabase.h"
@@ -655,8 +658,173 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+static bool DecodeModRmAddr(const uint8_t* p, uint32_t& pos, uint64_t rip, uint8_t modrm,
+                            uint8_t rex_x, uint8_t rex_b, const std::array<uint64_t, 16>& regs,
+                            uint64_t& out_addr, bool& out_rip_relative) noexcept {
+	const uint8_t mod = (modrm >> 6u) & 3u;
+	const uint8_t rm  = modrm & 7u;
+	if (mod == 3u) return false;
+	out_rip_relative = false;
+	uint64_t addr    = 0;
+	if (rm == 4u) {
+		const uint8_t sib   = p[pos++];
+		const uint8_t scale = static_cast<uint8_t>(1u << ((sib >> 6u) & 3u));
+		const uint8_t idx   = static_cast<uint8_t>(((sib >> 3u) & 7u) | (rex_x << 3u));
+		const uint8_t base  = static_cast<uint8_t>((sib & 7u) | (rex_b << 3u));
+		if (base == 5u && mod == 0u) {
+			int32_t disp = 0;
+			std::memcpy(&disp, p + pos, 4u);
+			pos += 4u;
+			addr = static_cast<uint64_t>(static_cast<int64_t>(disp));
+		} else {
+			addr = regs[base];
+		}
+		if (idx != 4u) {
+			addr += regs[idx] * scale;
+		}
+	} else if (rm == 5u && mod == 0u) {
+		out_rip_relative = true;
+		int32_t disp     = 0;
+		std::memcpy(&disp, p + pos, 4u);
+		pos += 4u;
+		addr = static_cast<uint64_t>(static_cast<int64_t>(disp));
+	} else {
+		addr = regs[static_cast<uint8_t>(rm | (rex_b << 3u))];
+	}
+	if (mod == 1u) {
+		const int8_t disp8 = static_cast<int8_t>(p[pos++]);
+		addr += static_cast<uint64_t>(static_cast<int64_t>(disp8));
+	} else if (mod == 2u) {
+		int32_t disp32 = 0;
+		std::memcpy(&disp32, p + pos, 4u);
+		pos += 4u;
+		addr += static_cast<uint64_t>(static_cast<int64_t>(disp32));
+	}
+	out_addr = addr;
+	(void)rip;
+	return true;
+}
+
+static bool DecodeGuestWriteStore(const Common::HostException::ExceptionInfo& info, uint64_t fault_vaddr,
+                                  bool allow_wide, std::array<uint8_t, 32>& out_bytes, uint32_t& out_size,
+                                  uint32_t& out_len) noexcept {
+	if ((fault_vaddr & 3u) != 0u || info.native_context == nullptr) return false;
+	const uint64_t rip = static_cast<uint64_t>(info.exception_address);
+	if (rip == 0u || (rip & 0xfffu) > 4096u - 15u) return false;
+	const uint8_t*                 p = reinterpret_cast<const uint8_t*>(rip);
+	const std::array<uint64_t, 16> regs {
+	    info.rax, info.rcx, info.rdx, info.rbx, info.rsp, info.rbp, info.rsi, info.rdi,
+	    info.r8,  info.r9,  info.r10, info.r11, info.r12, info.r13, info.r14, info.r15};
+
+	uint32_t pos = 0;
+	// Family C: VEX 2-byte (0xC5) or 3-byte (0xC4, mmmmm==1) vector stores (16/32 bytes).
+	if (allow_wide && (p[0] == 0xc5u || p[0] == 0xc4u)) {
+		uint8_t rex_r = 0, rex_x = 0, rex_b = 0, vvvv = 0, L = 0, pp = 0;
+		if (p[0] == 0xc5u) {
+			const uint8_t b1 = p[1];
+			pos              = 2u;
+			rex_r            = (~b1 >> 7u) & 1u;
+			vvvv             = (~b1 >> 3u) & 0xfu;
+			L                = (b1 >> 2u) & 1u;
+			pp               = b1 & 3u;
+		} else {
+			const uint8_t b1 = p[1];
+			const uint8_t b2 = p[2];
+			pos              = 3u;
+			if ((b1 & 0x1fu) != 1u) return false;
+			rex_r = (~b1 >> 7u) & 1u;
+			rex_x = (~b1 >> 6u) & 1u;
+			rex_b = (~b1 >> 5u) & 1u;
+			vvvv  = (~b2 >> 3u) & 0xfu;
+			L     = (b2 >> 2u) & 1u;
+			pp    = b2 & 3u;
+		}
+		if (vvvv != 0u) return false;
+		const uint8_t op = p[pos++];
+		const bool    op_ok = (pp == 0u && (op == 0x11u || op == 0x29u)) ||
+		                   (pp == 1u && (op == 0x11u || op == 0x29u || op == 0x7fu)) ||
+		                   (pp == 2u && op == 0x7fu);
+		if (!op_ok) return false;
+		const uint8_t modrm        = p[pos++];
+		uint64_t      addr         = 0;
+		bool          rip_relative = false;
+		if (!DecodeModRmAddr(p, pos, rip, modrm, rex_x, rex_b, regs, addr, rip_relative)) return false;
+		if (rip_relative) addr += rip + pos;
+		const uint32_t vreg  = static_cast<uint32_t>(((modrm >> 3u) & 7u) | (rex_r << 3u));
+		const uint32_t wsize = L != 0u ? 32u : 16u;
+		if (addr != fault_vaddr || ((fault_vaddr & 0xfffu) + wsize) > 4096u) return false;
+		auto* native = static_cast<PCONTEXT>(info.native_context);
+		std::memcpy(out_bytes.data(), &native->Xmm0 + vreg, 16u);
+		if (L != 0u) {
+			if ((native->ContextFlags & CONTEXT_XSTATE) != CONTEXT_XSTATE) return false;
+			DWORD64 features = 0;
+			if (!GetXStateFeaturesMask(native, &features)) return false;
+			if ((features & XSTATE_MASK_AVX) != 0u) {
+				DWORD xsize = 0;
+				auto* ymm   = static_cast<const M128A*>(LocateXStateFeature(native, XSTATE_AVX, &xsize));
+				if (ymm == nullptr || xsize < (vreg + 1u) * sizeof(M128A)) return false;
+				std::memcpy(out_bytes.data() + 16u, &ymm[vreg], 16u);
+			} else {
+				std::memset(out_bytes.data() + 16u, 0, 16u);
+			}
+		}
+		out_size = wsize;
+		out_len  = pos;
+		return true;
+	}
+
+	uint8_t rex = 0;
+	if (p[pos] >= 0x40u && p[pos] <= 0x4fu) {
+		rex = p[pos++];
+	}
+	const uint8_t rex_w = (rex >> 3u) & 1u;
+	const uint8_t rex_r = (rex >> 2u) & 1u;
+	const uint8_t rex_x = (rex >> 1u) & 1u;
+	const uint8_t rex_b = rex & 1u;
+	const uint8_t op    = p[pos++];
+	const uint8_t modrm = p[pos++];
+
+	// Family A: C7 /0 imm32 (REX.W == 0, 4 bytes)
+	if (op == 0xc7u) {
+		if (rex_w != 0u || ((modrm >> 3u) & 7u) != 0u) return false;
+		uint64_t addr         = 0;
+		bool     rip_relative = false;
+		if (!DecodeModRmAddr(p, pos, rip, modrm, rex_x, rex_b, regs, addr, rip_relative)) return false;
+		uint32_t imm32 = 0;
+		std::memcpy(&imm32, p + pos, 4u);
+		pos += 4u;
+		if (rip_relative) addr += rip + pos;
+		if (addr != fault_vaddr || ((fault_vaddr & 0xfffu) + 4u) > 4096u) return false;
+		std::memcpy(out_bytes.data(), &imm32, 4u);
+		out_size = 4u;
+		out_len  = pos;
+		return true;
+	}
+
+	// Family B: 89 /r mov [mem], r32/r64 (4 or 8 bytes)
+	if (allow_wide && op == 0x89u) {
+		uint64_t addr         = 0;
+		bool     rip_relative = false;
+		if (!DecodeModRmAddr(p, pos, rip, modrm, rex_x, rex_b, regs, addr, rip_relative)) return false;
+		if (rip_relative) addr += rip + pos;
+		const uint32_t src   = static_cast<uint32_t>(((modrm >> 3u) & 7u) | (rex_r << 3u));
+		const uint32_t wsize = rex_w != 0u ? 8u : 4u;
+		if (addr != fault_vaddr || ((fault_vaddr & 0xfffu) + wsize) > 4096u) return false;
+		std::memcpy(out_bytes.data(), &regs[src], wsize);
+		out_size = wsize;
+		out_len  = pos;
+		return true;
+	}
+
+	return false;
+}
+#endif
+
 static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
+	if (info->type == Common::HostException::ExceptionType::IllegalInstruction &&
+	    Loader::GamePatch::SceneInstruction(info->exception_address,info->native_context)) return true;
 
 	if (info->type == Common::HostException::ExceptionType::IllegalInstruction &&
 	    Loader::X64InstructionEmulator::TryEmulate(info->native_context)) {
@@ -677,6 +845,21 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		// The faulting instruction runs again when this handler returns.
 		const Libs::Graphics::RetriedFaultScope retried_fault;
 		const Libs::Graphics::FaultSiteScope fault_site(static_cast<uint64_t>(info->exception_address));
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		const int veh_mode = Common::ComputeOpt::VehWriteOverlay();
+		if (access == GpuAccess::Write && veh_mode != 0 &&
+		    info->native_context != nullptr && !Libs::Graphics::GuestGpu::IsGpuThread()) {
+			std::array<uint8_t, 32> write_bytes {};
+			uint32_t                write_size = 0;
+			uint32_t                insn_len   = 0;
+			if (DecodeGuestWriteStore(*info, info->access_violation_vaddr, veh_mode >= 2, write_bytes, write_size, insn_len) &&
+			    Libs::LibKernel::Memory::TryHandleGpuWriteOverlay(info->access_violation_vaddr, write_bytes.data(), write_size)) {
+				static_cast<PCONTEXT>(info->native_context)->Rip += insn_len;
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+				return true;
+			}
+		}
+#endif
 		// KYTY_TRACE_FAULT_SITES=1: GPU-memory faults that reach the synchronizing handler are grouped by
 		// access, thread (GPU thread or not), faulting instruction and the first three return addresses in
 		// the emulator executable (offsets from its base, resolve with the link map), with the time spent
@@ -1334,10 +1517,26 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	auto* libc = Common::File::IsFileExisting(libc_path) ? LoadProgram(libc_path) : nullptr;
 	RelocateAll();
 
+	bool keep_mode2 = false;
 	if (!game_patch.empty()) {
 		if (!GamePatch::Apply(game_patch, m_programs.empty() ? nullptr : m_programs.front(),
-		                      m_programs)) {
+		                      m_programs, keep_mode2)) {
 			EXIT("Failed to apply game cheat\n");
+		}
+	}
+	// Снимок после статических модов, до первого гостевого инициализатора.
+	{
+		std::string title, version;
+		SystemContentParamSfoGetString("TITLE_ID", &title);
+		SystemContentParamSfoGetString("APP_VER", &version);
+		const auto* main = m_programs.empty() ? nullptr : m_programs.front();
+		GamePatch::ConfigureScene(m_programs.empty() ? nullptr : m_programs.front());
+		// В фиксированном режиме сохраняем выбор Graphics и Cutscenes без временных подмен P3.
+		if (keep_mode2 && title == "PPSA26344" && version == "02.002.000") {
+			CutsceneProfile::Clear();
+			std::fprintf(stderr, "CUTSCENE_PROFILE disabled reason=keep_mode2\n");
+		} else {
+			CutsceneProfile::Init(title, version, main ? main->base_vaddr : 0, main ? main->mapped_size : 0);
 		}
 	}
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {
@@ -1369,6 +1568,7 @@ void RuntimeLinker::Clear() {
 	// EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 
 	Common::LockGuard lock(m_mutex);
+	CutsceneProfile::Clear();
 	GamePatch::Clear();
 
 	for (auto* p: m_programs) {

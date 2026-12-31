@@ -274,14 +274,16 @@ const std::filesystem::path& GetGameDir() {
 // priority (the recording and resolve threads spin). KYTY_GPU_THREAD_CPUS=<e>,<r>,<v>,<c> or off: the user's choice.
 void ConfigureGpuStageThread(GpuStageThread stage) {
 	static const std::array<int, 4> cpus = [] {
-		std::array<int, 4> result = Common::ChooseGpuStageCpus(Common::Thread::SystemLogicalCpus());
-		const char*        value  = std::getenv("KYTY_GPU_THREAD_CPUS");
-		if (value == nullptr) {
-			return result;
-		}
-		if (std::string_view(value) == "off") {
+		const char* value = std::getenv("KYTY_GPU_THREAD_CPUS");
+		// Default is off: pinning/reserving 4 physical cores regresses frame pacing on 8-core CPUs (9800X3D).
+		// Explicit KYTY_GPU_THREAD_CPUS=auto or <e>,<r>,<v>,<c> remains supported for diagnostics.
+		if (value == nullptr || value[0] == '\0' || std::string_view(value) == "off") {
 			return std::array<int, 4> {-1, -1, -1, -1};
 		}
+		if (std::string_view(value) == "auto") {
+			return Common::ChooseGpuStageCpus(Common::Thread::SystemLogicalCpus());
+		}
+		std::array<int, 4> result {-1, -1, -1, -1};
 		for (auto& cpu: result) {
 			char* end = nullptr;
 			cpu       = static_cast<int>(std::strtol(value, &end, 10));

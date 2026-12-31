@@ -66,6 +66,8 @@ inline constexpr const char* Names[] = {
     "KYTY_PERF_F16_CVT_PLAIN",
     "KYTY_PERF_SPIRV_OPT",
     "KYTY_PERF_SPIRV_STORE_OUTLINE",
+    "KYTY_PERF_VMM_L1_CACHE",
+    "KYTY_PERF_VMM_PAIR_NOATOMIC",
     "KYTY_PERF_WAVE32_NATIVE",
     "KYTY_PERF_WAVE64_FORCE_LANES",
     "KYTY_PERF_WAVE64_FORCE_PAIR",
@@ -90,6 +92,8 @@ inline constexpr const char* OutputOnlyNames[] = {
     "KYTY_DIAG_SKIP_CS_LIVE",
     "KYTY_DIAG_SKIP_UNSUPPORTED_CS",
     // The background compiles' reuse store (shaderPrecompile.cpp): the same SPIR-V, made earlier.
+    "KYTY_PERF_GFX_REUSE_RAM",
+    "KYTY_PERF_IR_DISK",
     "KYTY_PERF_SHADER_REUSE_MB",
     // Table-mode pipelines made in the background: the key a lookup asks for, not what a key makes.
     "KYTY_PERF_TABLE_ASYNC",

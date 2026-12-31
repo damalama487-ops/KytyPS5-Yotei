@@ -12,6 +12,11 @@
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
+namespace Libs::Graphics {
+[[nodiscard]] bool ScenePreloadActive();
+void               NotifyAprFileFirstRead(std::string_view basename);
+} // namespace Libs::Graphics
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -29,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <atomic>
@@ -1253,6 +1259,30 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 				             static_cast<unsigned long long>(command.file_offset),
 				             static_cast<unsigned long long>(command.size),
 				             static_cast<unsigned long long>(bytes_read), path_text.c_str());
+			}
+		}
+		// KYTY_PSO_SCENE_PRELOAD=1: notify ShaderPrecompiler on first read of each .xpps package (0 overhead when off).
+		if (Libs::Graphics::ScenePreloadActive()) {
+			const auto path_text = Common::PathToString(host_path);
+			if (path_text.size() > 5) {
+				const auto slash = path_text.find_last_of("/\\");
+				std::string base = slash == std::string::npos ? path_text : path_text.substr(slash + 1);
+				for (auto& ch: base) {
+					if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+				}
+				if (base.size() > 5 && base.compare(base.size() - 5, 5, ".xpps") == 0) {
+					base.resize(base.size() - 5);
+					static std::mutex                      s_preload_seen_mutex;
+					static std::unordered_set<std::string> s_preload_seen;
+					bool                                   is_first = false;
+					{
+						std::scoped_lock lock(s_preload_seen_mutex);
+						is_first = s_preload_seen.insert(base).second;
+					}
+					if (is_first) {
+						Libs::Graphics::NotifyAprFileFirstRead(base);
+					}
+				}
 			}
 		}
 	} else if (const auto* payload =

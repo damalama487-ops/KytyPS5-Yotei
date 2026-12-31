@@ -1,3 +1,4 @@
+// Modified 2026-12-20: M15 Block D GuestBackingStore / GuestAddressSpace diagnostics (GPL-2.0-only).
 // Internal memory address-space helpers included by memory.cpp.
 // Kept in the same translation unit because they depend on memory.cpp-local helpers.
 
@@ -82,24 +83,41 @@ public:
 	};
 
 	explicit GuestBackingStore(uint64_t size): m_size(size) {
+		m_section_id = s_next_section_id.fetch_add(1, std::memory_order_relaxed);
+		const bool diag = DiagM15MemEnabled();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		m_handle = CreateFileMappingA(
 		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_COMMIT,
 		    static_cast<DWORD>(m_size >> 32u), static_cast<DWORD>(m_size & 0xffffffffu), nullptr);
 		if (m_handle == nullptr) {
+			if (diag) {
+				m_diag.create_section_fail++;
+			}
 			LOGF_COLOR(Log::Color::Red,
 			           "\t direct-memory backing: CreateFileMapping failed: 0x%08" PRIx32 "\n",
 			           static_cast<uint32_t>(GetLastError()));
 			return;
 		}
+		if (diag) {
+			m_diag.create_section_ok++;
+		}
 		m_backing_base = static_cast<uint8_t*>(
 		    MapViewOfFile(m_handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, m_size));
 		if (m_backing_base == nullptr) {
+			if (diag) {
+				m_diag.base_alias_map_fail++;
+			}
 			LOGF_COLOR(Log::Color::Red,
 			           "\t direct-memory backing: writable alias failed: 0x%08" PRIx32 "\n",
 			           static_cast<uint32_t>(GetLastError()));
 			CloseHandle(m_handle);
 			m_handle = nullptr;
+		} else if (diag) {
+			m_diag.base_alias_map_ok++;
+			m_diag.base_alias_bytes = m_size;
+			m_base_alias_birth_ns   = DiagM15NowNs();
+			DiagM15LogVaRegion("base_alias", "map", reinterpret_cast<uint64_t>(m_backing_base),
+			                   m_size, 0, 0);
 		}
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #if defined(__APPLE__)
@@ -116,18 +134,30 @@ public:
 		m_fd = static_cast<int>(syscall(SYS_memfd_create, "KytyDirectMemory", 0));
 #endif
 		if (m_fd < 0) {
+			if (diag) {
+				m_diag.create_section_fail++;
+			}
 			LOGF_COLOR(Log::Color::Red, "\t direct-memory backing: shared fd creation failed: %d\n",
 			           errno);
 			return;
 		}
 		if (ftruncate(m_fd, static_cast<off_t>(m_size)) != 0) {
+			if (diag) {
+				m_diag.create_section_fail++;
+			}
 			LOGF_COLOR(Log::Color::Red, "\t direct-memory backing: ftruncate failed: %d\n", errno);
 			close(m_fd);
 			m_fd = -1;
 			return;
 		}
+		if (diag) {
+			m_diag.create_section_ok++;
+		}
 		auto* backing = mmap(nullptr, m_size, PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, 0);
 		if (backing == MAP_FAILED) {
+			if (diag) {
+				m_diag.base_alias_map_fail++;
+			}
 			LOGF_COLOR(Log::Color::Red, "\t direct-memory backing: writable alias failed: %d\n",
 			           errno);
 			close(m_fd);
@@ -135,16 +165,32 @@ public:
 			return;
 		}
 		m_backing_base = static_cast<uint8_t*>(backing);
+		if (diag) {
+			m_diag.base_alias_map_ok++;
+			m_diag.base_alias_bytes = m_size;
+			m_base_alias_birth_ns   = DiagM15NowNs();
+			DiagM15LogVaRegion("base_alias", "map", reinterpret_cast<uint64_t>(m_backing_base),
+			                   m_size, 0, 0);
+		}
 #endif
 	}
 
 	~GuestBackingStore() {
+		const bool diag = DiagM15MemEnabled();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		for (const auto& [_, entry]: m_maps) {
 			UnmapViewPreservePlaceholder(reinterpret_cast<void*>(entry.vaddr), entry.size);
 		}
 		m_maps.clear();
 		if (m_backing_base != nullptr) {
+			if (diag) {
+				const uint64_t now_ns = DiagM15NowNs();
+				m_diag.base_alias_unmap++;
+				DiagM15LogVaRegion("base_alias", "unmap",
+				                   reinterpret_cast<uint64_t>(m_backing_base), m_size, 0,
+				                   now_ns >= m_base_alias_birth_ns ? now_ns - m_base_alias_birth_ns
+				                                                   : 0);
+			}
 			UnmapViewOfFile(m_backing_base);
 		}
 		if (m_handle != nullptr) {
@@ -157,12 +203,23 @@ public:
 		}
 		m_maps.clear();
 		if (m_backing_base != nullptr) {
+			if (diag) {
+				const uint64_t now_ns = DiagM15NowNs();
+				m_diag.base_alias_unmap++;
+				DiagM15LogVaRegion("base_alias", "unmap",
+				                   reinterpret_cast<uint64_t>(m_backing_base), m_size, 0,
+				                   now_ns >= m_base_alias_birth_ns ? now_ns - m_base_alias_birth_ns
+				                                                   : 0);
+			}
 			munmap(m_backing_base, m_size);
 		}
 		if (m_fd >= 0) {
 			close(m_fd);
 		}
 #endif
+		if (diag) {
+			DumpDiagM15BackingSummary();
+		}
 	}
 
 	KYTY_CLASS_NO_COPY(GuestBackingStore);
@@ -325,6 +382,31 @@ public:
 		if (!IsAvailable()) {
 			return CompareResult::Unknown;
 		}
+		size_t start_idx = 0;
+#if !defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+		if (Common::CpuWave1::FastReadChecks()) {
+			bool all_cached = true;
+			for (size_t i = 0; i < count; ++i) {
+				const auto& span = spans[i];
+				*first_bad       = i;
+				if (span.expected == nullptr || span.size == 0 || UINT64_MAX - span.vaddr < span.size) {
+					return CompareResult::Unknown;
+				}
+				uint64_t offset = 0;
+				if (!TryCachedOffset(span.vaddr, span.size, &offset)) {
+					start_idx  = i;
+					all_cached = false;
+					break;
+				}
+				if (std::memcmp(m_backing_base + offset, span.expected, static_cast<size_t>(span.size)) != 0) {
+					return CompareResult::Different;
+				}
+			}
+			if (all_cached) {
+				return CompareResult::Equal;
+			}
+		}
+#endif
 		std::shared_lock lock(m_mutex, std::try_to_lock);
 		if (!lock.owns_lock()) {
 			KYTY_PROFILER_BLOCK("AddressSpace::LockWait");
@@ -332,7 +414,7 @@ public:
 		}
 		MapEntry mapping {}; // the mapping the previous span lay in (neighbouring spans nearly always share it)
 		bool     have_mapping = false;
-		for (size_t i = 0; i < count; ++i) {
+		for (size_t i = start_idx; i < count; ++i) {
 			const auto& span = spans[i];
 			*first_bad       = i;
 			if (span.expected == nullptr || span.size == 0 || UINT64_MAX - span.vaddr < span.size) {
@@ -361,7 +443,7 @@ public:
 	}
 
 	template <typename Gap>
-	bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size, Gap&& gap) {
+	bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size, Gap&& gap, PageCopy* op=nullptr) {
 		if (!IsAvailable() || data == nullptr || size == 0 || UINT64_MAX - vaddr < size) {
 			return false;
 		}
@@ -372,6 +454,28 @@ public:
 			g_test_backing_read(vaddr, size);
 		}
 #endif
+		if (op && op->fill && ((vaddr | size) & 4095u)==0 && size <= (8u<<20)) {
+			op->visited=true;
+			const uint8_t* pages[2048];
+			uint64_t cursor=vaddr;
+			bool valid=true;
+			ForEachSparseRange(m_maps,vaddr,size,
+			    [&](const auto& entry,uint64_t start,uint64_t bytes) {
+				    if (!valid || start!=cursor || !bytes || (bytes & 4095u) || bytes>size-(cursor-vaddr)) {
+					    valid=false;
+					    return;
+				    }
+				    const auto offset=entry.backing_offset+(start-entry.vaddr);
+				    if (offset<entry.backing_offset || !RangeOk(offset,bytes)) { valid=false;return; }
+				    for(uint64_t i=0;i<bytes;i+=4096)
+					    pages[(start-vaddr+i)/4096]=m_backing_base+offset+i;
+				    cursor+=bytes;
+			    }, [&](uint64_t,uint64_t){valid=false;});
+			if (valid && cursor==vaddr+size && op->fill(op->ctx,pages,static_cast<uint8_t*>(data))) {
+				op->done=true;
+				return true;
+			}
+		}
 		CopySparseRange(m_maps, vaddr, data, size,
 		                [this](const auto& entry, uint64_t start) {
 			                return m_backing_base + (entry.backing_offset + start - entry.vaddr);
@@ -402,6 +506,9 @@ public:
 			std::lock_guard lock(m_mutex);
 			EXIT_IF(!m_maps.emplace(vaddr, MapEntry {vaddr, size, backing_offset, mode}).second);
 			m_maps_generation++;
+			if (DiagM15MemEnabled()) {
+				DiagOnViewMappedUnlocked(vaddr, size, backing_offset);
+			}
 		}
 		SetFailure(failure_reason, FailureReason::None);
 		return true;
@@ -409,11 +516,17 @@ public:
 		std::lock_guard lock(m_mutex);
 		void* mapped = MapView(vaddr, size, backing_offset, mode, failure_reason);
 		if (mapped == nullptr || reinterpret_cast<uint64_t>(mapped) != vaddr) {
+			if (DiagM15MemEnabled()) {
+				m_diag.view_map_fail++;
+			}
 			return false;
 		}
 		RemoveMappingsUnlocked(vaddr, size);
 		EXIT_IF(!m_maps.emplace(vaddr, MapEntry {vaddr, size, backing_offset, mode}).second);
 		m_maps_generation++;
+		if (DiagM15MemEnabled()) {
+			DiagOnViewMappedUnlocked(vaddr, size, backing_offset);
+		}
 		SetFailure(failure_reason, FailureReason::None);
 		return true;
 #endif
@@ -450,6 +563,10 @@ public:
 		for (const auto& entry: targets) {
 			bool part_placeholder_preserved = false;
 			if (!UnmapOne(entry.vaddr, entry.size, &part_placeholder_preserved)) {
+				if (DiagM15MemEnabled()) {
+					std::lock_guard lock(m_mutex);
+					m_diag.rollbacks++;
+				}
 				for (auto it = removed.rbegin(); it != removed.rend(); ++it) {
 					EXIT_IF(!MapFixed(it->vaddr, it->size, it->backing_offset, it->mode));
 				}
@@ -466,11 +583,23 @@ public:
 		// Each unmapped file view becomes a separate Windows placeholder. The address-space owner
 		// records this contiguous guest span as one free range, so normalize fragmented backing
 		// views into one placeholder before publishing it there.
-		if (removed.size() > 1 && !CoalescePlaceholders(vaddr, size)) {
-			for (auto it = removed.rbegin(); it != removed.rend(); ++it) {
-				EXIT_IF(!MapFixed(it->vaddr, it->size, it->backing_offset, it->mode));
+		if (removed.size() > 1) {
+			const bool coalesced = CoalescePlaceholders(vaddr, size);
+			if (DiagM15MemEnabled()) {
+				std::lock_guard lock(m_mutex);
+				if (coalesced) {
+					m_diag.coalesce_ok++;
+				} else {
+					m_diag.coalesce_fail++;
+					m_diag.rollbacks++;
+				}
 			}
-			return false;
+			if (!coalesced) {
+				for (auto it = removed.rbegin(); it != removed.rend(); ++it) {
+					EXIT_IF(!MapFixed(it->vaddr, it->size, it->backing_offset, it->mode));
+				}
+				return false;
+			}
 		}
 #endif
 
@@ -523,7 +652,15 @@ public:
 				std::lock_guard lock(m_mutex);
 				m_maps.emplace(old.vaddr, old);
 				m_maps_generation++;
+				if (DiagM15MemEnabled()) {
+					m_diag.view_unmap_fail++;
+					m_diag.rollbacks++;
+				}
 				return false;
+			}
+			if (DiagM15MemEnabled()) {
+				std::lock_guard lock(m_mutex);
+				DiagOnViewUnmappedUnlocked(old.vaddr, old.size, old.backing_offset);
 			}
 			if (placeholder_preserved != nullptr) {
 				*placeholder_preserved = true;
@@ -532,11 +669,24 @@ public:
 		}
 
 		if (UnmapViewPreservePlaceholder(reinterpret_cast<void*>(old.vaddr), old.size)) {
+			if (DiagM15MemEnabled()) {
+				std::lock_guard lock(m_mutex);
+				DiagOnViewUnmappedUnlocked(old.vaddr, old.size, old.backing_offset);
+				m_diag.split_remaps++;
+			}
 			bool ok = true;
 			if (left_size != 0 && left_size != old.size) {
+				if (DiagM15MemEnabled()) {
+					std::lock_guard lock(m_mutex);
+					m_diag.split_placeholders++;
+				}
 				ok = SplitPlaceholder(old.vaddr, left_size) && ok;
 			}
 			if (right_size != 0) {
+				if (DiagM15MemEnabled()) {
+					std::lock_guard lock(m_mutex);
+					m_diag.split_placeholders++;
+				}
 				ok = SplitPlaceholder(vaddr, size) && ok;
 			}
 			if (left_size != 0) {
@@ -554,6 +704,10 @@ public:
 				return true;
 			}
 
+			if (DiagM15MemEnabled()) {
+				std::lock_guard lock(m_mutex);
+				m_diag.rollbacks++;
+			}
 			if (left_size != 0 && Contains(old.vaddr, left_size)) {
 				EXIT_IF(!UnmapOne(old.vaddr, left_size));
 			}
@@ -568,6 +722,10 @@ public:
 		std::lock_guard lock(m_mutex);
 		m_maps.emplace(old.vaddr, old);
 		m_maps_generation++;
+		if (DiagM15MemEnabled()) {
+			m_diag.view_unmap_fail++;
+			m_diag.rollbacks++;
+		}
 		return false;
 #else
 		// Replace only the requested range so concurrent accesses and GPU watch
@@ -779,6 +937,10 @@ private:
 		    MapViewOfFile3(m_handle, GetCurrentProcess(), reinterpret_cast<void*>(vaddr),
 		                   backing_offset, size, MEM_REPLACE_PLACEHOLDER, map_protect, nullptr, 0);
 		if (ptr == nullptr || reinterpret_cast<uint64_t>(ptr) != vaddr) {
+			if (DiagM15MemEnabled()) {
+				std::lock_guard lock(m_mutex);
+				m_diag.view_map_fail++;
+			}
 			if (ptr != nullptr) {
 				UnmapViewOfFile2(GetCurrentProcess(), ptr, MEM_PRESERVE_PLACEHOLDER);
 			}
@@ -787,6 +949,10 @@ private:
 		}
 
 		if (mode == VirtualMemory::Mode::NoAccess && !ApplyProtection(ptr, size, mode)) {
+			if (DiagM15MemEnabled()) {
+				std::lock_guard lock(m_mutex);
+				m_diag.view_map_fail++;
+			}
 			UnmapViewOfFile2(GetCurrentProcess(), ptr, MEM_PRESERVE_PLACEHOLDER);
 			SetFailure(failure_reason, FailureReason::ProtectFailed);
 			return nullptr;
@@ -843,12 +1009,99 @@ private:
 	int m_fd = -1;
 #endif
 
-	uint8_t*                     m_backing_base = nullptr;
-	uint64_t                     m_size         = 0;
-	std::shared_mutex            m_mutex;
-	std::map<uint64_t, MapEntry> m_maps;
+	struct DiagM15BackingStats {
+		uint64_t create_section_ok  = 0;
+		uint64_t create_section_fail = 0;
+		uint64_t base_alias_map_ok  = 0;
+		uint64_t base_alias_map_fail = 0;
+		uint64_t base_alias_unmap   = 0;
+		uint64_t base_alias_bytes   = 0;
+		uint64_t view_map_ok        = 0;
+		uint64_t view_map_fail      = 0;
+		uint64_t view_unmap_ok      = 0;
+		uint64_t view_unmap_fail    = 0;
+		uint64_t live_views         = 0;
+		uint64_t peak_views         = 0;
+		uint64_t live_view_bytes    = 0;
+		uint64_t peak_view_bytes    = 0;
+		uint64_t split_placeholders = 0;
+		uint64_t split_remaps       = 0;
+		uint64_t coalesce_ok        = 0;
+		uint64_t coalesce_fail      = 0;
+		uint64_t rollbacks          = 0;
+		uint64_t peak_m_maps        = 0;
+	};
+
+	struct DiagViewBirth {
+		uint64_t birth_ns       = 0;
+		uint64_t size           = 0;
+		uint64_t backing_offset = 0;
+	};
+
+	void DiagOnViewMappedUnlocked(uint64_t vaddr, uint64_t size, uint64_t backing_offset) {
+		m_diag.view_map_ok++;
+		m_diag.live_views++;
+		if (m_diag.live_views > m_diag.peak_views) {
+			m_diag.peak_views = m_diag.live_views;
+		}
+		m_diag.live_view_bytes += size;
+		if (m_diag.live_view_bytes > m_diag.peak_view_bytes) {
+			m_diag.peak_view_bytes = m_diag.live_view_bytes;
+		}
+		if (m_maps.size() > m_diag.peak_m_maps) {
+			m_diag.peak_m_maps = m_maps.size();
+		}
+		m_diag_view_births[vaddr] = DiagViewBirth {DiagM15NowNs(), size, backing_offset};
+		DiagM15LogVaRegion("guest_view", "map", vaddr, size, backing_offset, 0);
+	}
+
+	void DiagOnViewUnmappedUnlocked(uint64_t vaddr, uint64_t size, uint64_t backing_offset) {
+		m_diag.view_unmap_ok++;
+		if (m_diag.live_views > 0) {
+			m_diag.live_views--;
+		}
+		m_diag.live_view_bytes = (m_diag.live_view_bytes >= size ? m_diag.live_view_bytes - size : 0);
+		uint64_t life_ns = 0;
+		auto     bit     = m_diag_view_births.find(vaddr);
+		if (bit != m_diag_view_births.end()) {
+			const uint64_t now_ns = DiagM15NowNs();
+			life_ns               = (now_ns >= bit->second.birth_ns ? now_ns - bit->second.birth_ns : 0);
+			m_diag_view_births.erase(bit);
+		}
+		DiagM15LogVaRegion("guest_view", "unmap", vaddr, size, backing_offset, life_ns);
+	}
+
+	void DumpDiagM15BackingSummary() const {
+		std::fprintf(
+		    stderr,
+		    "DIAG_M15_BACKING section=%" PRIu64 " gen=%" PRIu64 " sec_ok=%" PRIu64
+		    " sec_fail=%" PRIu64 " alias_ok=%" PRIu64 " alias_fail=%" PRIu64
+		    " alias_unmap=%" PRIu64 " alias_bytes=%" PRIu64 " view_map_ok=%" PRIu64
+		    " view_map_fail=%" PRIu64 " view_unmap_ok=%" PRIu64 " view_unmap_fail=%" PRIu64
+		    " live_views=%" PRIu64 " peak_views=%" PRIu64 " live_bytes=%" PRIu64
+		    " peak_bytes=%" PRIu64 " split_ph=%" PRIu64 " split_remap=%" PRIu64
+		    " coalesce_ok=%" PRIu64 " coalesce_fail=%" PRIu64 " rollbacks=%" PRIu64
+		    " peak_m_maps=%" PRIu64 "\n",
+		    m_section_id, m_maps_generation.load(std::memory_order_relaxed),
+		    m_diag.create_section_ok, m_diag.create_section_fail, m_diag.base_alias_map_ok,
+		    m_diag.base_alias_map_fail, m_diag.base_alias_unmap, m_diag.base_alias_bytes,
+		    m_diag.view_map_ok, m_diag.view_map_fail, m_diag.view_unmap_ok, m_diag.view_unmap_fail,
+		    m_diag.live_views, m_diag.peak_views, m_diag.live_view_bytes, m_diag.peak_view_bytes,
+		    m_diag.split_placeholders, m_diag.split_remaps, m_diag.coalesce_ok,
+		    m_diag.coalesce_fail, m_diag.rollbacks, m_diag.peak_m_maps);
+	}
+
+	static inline std::atomic<uint64_t> s_next_section_id {1};
+	uint64_t                            m_section_id          = 0;
+	uint64_t                            m_base_alias_birth_ns = 0;
+	DiagM15BackingStats                 m_diag {};
+	std::map<uint64_t, DiagViewBirth>   m_diag_view_births;
+	uint8_t*                            m_backing_base = nullptr;
+	uint64_t                            m_size         = 0;
+	std::shared_mutex                   m_mutex;
+	std::map<uint64_t, MapEntry>        m_maps;
 	// Moves at every m_maps change (under the exclusive lock; read by the backing slots).
-	std::atomic<uint64_t>        m_maps_generation {1};
+	std::atomic<uint64_t>               m_maps_generation {1};
 };
 
 class GuestAddressSpace {
@@ -874,6 +1127,15 @@ public:
 	}
 
 	~GuestAddressSpace() {
+		if (DiagM15MemEnabled()) {
+			std::fprintf(
+			    stderr,
+			    "DIAG_M15_ADDRSPACE map_backing=%" PRIu64 " unmap_backing=%" PRIu64
+			    " live_placeholders=%zu peak_placeholders=%" PRIu64 " live_mapped=%zu"
+			    " peak_mapped=%" PRIu64 "\n",
+			    m_diag_map_backing_calls, m_diag_unmap_backing_calls, m_free.size(),
+			    m_diag_peak_placeholders, m_mapped.size(), m_diag_peak_mapped);
+		}
 		delete m_backing;
 		m_backing = nullptr;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -959,7 +1221,7 @@ public:
 	}
 
 	template <bool copy_private>
-	bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size) {
+	bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size, PageCopy* op=nullptr) {
 		if (data == nullptr || !Owns(vaddr, size)) {
 			return false;
 		}
@@ -985,7 +1247,7 @@ public:
 			    } else {
 				    zero(start, destination, bytes);
 			    }
-		    });
+		    }, op);
 		return copied;
 	}
 
@@ -1048,6 +1310,15 @@ public:
 			if (!replacing) {
 				EXIT_IF(!AddMappedUnlocked(vaddr, size, MappingType::Backing));
 			}
+			if (DiagM15MemEnabled()) {
+				m_diag_map_backing_calls++;
+				if (m_free.size() > m_diag_peak_placeholders) {
+					m_diag_peak_placeholders = m_free.size();
+				}
+				if (m_mapped.size() > m_diag_peak_mapped) {
+					m_diag_peak_mapped = m_mapped.size();
+				}
+			}
 			return true;
 		}
 		if (!replacing) {
@@ -1071,6 +1342,12 @@ public:
 		}
 		EXIT_IF(!RemoveMappedUnlocked(vaddr, size, MappingType::Backing));
 		AddFreeUnlocked(vaddr, size);
+		if (DiagM15MemEnabled()) {
+			m_diag_unmap_backing_calls++;
+			if (m_free.size() > m_diag_peak_placeholders) {
+				m_diag_peak_placeholders = m_free.size();
+			}
+		}
 		return true;
 	}
 
@@ -1642,4 +1919,8 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>> m_owned;
 	uint64_t                                   m_granularity = 0x10000;
 	GuestBackingStore*                         m_backing     = nullptr;
+	uint64_t                                   m_diag_map_backing_calls   = 0;
+	uint64_t                                   m_diag_unmap_backing_calls = 0;
+	uint64_t                                   m_diag_peak_placeholders   = 0;
+	uint64_t                                   m_diag_peak_mapped         = 0;
 };
