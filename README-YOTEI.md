@@ -1,10 +1,16 @@
-# KytyPS5 Yōtei v0.5.0
+# KytyPS5 Yōtei v0.5.1
 
-[Windows downloads](https://github.com/damalama487-ops/KytyPS5-Yotei/releases/tag/v0.5.0) · [Player guide](README-YOTEI.md) · [Changes and benchmark details](docs/RELEASE-v0.5.0.md) · [Changelog](CHANGELOG.md)
+[Windows downloads](https://github.com/damalama487-ops/KytyPS5-Yotei/releases/tag/v0.5.1) · [Player guide](README-YOTEI.md) · [Changes and benchmark details](docs/RELEASE-v0.5.1.md) · [Changelog](CHANGELOG.md)
 
 This fork focuses on **Ghost of Yōtei 02.002.000 (PPSA26344)**. Choose AVX2 for most supported PCs or znver5 for AMD Zen 5. Both packages include the English launcher. Supply your own game files.
 
-### Performance since v0.2.1
+### New profile defaults in v0.5.1
+
+New profiles use lighter cloth contact, a one-eighth particle limit and fewer surface particles. They spread out lighting updates, keep gameplay terrain detail in movies and simplify clothing on distant characters. Direct 1440p output starts enabled when the display setting allows it. Existing profiles keep their saved choices.
+
+**Opening cutscene** · Two control runs on a separate diagnostic build reached 25.99 and 27.34 FPS over the first 82 seconds (26.67 FPS mean). These runs used simpler cloth contact and original distant NPC cloth. The final v0.5.1 packages were not benchmarked. [Setup and both measurement windows](docs/RELEASE-v0.5.1.md)
+
+### Historical comparison of v0.5.0 and v0.2.1
 
 | Scene | 0.2.1 FPS | 0.5.0 AVX2 FPS | Change | 0.5.0 Zen 5 FPS | Change |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -27,16 +33,16 @@ Camera cuts, new effects and scene changes can still cause long pauses. Performa
 ## Practical settings
 
 - **Graphics & Profiles** lets you trade shadow distance and scene detail for frame time. Try the default queue profile first.
-- **Cutscenes** controls detail and effects during cinematics. Keep Performance Mode 2 retains the gameplay detail policy. Lighter cloth in cutscenes is a separate choice.
+- **Cutscenes** controls detail and effects during cinematics. Keep Performance Mode 2 retains the gameplay detail policy. New profiles enable lighter cloth contact in cutscenes.
 - **Cloth and hair** and **Fabric properties** affect animation and physics. Changing drag or gravity changes the look of the simulation.
-- **Particles** controls how dense surface effects can get. The benchmark capped particle counts and skipped selected emitters. These changes can be visible in smoke, sparks and other effects.
+- **Particles** controls how dense surface effects can get. New profiles cap particle counts and skip selected emitters. These changes can be visible in smoke, sparks and other effects.
 - **Debug** is for short problem captures. Leave the five detailed switches off for normal play. F2 displays performance. The log still records basic frame statistics and video memory alerts.
 - **Controls** retains remapping and controller settings from v0.2.1.
 - **Upscaling** uses FSR 3 when DLSS is unavailable. For optional DLSS Super Resolution, point the launcher to a trusted runtime folder containing `nvngx_dlss.dll`. Frame generation requires compatible hardware and the additional Streamline runtime. Keep it off when comparing rendering speed.
 
 ## Building the Windows release
 
-Start from the [v0.5.0 source](https://github.com/damalama487-ops/KytyPS5-Yotei/tree/v0.5.0) with the dependencies described in the [upstream build notes](https://github.com/damalama487-ops/KytyPS5-Yotei/blob/v0.5.0/README.md). Dependency directories may need to be populated separately if you use a source archive. The release was built with the Visual Studio 2022 x64 toolchain, clang-cl, Ninja, CMake and Qt 6.7.2.
+Start from the [v0.5.1 source](https://github.com/damalama487-ops/KytyPS5-Yotei/tree/v0.5.1) with the dependencies described in the [upstream build notes](https://github.com/damalama487-ops/KytyPS5-Yotei/blob/v0.5.1/README.md). Dependency directories may need to be populated separately if you use a source archive. The release was built with the Visual Studio 2022 x64 toolchain, clang-cl, Ninja, CMake and Qt 6.7.2.
 
 | Setting | Release value |
 | --- | --- |
