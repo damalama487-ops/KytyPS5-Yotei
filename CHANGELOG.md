@@ -2,6 +2,12 @@
 
 All notable changes in this fork relative to `Erlou93/KytyPS5-Erlou` (`v0.1.6`).
 
+## [v0.5.1] — 2026-12-31
+
+- Enabled lighter cloth contact, reduced surface particles, a one-eighth particle limit, staggered lighting updates, gameplay terrain detail in cutscenes and automatic direct 1440p output for new profiles. Distant NPC cloth simplification stays enabled.
+- Preserved existing profile choices and added launcher checks for saved settings and switching output resolution.
+- [Settings and opening cutscene results from two diagnostic control runs](docs/RELEASE-v0.5.1.md).
+
 ## [v0.5.0] — 2026-12-31
 
 - English launcher with effect descriptions, separate gameplay and cinematic controls, profile migration and opt-in Debug logging.
