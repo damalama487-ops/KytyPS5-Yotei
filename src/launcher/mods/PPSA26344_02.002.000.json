@@ -26,7 +26,7 @@
     {
       "key": "yotei_perf_pack",
       "surface": "mods",
-      "name": "Yotei performance & anti-hitch pack v0.5.0",
+      "name": "Yotei performance & anti-hitch pack v0.5.1",
       "replaces": [
         "Yotei performance & anti-hitch pack (v0.2.0)",
         "Yotei performance & anti-hitch pack (v0.2.1)",
@@ -1240,7 +1240,8 @@
       "title": "Skip heavy surface emitters (9 hashes)",
       "gain": "-15.46 ms NewGameCutscene, -35.21 ms ManualB gameplay",
       "description": "Skips all 9 Wave64-Pair surface Particle Emit permutations (b578/75cf in intro, a218/1d1b 35.2 ms in ManualB, plus 5 207k-254k SPIR-V siblings). Fire/smoke stay; union-merged.",
-      "default": false,
+      "default": true,
+      "new_profile_only": true,
       "env": {
         "KYTY_DIAG_SKIP_CS_HASHES": "b5783df99a323e43,75cf672acfbe7444,a2188b457ca2bb00,1d1b6de62e16a046,3402c3cea968b158,c1989e057150728f,66d0192953156863,c249c7687ba0ffba,32550923a1864a8d"
       }
@@ -1259,7 +1260,8 @@
       "title": "Keep gameplay terrain mode",
       "gain": "not measured on R5 + all4 (low expected impact)",
       "description": "Routes TerrainCloseupMode (param 0x120) to its gameplay branch during active cutscenes.",
-      "default": false,
+      "default": true,
+      "new_profile_only": true,
       "memory": [
         {
           "offset": "0x0169c16c",
@@ -1318,7 +1320,8 @@
       "title": "Use 1440p output",
       "gain": "-55.6% output pixels vs 4K",
       "description": "Avoids processing a 4K image on displays set to 1440p or below. This choice pauses at higher output resolutions.",
-      "default": false,
+      "default": true,
+      "new_profile_only": true,
       "memory": [
         {
           "offset": "0x00ede5e7",
@@ -1445,7 +1448,8 @@
       "surface": "experimental",
       "subtab": "cutscenes",
       "control_id": "cut_economy",
-      "default": false,
+      "default": true,
+      "new_profile_only": true,
       "memory": [
         {
           "offset": "0x00ee6239",
@@ -1524,7 +1528,8 @@
       "surface": "experimental",
       "subtab": "cloth",
       "control_id": "cloth_cut_lite",
-      "default": false,
+      "default": true,
+      "new_profile_only": true,
       "env": {
         "KYTY_CLOTH_CUT_LITE": "1"
       },
@@ -1806,7 +1811,8 @@
       "surface": "experimental",
       "subtab": "particles",
       "control_id": "particle_limit",
-      "default": false,
+      "default": true,
+      "new_profile_only": true,
       "env": {
         "KYTY_PARTICLE_LIMIT_DIV": "8"
       }
