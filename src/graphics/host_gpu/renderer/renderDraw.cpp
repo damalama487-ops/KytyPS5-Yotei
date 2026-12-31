@@ -1,5 +1,7 @@
+#include "common/vramAnomalyLog.h"
 #include "graphics/host_gpu/renderer/memoryAudit.h"
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
+#include "common/r3Diagnostics.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/gpuTimer.h"
 #include "graphics/host_gpu/renderer/scaleChainTrace.h"
@@ -10,6 +12,9 @@
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/computeOptFlags.h"
+#include "common/cpuWave1Flags.h"
+#include "common/cutsceneVisualFlags.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/envDefaults.h"
@@ -25,6 +30,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/workaroundHits.h"
+#include "common/zmPack1Flags.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -930,6 +936,95 @@ static void Note(const RenderState& state, uint64_t ns, uint64_t barriers) {
 }
 } // namespace TargetRepeat
 
+namespace {
+uint32_t TargetAcquireFastMode() noexcept {
+	static const uint32_t mode = [] {
+		const char* env = std::getenv("KYTY_PERF_TARGET_ACQUIRE_FAST");
+		const uint32_t m = (env == nullptr || env[0] == '\0' || env[0] == '0') ? 0u
+		                   : (env[0] == '2' ? 2u : 1u);
+		if (m != 0u) std::fprintf(stderr, "PERF_TARGET_ACQUIRE_FAST mode=%u\n", m);
+		return m;
+	}();
+	return mode;
+}
+
+struct TargetAcquireFastStats {
+	uint64_t tm_hits = 0, tm_replay_skip = 0, tm_dcc_skip = 0, tm_stencil_hits = 0, tm_oracle_bad = 0;
+	uint64_t acq_attempts = 0, acq_hits = 0, acq_alias_serial_hits = 0, acq_subres_hits = 0, acq_oracle_bad = 0;
+	std::array<uint64_t, 10> acq_miss {};        // buf,frame,gc,reg,meta,shape,depth_clr,depth_cmp,color_cmp,verify
+	std::array<uint64_t, 9>  acq_verify_fail {}; // ok,alias,subres,bound,dirty,lru,readback,stencil,other
+	std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+	void MaybeReport() {
+		const auto now = std::chrono::steady_clock::now();
+		if (now - window < std::chrono::seconds(5)) return;
+		std::fprintf(stderr,
+		             "PERF target_acquire_fast tm_hits=%llu tm_replay_skip=%llu tm_dcc_skip=%llu tm_stencil_hits=%llu "
+		             "tm_oracle_bad=%llu acq_attempts=%llu acq_hits=%llu acq_alias_serial_hits=%llu acq_subres_hits=%llu "
+		             "acq_oracle_bad=%llu acq_miss[buf|frm|gc|reg|meta|shp|dclr|dcmp|ccmp|ver]=%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu "
+		             "acq_vfail[alias|subres|bound|dirty|lru|rb|st|oth]=%llu|%llu|%llu|%llu|%llu|%llu|%llu|%llu\n",
+		             static_cast<unsigned long long>(tm_hits), static_cast<unsigned long long>(tm_replay_skip),
+		             static_cast<unsigned long long>(tm_dcc_skip), static_cast<unsigned long long>(tm_stencil_hits),
+		             static_cast<unsigned long long>(tm_oracle_bad), static_cast<unsigned long long>(acq_attempts),
+		             static_cast<unsigned long long>(acq_hits), static_cast<unsigned long long>(acq_alias_serial_hits),
+		             static_cast<unsigned long long>(acq_subres_hits), static_cast<unsigned long long>(acq_oracle_bad),
+		             static_cast<unsigned long long>(acq_miss[0]), static_cast<unsigned long long>(acq_miss[1]),
+		             static_cast<unsigned long long>(acq_miss[2]), static_cast<unsigned long long>(acq_miss[3]),
+		             static_cast<unsigned long long>(acq_miss[4]), static_cast<unsigned long long>(acq_miss[5]),
+		             static_cast<unsigned long long>(acq_miss[6]), static_cast<unsigned long long>(acq_miss[7]),
+		             static_cast<unsigned long long>(acq_miss[8]), static_cast<unsigned long long>(acq_miss[9]),
+		             static_cast<unsigned long long>(acq_verify_fail[1]), static_cast<unsigned long long>(acq_verify_fail[2]),
+		             static_cast<unsigned long long>(acq_verify_fail[3]), static_cast<unsigned long long>(acq_verify_fail[4]),
+		             static_cast<unsigned long long>(acq_verify_fail[5]), static_cast<unsigned long long>(acq_verify_fail[6]),
+		             static_cast<unsigned long long>(acq_verify_fail[7]), static_cast<unsigned long long>(acq_verify_fail[8]));
+		tm_hits = tm_replay_skip = tm_dcc_skip = tm_stencil_hits = tm_oracle_bad = 0;
+		acq_attempts = acq_hits = acq_alias_serial_hits = acq_subres_hits = acq_oracle_bad = 0;
+		acq_miss.fill(0);
+		acq_verify_fail.fill(0);
+		window = now;
+	}
+};
+TargetAcquireFastStats g_ta_stats;
+
+struct TargetAcquireMemo {
+	struct ColorEntry {
+		ImageId               image_id {};
+		uint32_t              target_slot = 0;
+		uint32_t              samples     = 0;
+		vk::Extent2D          extent {};
+		ImageViewInfo         view_info {};
+		ImageSubresourceRange range {};
+		uint64_t              page_epoch  = 0;
+	};
+	struct DepthEntry {
+		ImageId               image_id {};
+		uint32_t              samples     = 0;
+		GuestRange            data {};
+		vk::Extent3D          extent {};
+		uint32_t              layers      = 0;
+		GuestRange            stencil {};
+		ImageMetadataInfo     metadata {};
+		ImageViewInfo         view_info {};
+		vk::ImageLayout       base_layout = vk::ImageLayout::eUndefined;
+		ImageId               stencil_id {};
+		ImageSubresourceRange range {};
+		bool                  had_clear   = false;
+		bool                  was_bound   = false;
+	};
+	bool                                                   valid              = false;
+	vk::CommandBuffer                                      buffer_handle {};
+	uint32_t                                               frame              = 0;
+	uint64_t                                               gc_tick            = 0;
+	uint64_t                                               registry_epoch     = 0;
+	uint64_t                                               meta_epoch         = 0;
+	uint64_t                                               content_serial     = 0;
+	uint32_t                                               color_count        = 0;
+	std::array<ColorEntry, RENDER_COLOR_ATTACHMENTS_MAX>   colors {};
+	DepthEntry                                             depth {};
+	RenderState                                            state {};
+};
+TargetAcquireMemo g_target_acquire_memo;
+} // namespace
+
 RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
                                                  uint32_t color_count, RenderDepthInfo& depth,
                                                  vk::ImageAspectFlags& feedback_aspects,
@@ -938,7 +1033,139 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	KYTY_PROFILER_BLOCK("Draw::AcquireRenderTargets");
 	EXIT_IF(colors == nullptr || color_count > RENDER_COLOR_ATTACHMENTS_MAX);
 	feedback_aspects = {};
-	auto&       cache = m_context.GetTextureCache();
+	auto&          cache          = m_context.GetTextureCache();
+	const bool     repeat_fast_on = Common::ZmPack1::TargetFast();
+	const uint32_t ta_mode        = repeat_fast_on ? TargetAcquireFastMode() : 0u;
+	const auto     cur_buffer     = buffer.Handle();
+	const auto     cur_frame      = DebugPresentCount().load(std::memory_order_relaxed);
+	const auto     cur_gc_tick    = cache.GcTick();
+	const auto     cur_reg_epoch  = DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire);
+	const auto     cur_meta_epoch = cache.MetaEpoch();
+	struct ImgStateSnap {
+		VulkanImageState state {};
+		size_t           sub_size = 0;
+		bool             valid    = false;
+	};
+	bool                                                   oracle_fast_hit        = false;
+	RenderState                                            oracle_fast_state {};
+	uint64_t                                               oracle_prev_barriers   = 0;
+	bool                                                   oracle_was_rendering   = false;
+	uint64_t                                               oracle_prev_layout_ep  = 0;
+	std::array<ImgStateSnap, RENDER_COLOR_ATTACHMENTS_MAX> oracle_color_snaps {};
+	ImgStateSnap                                           oracle_depth_snap {};
+	if (repeat_fast_on && g_target_acquire_memo.valid) {
+		if (ta_mode == 2u) g_ta_stats.acq_attempts++;
+		int miss_idx = -1;
+		if (g_target_acquire_memo.buffer_handle != cur_buffer) miss_idx = 0;
+		else if (g_target_acquire_memo.frame != cur_frame) miss_idx = 1;
+		else if (g_target_acquire_memo.gc_tick != cur_gc_tick) miss_idx = 2;
+		else if (g_target_acquire_memo.registry_epoch != cur_reg_epoch) miss_idx = 3;
+		else if (g_target_acquire_memo.meta_epoch != cur_meta_epoch) miss_idx = 4;
+		else if (g_target_acquire_memo.color_count != color_count || g_target_acquire_memo.depth.image_id != depth.image_id) miss_idx = 5;
+		if (miss_idx < 0) {
+			bool match = true;
+			std::array<TextureCache::RepeatColorCheck, RENDER_COLOR_ATTACHMENTS_MAX> color_checks {};
+			for (uint32_t i = 0; i < color_count; i++) {
+				const auto& t = colors[i];
+				const auto& m = g_target_acquire_memo.colors[i];
+				if (t.image_id != m.image_id || t.target_slot != m.target_slot ||
+				    t.desc.type != TextureCache::BindingType::RenderTarget || t.desc.info.samples != m.samples ||
+				    t.Extent() != m.extent || !(t.desc.view_info == m.view_info)) {
+					match    = false;
+					miss_idx = 8;
+					break;
+				}
+				color_checks[i] = {t.image_id, m.samples, g_target_acquire_memo.state.color_attachments[t.target_slot].image_layout,
+				                   m.range, m.page_epoch};
+			}
+			TextureCache::RepeatDepthCheck        depth_check {};
+			const TextureCache::RepeatDepthCheck* depth_ptr = nullptr;
+			if (match && depth.image_id) {
+				const auto& m = g_target_acquire_memo.depth;
+				if (depth.depth_clear_enable || depth.stencil_clear_enable || m.had_clear || m.was_bound) {
+					match    = false;
+					miss_idx = 6;
+				} else if (depth.desc.type != TextureCache::BindingType::DepthTarget || depth.desc.info.samples != m.samples ||
+				           !(depth.desc.info.data == m.data) || depth.desc.info.extent != m.extent ||
+				           depth.desc.info.resources.layers != m.layers || !(depth.desc.info.stencil == m.stencil) ||
+				           !(depth.desc.info.metadata == m.metadata) || !(depth.desc.view_info == m.view_info) ||
+				           depth_attachment_layout(depth) != m.base_layout) {
+					match    = false;
+					miss_idx = 7;
+				} else {
+					depth_check = {depth.image_id, m.samples, g_target_acquire_memo.state.depth_stencil_attachment.image_layout,
+					               m.stencil, m.metadata, m.stencil_id, m.range};
+					depth_ptr   = &depth_check;
+				}
+			}
+			if (match) {
+				TextureCache::RepeatTargetDiag diag {};
+				const uint64_t memo_serial = ta_mode != 0u ? g_target_acquire_memo.content_serial : 0u;
+				if (cache.VerifyRepeatRenderTargets(std::span<const TextureCache::RepeatColorCheck> {color_checks.data(), color_count},
+				                                    depth_ptr, ta_mode, memo_serial, ta_mode == 2u ? &diag : nullptr)) {
+					RenderState fast_state = g_target_acquire_memo.state;
+					if (depth.image_id) {
+						fast_state.depth_stencil_attachment.clear_value[0] = std::bit_cast<uint32_t>(depth.depth_clear_value);
+						fast_state.depth_stencil_attachment.clear_value[1] = depth.stencil_clear_value;
+					}
+					if (ta_mode != 2u) {
+						if (ta_mode != 0u) {
+							// Fix M3e: restore attachment_layout / attachment_access cleared by ResetBindings().
+							constexpr auto color_access = vk::AccessFlagBits2::eColorAttachmentRead |
+							                              vk::AccessFlagBits2::eColorAttachmentWrite;
+							for (uint32_t i = 0; i < color_count; i++) {
+								if (auto* img = cache.m_slot_images.try_get(colors[i].image_id); img != nullptr) {
+									img->binding.attachment_layout = g_target_acquire_memo.state.color_attachments[colors[i].target_slot].image_layout;
+									img->binding.attachment_access = color_access;
+								}
+							}
+							if (depth.image_id) {
+								constexpr auto depth_access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+								                              vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+								if (auto* img = cache.m_slot_images.try_get(depth.image_id); img != nullptr) {
+									img->binding.attachment_layout = g_target_acquire_memo.state.depth_stencil_attachment.image_layout;
+									img->binding.attachment_access = depth_access;
+								}
+							}
+						}
+						if (depth.image_id) {
+							depth.load_clear_aspects = {};
+						}
+						return fast_state;
+					}
+					// Real oracle (ta_mode == 2): snapshot state and fall through to standard AcquireRenderTargets.
+					g_ta_stats.acq_hits++;
+					g_ta_stats.acq_alias_serial_hits += diag.alias_serial_hits;
+					g_ta_stats.acq_subres_hits += diag.subres_hits;
+					g_ta_stats.acq_oracle_bad += diag.oracle_bad;
+					oracle_fast_hit       = true;
+					oracle_fast_state     = fast_state;
+					oracle_prev_barriers  = DrawCoverage::t_barriers;
+					oracle_was_rendering  = buffer.IsRendering();
+					oracle_prev_layout_ep = g_bindless_layout_epoch.load(std::memory_order_relaxed);
+					for (uint32_t i = 0; i < color_count; i++) {
+						if (const auto* img = cache.m_slot_images.try_get(colors[i].image_id); img != nullptr) {
+							oracle_color_snaps[i] = {img->backing.state, img->backing.subresource_states.size(), true};
+						}
+					}
+					if (depth.image_id) {
+						if (const auto* dimg = cache.m_slot_images.try_get(depth.image_id); dimg != nullptr) {
+							oracle_depth_snap = {dimg->backing.state, dimg->backing.subresource_states.size(), true};
+						}
+					}
+				} else {
+					miss_idx = 9;
+					if (ta_mode == 2u) {
+						g_ta_stats.acq_verify_fail[diag.fail_reason < 9u ? diag.fail_reason : 8u]++;
+					}
+				}
+			}
+		}
+		if (ta_mode == 2u && miss_idx >= 0) {
+			g_ta_stats.acq_miss[static_cast<size_t>(miss_idx)]++;
+			g_ta_stats.MaybeReport();
+		}
+	}
 	RenderState state {};
 	state.width                 = std::numeric_limits<uint32_t>::max();
 	state.height                = std::numeric_limits<uint32_t>::max();
@@ -1032,7 +1259,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		if (depth.stencil_clear_enable)
 			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
 		if (meta_clear &&
-		    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {
+		    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false,
+                             depth.desc.info.data.address, std::bit_cast<uint32_t>(depth.depth_clear_value))) {
 			EXIT("failed to consume HTile clear state\n");
 		}
 		auto& image = cache.GetImage(depth.image_id);
@@ -1100,6 +1328,151 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	EXIT_IF(state.width == 0 || state.height == 0 || state.num_layers == 0 ||
 	        state.width == std::numeric_limits<uint32_t>::max() ||
 	        state.height == std::numeric_limits<uint32_t>::max());
+	if (oracle_fast_hit) {
+		constexpr auto color_access = vk::AccessFlagBits2::eColorAttachmentRead |
+		                              vk::AccessFlagBits2::eColorAttachmentWrite;
+		constexpr auto depth_access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+		                              vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+		const uint64_t post_layout_ep = g_bindless_layout_epoch.load(std::memory_order_relaxed);
+		const char*    bad_reason     = nullptr;
+		if (DrawCoverage::t_barriers != oracle_prev_barriers) {
+			bad_reason = "barriers_changed";
+		} else if (oracle_was_rendering && !buffer.IsRendering()) {
+			bad_reason = "end_rendering";
+		} else if (post_layout_ep != oracle_prev_layout_ep) {
+			bad_reason = "layout_epoch_changed";
+		} else if (feedback_aspects != vk::ImageAspectFlags {}) {
+			bad_reason = "feedback_aspects";
+		} else if (state.width != oracle_fast_state.width ||
+		           state.height != oracle_fast_state.height ||
+		           state.num_layers != oracle_fast_state.num_layers ||
+		           state.num_color_attachments != oracle_fast_state.num_color_attachments) {
+			bad_reason = "render_state_extent";
+		}
+		for (uint32_t i = 0; bad_reason == nullptr && i < color_count; i++) {
+			const uint32_t slot = colors[i].target_slot;
+			const auto&    a    = state.color_attachments[slot];
+			const auto&    b    = oracle_fast_state.color_attachments[slot];
+			if (a.image_view != b.image_view || a.image_layout != b.image_layout) {
+				bad_reason = "color_attachment_mismatch";
+				break;
+			}
+			const auto* img  = cache.m_slot_images.try_get(colors[i].image_id);
+			const auto& snap = oracle_color_snaps[i];
+			if (img == nullptr || !snap.valid ||
+			    img->backing.state.layout != snap.state.layout ||
+			    img->backing.state.access_mask != snap.state.access_mask ||
+			    img->backing.state.pl_stage != snap.state.pl_stage ||
+			    img->backing.subresource_states.size() != snap.sub_size ||
+			    img->binding.attachment_layout != b.image_layout ||
+			    img->binding.attachment_access != color_access) {
+				bad_reason = "color_backing_or_binding";
+				break;
+			}
+		}
+		if (bad_reason == nullptr && depth.image_id) {
+			const auto& a = state.depth_stencil_attachment;
+			const auto& b = oracle_fast_state.depth_stencil_attachment;
+			if (depth.load_clear_aspects != vk::ImageAspectFlags {}) {
+				bad_reason = "depth_load_clear_aspects";
+			} else if (a.image_view != b.image_view || a.image_layout != b.image_layout ||
+			           a.has_depth != b.has_depth || a.depth_clear != b.depth_clear ||
+			           a.has_stencil != b.has_stencil || a.stencil_clear != b.stencil_clear) {
+				bad_reason = "depth_attachment_mismatch";
+			} else {
+				const auto* dimg = cache.m_slot_images.try_get(depth.image_id);
+				if (dimg == nullptr || !oracle_depth_snap.valid ||
+				    dimg->backing.state.layout != oracle_depth_snap.state.layout ||
+				    dimg->backing.state.access_mask != oracle_depth_snap.state.access_mask ||
+				    dimg->backing.state.pl_stage != oracle_depth_snap.state.pl_stage ||
+				    dimg->backing.subresource_states.size() != oracle_depth_snap.sub_size ||
+				    dimg->binding.attachment_layout != b.image_layout ||
+				    dimg->binding.attachment_access != depth_access) {
+					bad_reason = "depth_backing_or_binding";
+				}
+			}
+		}
+		if (bad_reason != nullptr) {
+			g_ta_stats.acq_oracle_bad++;
+			std::fprintf(stderr, "TARGET_ACQUIRE_ORACLE_BAD reason=%s colors=%u depth=%u\n",
+			             bad_reason, color_count, depth.image_id ? 1u : 0u);
+		}
+		g_ta_stats.MaybeReport();
+	}
+	if (repeat_fast_on) {
+		auto& m              = g_target_acquire_memo;
+		m.valid              = true;
+		m.buffer_handle      = buffer.Handle();
+		m.frame              = DebugPresentCount().load(std::memory_order_relaxed);
+		m.gc_tick            = cache.GcTick();
+		m.registry_epoch     = DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire);
+		m.meta_epoch         = cache.MetaEpoch();
+		m.color_count        = color_count;
+		bool unique_addrs = true;
+		std::array<uint64_t, RENDER_COLOR_ATTACHMENTS_MAX> img_addrs {};
+		for (uint32_t i = 0; i < color_count; i++) {
+			const auto& view = colors[i].desc.view_info;
+			const auto* img  = cache.m_slot_images.try_get(colors[i].image_id);
+			uint64_t    page_ep = 0;
+			if (img == nullptr) {
+				unique_addrs = false;
+			} else {
+				const uint64_t addr = img->info.data.address;
+				img_addrs[i]        = addr;
+				for (uint32_t j = 0; j < i; j++) {
+					if (img_addrs[j] == addr) {
+						unique_addrs = false;
+						break;
+					}
+				}
+				page_ep = 1u + DrawRepeat::g_image_page_epochs[(addr >> DrawRepeat::kImagePageEpochBits) &
+				                                               (DrawRepeat::kImagePageEpochCount - 1u)]
+				                   .load(std::memory_order_relaxed);
+			}
+			m.colors[i] = {colors[i].image_id,
+			               colors[i].target_slot,
+			               colors[i].desc.info.samples,
+			               colors[i].Extent(),
+			               view,
+			               ImageSubresourceRange {view.base_level, view.level_count, view.base_layer, view.layer_count},
+			               page_ep};
+		}
+		m.content_serial = (ta_mode != 0u && unique_addrs) ? Image::s_content_serial : 0u;
+		m.depth = {};
+		if (depth.image_id) {
+			ImageId st_id {};
+			bool    was_bound = false;
+			if (const auto* img = cache.m_slot_images.try_get(depth.image_id); img != nullptr) {
+				was_bound = img->binding.is_bound;
+				if (depth.desc.info.HasStencil()) {
+					for (const auto cand: img->stencil_ids) {
+						if (const auto* st = cache.m_slot_images.try_get(cand);
+						    st != nullptr && st->info.data == depth.desc.info.stencil) {
+							st_id = cand;
+							break;
+						}
+					}
+				}
+			}
+			const auto& dview = depth.desc.view_info;
+			m.depth = {depth.image_id,
+			           depth.desc.info.samples,
+			           depth.desc.info.data,
+			           depth.desc.info.extent,
+			           depth.desc.info.resources.layers,
+			           depth.desc.info.stencil,
+			           depth.desc.info.metadata,
+			           dview,
+			           depth_attachment_layout(depth),
+			           st_id,
+			           ImageSubresourceRange {dview.base_level, dview.level_count, dview.base_layer, dview.layer_count},
+			           static_cast<bool>(depth.load_clear_aspects),
+			           was_bound};
+		}
+		m.state = state;
+	} else {
+		g_target_acquire_memo.valid = false;
+	}
 	return state;
 }
 
@@ -1702,6 +2075,10 @@ struct TargetMemo {
 	uint32_t                                                color_count = 0;
 	std::array<RenderColorInfo, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
 	RenderDepthInfo                                         depth {};
+	bool                                                    color_has_dcc_or_cmask = false;
+	uint64_t                                                touched_tick           = 0;
+	uint64_t                                                touched_gc_tick        = 0;
+	uint64_t                                                touched_registry       = 0;
 	uint64_t draws = 0, equal = 0, hits = 0, stored = 0;
 };
 TargetMemo g_targets;
@@ -1709,6 +2086,33 @@ TargetMemo g_targets;
 template <typename T>
 bool SameBytes(const T& a, const T& b) {
 	return std::memcmp(static_cast<const void*>(&a), static_cast<const void*>(&b), sizeof(T)) == 0;
+}
+
+// KYTY_PERF_COALESCE_AND_KEY: direct field comparison against memo.key without memset/memcpy on hit.
+bool MatchesKeyNoStencil(const TargetKey& k, const HW::Context& hw, uint32_t mrt_mask, uint32_t slice_offset,
+                         uint64_t gc_tick, uint64_t tick, uint64_t registry, uint64_t meta_ops) {
+	if (k.tick != tick || k.gc_tick != gc_tick || k.registry != registry || k.meta_ops != meta_ops ||
+	    k.mrt_mask != mrt_mask || k.slice_offset != slice_offset || k.rt_mask != hw.GetRenderTargetMask() ||
+	    k.stencil_clear != hw.GetStencilClearValue()) {
+		return false;
+	}
+	const float depth_clear = hw.GetDepthClearValue();
+	if (std::memcmp(&k.depth_clear, &depth_clear, sizeof(float)) != 0) {
+		return false;
+	}
+	for (uint32_t slot = 0; slot < 8u; slot++) {
+		if ((mrt_mask & (1u << slot)) != 0 && !SameBytes(k.rt[slot], hw.GetRenderTarget(slot))) {
+			return false;
+		}
+	}
+	return SameBytes(k.depth, hw.GetDepthRenderTarget()) && SameBytes(k.rc, hw.GetRenderControl()) &&
+	       SameBytes(k.dc, hw.GetDepthControl());
+}
+
+bool MatchesKey(const TargetKey& k, const HW::Context& hw, uint32_t mrt_mask, uint32_t slice_offset, uint64_t gc_tick,
+                uint64_t tick, uint64_t registry, uint64_t meta_ops) {
+	return MatchesKeyNoStencil(k, hw, mrt_mask, slice_offset, gc_tick, tick, registry, meta_ops) &&
+	       SameBytes(k.sc, hw.GetStencilControl()) && SameBytes(k.sm, hw.GetStencilMask());
 }
 
 void Report(TargetMemo& m) {
@@ -1974,15 +2378,53 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	const bool c0_targets       = CleanDraws::On(); // KYTY_TRACE_CLEAN_DRAWS: the target search's time (step K1)
 	const auto c0_targets_start = c0_targets ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	// The previous draw's targets when its search would find them again.
-	C1::TargetKey target_key;
-	auto&         memo = C1::g_targets;
-	C1::FillKey(target_key, buffer.GetRegisters(), mrt_mask, render_target_slice_offset,
-	            m_context.GetTextureCache().GcTick(), m_context.GetCommandScheduler().CurrentTick());
-	const uint32_t t1b          = C1::TargetMemoMode(); // T1b: 1 repeatable searches kept, 2 also checked
-	const bool     target_equal = memo.valid && C1::SameBytes(target_key, memo.key);
+	C1::TargetKey  target_key;
+	auto&          memo         = C1::g_targets;
+	const uint64_t key_gc_tick  = m_context.GetTextureCache().GcTick();
+	const uint64_t key_tick     = m_context.GetCommandScheduler().CurrentTick();
+	const bool     fast_key     = Common::CpuWave1::CoalesceAndKey();
+	const uint32_t ta_mode      = TargetAcquireFastMode();
+	uint64_t       key_registry = 0;
+	uint64_t       key_meta_ops = 0;
+	bool           key_filled   = false;
+	bool           target_equal = false;
+	bool           stencil_only_changed = false;
+	if (fast_key) {
+		key_registry = DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire);
+		key_meta_ops = CleanDraws::g_meta_ops.load(std::memory_order_relaxed);
+		if (memo.valid && C1::MatchesKeyNoStencil(memo.key, buffer.GetRegisters(), mrt_mask, render_target_slice_offset,
+		                                          key_gc_tick, key_tick, key_registry, key_meta_ops)) {
+			const bool same_stencil = C1::SameBytes(memo.key.sc, buffer.GetRegisters().GetStencilControl()) &&
+			                          C1::SameBytes(memo.key.sm, buffer.GetRegisters().GetStencilMask());
+			if (same_stencil) {
+				target_equal = true;
+			} else if (ta_mode != 0u) {
+				target_equal         = true;
+				stencil_only_changed = true;
+			}
+		}
+	} else {
+		C1::FillKey(target_key, buffer.GetRegisters(), mrt_mask, render_target_slice_offset, key_gc_tick, key_tick);
+		key_registry = target_key.registry;
+		key_meta_ops = target_key.meta_ops;
+		key_filled   = true;
+		target_equal = memo.valid && C1::SameBytes(target_key, memo.key);
+	}
+	const auto ensure_key = [&] {
+		if (!key_filled) {
+			C1::FillKey(target_key, buffer.GetRegisters(), mrt_mask, render_target_slice_offset, key_gc_tick, key_tick);
+			target_key.registry = key_registry;
+			target_key.meta_ops = key_meta_ops;
+			key_filled          = true;
+		}
+	};
+	const uint32_t t1b = C1::TargetMemoMode(); // T1b: 1 repeatable searches kept, 2 also checked
 	memo.draws++;
 	memo.equal += target_equal ? 1u : 0u;
-	if (ChunkLead::PeekCensusOn() && t1b != 0) C1::NoteMiss(ChunkLead::t_floor_bucket, target_equal, memo, target_key); // (T1b diag)
+	if (ChunkLead::PeekCensusOn() && t1b != 0) {
+		ensure_key();
+		C1::NoteMiss(ChunkLead::t_floor_bucket, target_equal, memo, target_key); // (T1b diag)
+	}
 	bool           hit = false;
 	if (target_equal) {
 		const ChunkLead::FloorTimer floor_hit(ChunkLead::FpTargetHit); // KYTY_TRACE_PEEK_CENSUS (T1a)
@@ -1990,35 +2432,64 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		for (uint32_t i = 0; i < memo.color_count; i++) state.color_info[i] = memo.colors[i];
 		state.depth_info = memo.depth;
 		hit              = true;
-		if (t1b != 0) {
+		if (stencil_only_changed) {
+			if (state.depth_info.image_id) {
+				if (!RefreshDepthStencilState(buffer.GetRegisters(), state.depth_info)) {
+					hit               = false;
+					state.color_count = 0;
+					state.depth_info  = {};
+					for (auto& info: state.color_info) info = {};
+				} else if (ta_mode == 2u) {
+					g_ta_stats.tm_stencil_hits++;
+					RenderDepthInfo oracle_depth {};
+					++t_translator;
+					const bool ok = DescribeRenderDepthTarget(buffer.GetGraphics(), buffer.GetRegisters(), oracle_depth);
+					--t_translator;
+					if (!ok || oracle_depth.stencil_test_enable != state.depth_info.stencil_test_enable ||
+					    !SameBits(oracle_depth.stencil_front, state.depth_info.stencil_front) ||
+					    !SameBits(oracle_depth.stencil_back, state.depth_info.stencil_back)) {
+						g_ta_stats.tm_oracle_bad++;
+						std::fprintf(stderr, "TARGET_MEMO_ORACLE_BAD stencil mismatch\n");
+					}
+				}
+			} else if (ta_mode == 2u) {
+				g_ta_stats.tm_stencil_hits++;
+			}
+		}
+		if (hit && t1b != 0) {
 			// T1b: the colour clears materialized as the search would (the same call), then the key rechecked: a
 			// materialization that cleared, submitted or registered ends the hit and the draw searches.
 			auto&      cache    = m_context.GetTextureCache();
-			const auto registry = [&] { return DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire) == target_key.registry; };
-			for (uint32_t i = 0; i < state.color_count && hit; i++) {
-				const auto kind = state.color_info[i].desc.info.metadata.kind;
-				if (kind == ImageMetadataKind::Dcc || kind == ImageMetadataKind::Cmask) {
-					// (review: the registry before each target's image is used - a materialization that registered ends it)
-					if (!registry()) {
-						hit = false;
-						break;
+			const auto registry = [&] { return DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire) == key_registry; };
+			if (ta_mode == 0u || memo.color_has_dcc_or_cmask) {
+				for (uint32_t i = 0; i < state.color_count && hit; i++) {
+					const auto kind = state.color_info[i].desc.info.metadata.kind;
+					if (kind == ImageMetadataKind::Dcc || kind == ImageMetadataKind::Cmask) {
+						// (review: the registry before each target's image is used - a materialization that registered ends it)
+						if (!registry()) {
+							hit = false;
+							break;
+						}
+						cache.MaterializeTargetClear(state.color_info[i].image_id, state.color_info[i].desc);
 					}
-					cache.MaterializeTargetClear(state.color_info[i].image_id, state.color_info[i].desc);
 				}
+				hit = hit && cache.GcTick() == key_gc_tick && m_context.GetCommandScheduler().CurrentTick() == key_tick &&
+				      registry() && CleanDraws::g_meta_ops.load(std::memory_order_relaxed) == key_meta_ops;
+			} else if (ta_mode == 2u) {
+				g_ta_stats.tm_dcc_skip++;
 			}
-			hit = hit && cache.GcTick() == target_key.gc_tick && m_context.GetCommandScheduler().CurrentTick() == target_key.tick &&
-			      registry() && CleanDraws::g_meta_ops.load(std::memory_order_relaxed) == target_key.meta_ops;
 			// KYTY_CHECK_TARGET_MEMO=2: every 101st hit abandoned on purpose (the abandon path exercised; the full search's
 			// second materialization must change nothing of the key)
 			const bool forced = hit && t1b == 2 && (++C1::g_t1b.hits_seen % 101u) == 0u;
 			if (forced) {
 				hit = false;
+				ensure_key();
 				C1::g_t1b.forced++;
 				C1::g_t1b.forced_key = target_key;
 				C1::g_t1b.forced_pending = true;
 			}
 			if (!hit) {
-				memo.valid = false;
+				if (!stencil_only_changed) memo.valid = false;
 				C1::g_t1b.abandoned++;
 				state.color_count = 0;
 				state.depth_info  = {};
@@ -2028,13 +2499,40 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		if (hit && t1b != 0) {
 			// T1b: the targets touched as their searches would (the access tick and the LRU, ReplayImage): an image the memo
 			// keeps finding must not look unused to the collector or to the overlap resolution
-			auto& cache = m_context.GetTextureCache();
-			for (uint32_t i = 0; i < state.color_count; i++) (void)cache.ReplayImage(state.color_info[i].image_id);
-			if (state.depth_info.image_id) (void)cache.ReplayImage(state.depth_info.image_id);
+			auto&      cache        = m_context.GetTextureCache();
+			const bool skip_replay  = ta_mode != 0u && memo.touched_tick == key_tick &&
+			                          memo.touched_gc_tick == key_gc_tick && memo.touched_registry == key_registry;
+			if (!skip_replay) {
+				for (uint32_t i = 0; i < state.color_count; i++) (void)cache.ReplayImage(state.color_info[i].image_id);
+				if (state.depth_info.image_id) (void)cache.ReplayImage(state.depth_info.image_id);
+				memo.touched_tick     = key_tick;
+				memo.touched_gc_tick  = key_gc_tick;
+				memo.touched_registry = key_registry;
+			} else if (ta_mode == 2u) {
+				g_ta_stats.tm_replay_skip++;
+				const auto verify_touched = [&](ImageId id) {
+					const auto* img = cache.m_slot_images.try_get(id);
+					if (img == nullptr || (!img->info.data.Empty() &&
+					                       (!img->registered || img->tick_accessed_last != key_tick ||
+					                        img->lru_touch_tick != key_gc_tick))) {
+						g_ta_stats.tm_oracle_bad++;
+						std::fprintf(stderr, "TARGET_MEMO_ORACLE_BAD replay skip mismatch id=%u\n",
+						             static_cast<unsigned>(id.index));
+					}
+				};
+				for (uint32_t i = 0; i < state.color_count; i++) verify_touched(state.color_info[i].image_id);
+				if (state.depth_info.image_id) verify_touched(state.depth_info.image_id);
+			}
 		}
 		if (hit) {
+			if (ta_mode == 2u) g_ta_stats.tm_hits++;
 			for (uint32_t i = 0; i < memo.color_count; i++) BindRenderTarget(state.color_info[i].image_id);
 			if (state.depth_info.image_id) BindRenderTarget(state.depth_info.image_id);
+			if (stencil_only_changed && memo.valid) {
+				C1::CopyBytes(memo.key.sc, buffer.GetRegisters().GetStencilControl());
+				C1::CopyBytes(memo.key.sm, buffer.GetRegisters().GetStencilMask());
+				memo.depth = state.depth_info;
+			}
 			memo.hits++;
 			if (c0_targets) CleanDraws::t_front_parts.target_hit = true; // KYTY_TRACE_CLEAN_DRAWS
 			C1::Report(memo);
@@ -2090,8 +2588,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 			}
 		}
 		memo.valid = searches_kept &&
-		             DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire) == target_key.registry &&
-		             CleanDraws::g_meta_ops.load(std::memory_order_relaxed) == target_key.meta_ops;
+		             DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire) == key_registry &&
+		             CleanDraws::g_meta_ops.load(std::memory_order_relaxed) == key_meta_ops;
 		if (ChunkLead::PeekCensusOn()) {
 			// T1a: whether every search of this draw was repeatable (the memo could keep the result), else the first reason
 			const auto& reasons1 = TextureCache::NonRepeatReasons();
@@ -2100,14 +2598,30 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 				if (reasons1[i] != reasons0[i]) first = static_cast<int>(i);
 			}
 			C1::NoteT1a(TextureCache::NonRepeatableSearches() == nonrepeat0, first,
-			            DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire) != target_key.registry ||
-			                CleanDraws::g_meta_ops.load(std::memory_order_relaxed) != target_key.meta_ops);
+			            DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire) != key_registry ||
+			                CleanDraws::g_meta_ops.load(std::memory_order_relaxed) != key_meta_ops);
 		}
 		if (memo.valid) {
-			memo.key         = target_key;
-			memo.color_count = state.color_count;
-			for (uint32_t i = 0; i < state.color_count; i++) memo.colors[i] = state.color_info[i];
-			memo.depth = state.depth_info;
+			if (key_filled) {
+				memo.key = target_key;
+			} else {
+				C1::FillKey(memo.key, buffer.GetRegisters(), mrt_mask, render_target_slice_offset, key_gc_tick, key_tick);
+				memo.key.registry = key_registry;
+				memo.key.meta_ops = key_meta_ops;
+			}
+			memo.color_count            = state.color_count;
+			memo.color_has_dcc_or_cmask = false;
+			for (uint32_t i = 0; i < state.color_count; i++) {
+				memo.colors[i] = state.color_info[i];
+				const auto kind = state.color_info[i].desc.info.metadata.kind;
+				if (kind == ImageMetadataKind::Dcc || kind == ImageMetadataKind::Cmask) {
+					memo.color_has_dcc_or_cmask = true;
+				}
+			}
+			memo.depth            = state.depth_info;
+			memo.touched_tick     = key_tick;
+			memo.touched_gc_tick  = key_gc_tick;
+			memo.touched_registry = key_registry;
 			memo.stored++;
 		}
 		C1::Report(memo);
@@ -2248,6 +2762,7 @@ static void EmitDrawPrimitives(const DrawDynamicRegs& ucfg, vk::CommandBuffer vk
 				vk_buffer.draw(draw.index_count, draw.instance_count, emit.first_vertex,
 				               emit.first_instance);
 			}
+			Common::R3Diag::GetCounters().host_draws_issued.fetch_add(1, std::memory_order_relaxed);
 			break;
 		case Prospero::PrimitiveType::kQuadListLegacy:
 			EXIT_NOT_IMPLEMENTED((draw.index_count & 0x3u) != 0);
@@ -2259,6 +2774,7 @@ static void EmitDrawPrimitives(const DrawDynamicRegs& ucfg, vk::CommandBuffer vk
 					vk_buffer.draw(4, draw.instance_count, i + emit.first_vertex,
 					               emit.first_instance);
 				}
+				Common::R3Diag::GetCounters().host_draws_issued.fetch_add(1, std::memory_order_relaxed);
 			}
 			break;
 		default: EXIT("unknown primitive type: %u\n", static_cast<uint32_t>(ucfg.prim_type));
@@ -2291,6 +2807,7 @@ static void EmitIndirectDraw(vk::CommandBuffer vk_buffer, const DrawCallInfo& dr
 			vk_buffer.drawIndirectCount(args.first->Handle(), args.second, count.first->Handle(),
 			                            count.second, source.max_count, source.stride);
 		}
+		Common::R3Diag::GetCounters().host_draws_issued.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
 	if (draw.IsIndexed()) {
@@ -2299,6 +2816,7 @@ static void EmitIndirectDraw(vk::CommandBuffer vk_buffer, const DrawCallInfo& dr
 	} else {
 		vk_buffer.drawIndirect(args.first->Handle(), args.second, source.max_count, source.stride);
 	}
+	Common::R3Diag::GetCounters().host_draws_issued.fetch_add(1, std::memory_order_relaxed);
 }
 
 // KYTY_TRACE_CS_IMAGE_DUMP=<hex,...> also lists vertex shaders: at their draws (3 per shader once
@@ -2465,6 +2983,8 @@ RenderExecutor::PlanImageFlags& RenderExecutor::SlotFlags(DrawSlot& slot) {
 }
 
 RenderExecutor::~RenderExecutor() {
+	BufferCache::SetPfFlushHook(nullptr, nullptr);
+	BufferCache::SetPendingPfCount(0u);
 	delete m_draw_slot;
 }
 
@@ -2901,6 +3421,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	const auto vertex_stages =
 	    std::span {state.vertex_info.data(), state.programs.VertexStageCount()};
 	const bool mesh_active = state.vertex_info[0].stage.program->stage == ShaderType::Mesh;
+    VillageWriter::ImageTag readProbe(state.ps_active && state.ps_input_info.stage.program ? state.ps_input_info.stage.program->shader_hash : 0,3);
 	uint32_t   mesh_groups = 0;
 	if (mesh_active) {
 		const auto& mesh = state.vertex_info[0].mesh;
@@ -3019,10 +3540,13 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		    std::span {state.color_info, state.color_count}, state.depth_info, vertex_stages, buffer,
 		    state.ps_active ? &state.ps_input_info : nullptr, topology, primitive_restart_enable, state.programs, &failed);
 		if (async_pipeline == nullptr && !failed) {
-			peek_compare(nullptr);
-			NoteAsyncDraw(true);
-			m_async_skipped_draws++;
-			return;
+			if (!Common::CutsceneVisual::FixNoSkipDrawPso()) {
+				peek_compare(nullptr);
+				NoteAsyncDraw(true);
+				m_async_skipped_draws++;
+				Common::R3Diag::GetCounters().host_draws_skipped_pso.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
 		}
 	}
 	auto& pipeline = async_pipeline != nullptr
@@ -3040,6 +3564,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	draw_census.emplace(DispatchSub::DrawPlanSetup);
 	LogDrawPhase(draw.Name(), "PrepareBindings");
+    Common::VramAnomaly::CommandScope diag_command("Draw",submit_id,reinterpret_cast<uintptr_t>(&pipeline));
+    if (diag_command.active) Common::VramAnomaly::CurrentContext().frame=DebugPresentCount().load();
 	m_context.GetBindlessTable().BeginPlan(); // S2 step B.4f
 	DrawPlan& plan     = m_current_slot->plan;
 	auto&     bindings = m_current_slot->bindings;
@@ -4291,6 +4817,11 @@ void NoteUpstreamIndirectRecords() {
 void RenderExecutor::DrawEntryStart(CommandBuffer& buffer) {
 	m_context.GetCommandScheduler().NoteGpuCommand();
 	if (!buffer.IsInvalid()) FlushComputeAccess(buffer.Handle());
+	if (const uint32_t df = Common::ComputeOpt::DumpFrame();
+	    df != 0u && DebugPresentCount().load(std::memory_order_relaxed) == df) {
+		extern void NoteComputeRunBreak(const char* kind) noexcept;
+		NoteComputeRunBreak("draw");
+	}
 }
 
 bool RenderExecutor::ColorOperationInstead(CommandBuffer& buffer, uint32_t render_target_slice_offset, const char* drop_reason) {
@@ -4505,6 +5036,10 @@ void RenderExecutor::PeekAhead(ResolvedDraw* slot, const HW::Context& ctx, const
 		}
 		slot->ahead.key_valid = true;
 		slot->ahead.find      = pc.FindGraphicsPipeline(slot->ahead.key, GuestGpu::IsGpuThread());
+		if (slot->ahead.find.second == PipelineCache::PipelineFind::Missing) {
+			pc.TryEnqueueAheadGraphicsPipeline(slot->ahead.key, vertex_stages,
+			                                   state.ps_active ? &state.ps_input_info : nullptr, state.programs);
+		}
 		front                 = slot->ahead.find.second == PipelineCache::PipelineFind::Found;
 		// The stages' images and samplers, with the predicted programs.
 		for (uint32_t i = 0; i < PipelineCache::StageCount(*slot->stages); i++) {
@@ -4864,6 +5399,11 @@ const char* RenderExecutor::DrawIndirectGpu(uint64_t submit_id, CommandBuffer& b
 	GpuBurnAt(GpuBurnSite::Indirect); // KYTY_DIAG_GPU_BURN_AT=indirect (measurement only)
 	KYTY_PROFILER_FUNCTION();
 	if (!buffer.IsInvalid()) FlushComputeAccess(buffer.Handle());
+	if (const uint32_t df = Common::ComputeOpt::DumpFrame();
+	    df != 0u && DebugPresentCount().load(std::memory_order_relaxed) == df) {
+		extern void NoteComputeRunBreak(const char* kind) noexcept;
+		NoteComputeRunBreak("draw_ind");
+	}
 	EXIT_IF(buffer.IsInvalid());
 	if (const char* reason = IndirectEarlyChecks(m_context.GetGraphics(), buffer.GetUserConfig(), buffer.GetRegisters(), args, false, early);
 	    reason != nullptr) {
@@ -4883,6 +5423,13 @@ const char* RenderExecutor::DrawIndirectGpu(uint64_t submit_id, CommandBuffer& b
 	                    args.args_addr);
 
 	Common::LockGuard lock(m_context.GetMutex());
+	if (Common::ComputeOpt::DeadPfElision() != 0 && !m_flushing_pf) {
+		EnsurePfHooksInstalled();
+		FlushPendingPfForRange(indirect.args_addr, indirect.args_size, "draw_indirect_args");
+		if (indirect.count_addr != 0u) {
+			FlushPendingPfForRange(indirect.count_addr, sizeof(uint32_t), "draw_indirect_count");
+		}
+	}
 	m_current_slot = NextDrawSlot();
 	if (ColorOperationInstead(buffer, 0, "metadata/copy/resolve operation (gpu indirect)")) {
 		return nullptr;

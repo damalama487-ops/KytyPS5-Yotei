@@ -10,6 +10,7 @@
 #include "common/emulatorConfig.h"
 #include "common/envDefaults.h"
 #include "common/envRead.h"
+#include "common/r3Diagnostics.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -18,12 +19,14 @@
 #include "common/timer.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/debugSample.h"
+#include "graphics/host_gpu/renderer/dlss/dlssNgxBridge.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/presenter.h"
+#include "graphics/presentation/streamlineDlss.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
@@ -45,6 +48,15 @@
 #include <string>
 #include <vector>
 #include <vulkan/vk_platform.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 // IWYU pragma: no_include <intrin.h>
 
@@ -454,6 +466,19 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 	}
 }
 
+static bool PresentDedicatedQueueEnabled() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PERF_PRESENT_DEDICATED_QUEUE");
+		const bool  enabled = v != nullptr && v[0] == '1';
+		if (enabled) {
+			std::fprintf(stderr, "PERF_PRESENT_DEDICATED_QUEUE requested=1\n");
+			std::fflush(stderr);
+		}
+		return enabled;
+	}();
+	return on;
+}
+
 static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	                                 const std::vector<const char*>& device_extensions) {
 	const auto physical_device = graphics.physical_device;
@@ -461,10 +486,38 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	EXIT_IF(physical_device == nullptr);
 	EXIT_IF(queue_family == static_cast<uint32_t>(-1));
 
-	const float               queue_priorities[2] = {1.0f, 1.0f};
+	uint32_t avail_queues = 1;
+	{
+		uint32_t family_count = 0;
+		physical_device.getQueueFamilyProperties(&family_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(family_count);
+		physical_device.getQueueFamilyProperties(&family_count, families.data());
+		if (queue_family < families.size()) {
+			avail_queues = families[queue_family].queueCount;
+		}
+	}
+	bool use_dedicated_pq = PresentDedicatedQueueEnabled() && avail_queues >= 2u;
+	if (use_dedicated_pq && StreamlineDlss::IsInitialized()) {
+		const char* force_sl = std::getenv("KYTY_PERF_PRESENT_DEDICATED_QUEUE_FORCE_SL");
+		if (force_sl == nullptr || force_sl[0] != '1') {
+			use_dedicated_pq = false;
+			std::fprintf(stderr,
+			             "PERF_PRESENT_DEDICATED_QUEUE bypassed=1 reason=streamline "
+			             "(set KYTY_PERF_PRESENT_DEDICATED_QUEUE_FORCE_SL=1 to override)\n");
+			std::fflush(stderr);
+		}
+	}
+	graphics.dedicated_present_queue_enabled = use_dedicated_pq;
+	if (use_dedicated_pq) {
+		std::fprintf(stderr, "PERF_PRESENT_DEDICATED_QUEUE enabled=1 family=%u avail=%u count=2\n",
+		             queue_family, avail_queues);
+		std::fflush(stderr);
+	}
+
+	const float               queue_priorities[2] = {use_dedicated_pq ? 0.5f : 1.0f, 1.0f};
 	vk::DeviceQueueCreateInfo queue_create_info {};
 	queue_create_info.queueFamilyIndex = queue_family;
-	queue_create_info.queueCount       = 1;
+	queue_create_info.queueCount       = use_dedicated_pq ? 2u : 1u;
 	queue_create_info.pQueuePriorities = queue_priorities;
 
 	vk::PhysicalDeviceColorWriteEnableFeaturesEXT color_write_ext {};
@@ -839,6 +892,12 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	features13.robustImageAccess   = supported_features13.robustImageAccess;
 	features13.subgroupSizeControl =
 	    graphics.compute_subgroup_size_control_enabled ? VK_TRUE : VK_FALSE;
+	graphics.pipeline_creation_cache_control_enabled =
+	    supported_features13.pipelineCreationCacheControl == VK_TRUE;
+	features13.pipelineCreationCacheControl = supported_features13.pipelineCreationCacheControl;
+	std::fprintf(stderr, "PSO_CACHE_CONTROL supported=%d\n",
+	             graphics.pipeline_creation_cache_control_enabled ? 1 : 0);
+	std::fflush(stderr);
 
 	LOGF("Vulkan robustness: robustImageAccess=%s robustImageAccess2=%s buffer bounds=%s\n",
 	     features13.robustImageAccess == VK_TRUE ? "true" : "false",
@@ -1129,6 +1188,54 @@ static void VulkanCheckInstanceVersion() {
 }
 
 void WindowContext::CreateVulkan() {
+	CreateVulkanDevice();
+	CreateVulkanRenderer();
+}
+
+static vk::SurfaceKHR::CType CreateWindowVulkanSurface(SDL_Window* sdl_window, vk::Instance instance) {
+	vk::SurfaceKHR::CType native_surface = VK_NULL_HANDLE;
+#if defined(_WIN32)
+	if (StreamlineDlss::IsInitialized()) {
+		// Route Win32 surface creation through VULKAN_HPP_DEFAULT_DISPATCHER (sl.interposer.dll)
+		// so Streamline records the HWND <-> VkSurfaceKHR mapping before vkCreateSwapchainKHR.
+		auto* hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+		    SDL_GetWindowProperties(sdl_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+		if (hwnd != nullptr) {
+			struct Win32SurfaceCI {
+				VkStructureType sType;
+				const void*     pNext;
+				VkFlags         flags;
+				HINSTANCE       hinstance;
+				HWND            hwnd;
+			};
+			using PfnCreateWin32Surf = VkResult(VKAPI_PTR*)(VkInstance, const Win32SurfaceCI*,
+			                                                const VkAllocationCallbacks*, VkSurfaceKHR*);
+			auto fn = reinterpret_cast<PfnCreateWin32Surf>(
+			    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(
+			        static_cast<VkInstance>(instance), "vkCreateWin32SurfaceKHR"));
+			if (fn != nullptr) {
+				Win32SurfaceCI surf_ci {VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, nullptr, 0,
+				                        GetModuleHandleW(nullptr), hwnd};
+				const VkResult sr = fn(static_cast<VkInstance>(instance), &surf_ci, nullptr, &native_surface);
+				if (sr != VK_SUCCESS) {
+					std::fprintf(stderr, "STREAMLINE: vkCreateWin32SurfaceKHR failed (res=%d); falling back to SDL\n",
+					             static_cast<int>(sr));
+					native_surface = VK_NULL_HANDLE;
+				}
+			}
+		}
+	}
+#endif
+	if (native_surface == VK_NULL_HANDLE) {
+		if (!SDL_Vulkan_CreateSurface(sdl_window, static_cast<vk::Instance::CType>(instance),
+		                              nullptr, &native_surface)) {
+			EXIT("Could not create a Vulkan surface: %s\n", SDL_GetError());
+		}
+	}
+	return native_surface;
+}
+
+void WindowContext::CreateVulkanDevice() {
 	EXIT_IF(window == nullptr);
 	EXIT_IF(graphic_ctx.instance != nullptr);
 	EXIT_IF(graphic_ctx.physical_device != nullptr);
@@ -1140,6 +1247,7 @@ void WindowContext::CreateVulkan() {
 	if (get_instance_proc_addr == nullptr) {
 		EXIT("Could not load Vulkan: %s\n", SDL_GetError());
 	}
+	(void)StreamlineDlss::InitBeforeVulkan(get_instance_proc_addr);
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(get_instance_proc_addr);
 
 	Vr::OpenXrInit();
@@ -1147,6 +1255,11 @@ void WindowContext::CreateVulkan() {
 	VulkanExtensions r;
 	VulkanGetExtensions(r);
 	Vr::OpenXrAppendExtensions(r.required_extensions, r.available_extensions, false);
+	if (StreamlineDlss::IsInitialized()) {
+		StreamlineDlss::AppendInstanceExtensions(r.required_extensions, r.available_extensions);
+	} else {
+		Dlss::AppendInstanceExtensions(r.required_extensions, r.available_extensions);
+	}
 	VulkanCheckInstanceVersion();
 
 	vk::ApplicationInfo app_info {};
@@ -1199,6 +1312,14 @@ void WindowContext::CreateVulkan() {
 
 	vk::InstanceCreateInfo inst_info {};
 	inst_info.pNext                   = (r.enable_validation_layers ? &dbg_create_info : nullptr);
+#if defined(_WIN32)
+	// Required by VK_EXT_full_screen_exclusive so we can pass VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT
+	// on swapchain creation and prevent NVIDIA/Win11 24H2 Legacy Flip freeze in fullscreen.
+	if (HasExtension(r.available_extensions, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&
+	    !HasExtension(r.required_extensions, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
+		r.required_extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+	}
+#endif
 #if defined(__APPLE__)
 	// MoltenVK requires VK_KHR_portability_enumeration + flag to surface
 	// portability devices. Without this, enumeratePhysicalDevices hides the
@@ -1237,12 +1358,7 @@ void WindowContext::CreateVulkan() {
 		}
 	}
 
-	vk::SurfaceKHR::CType native_surface = VK_NULL_HANDLE;
-	if (!SDL_Vulkan_CreateSurface(window, static_cast<vk::Instance::CType>(graphic_ctx.instance),
-	                              nullptr, &native_surface)) {
-		EXIT("Could not create a Vulkan surface");
-	}
-	surface = native_surface;
+	surface = CreateWindowVulkanSurface(window, graphic_ctx.instance);
 
 	std::vector<const char*> device_extensions = {
 	    VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
@@ -1335,6 +1451,21 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 			graphic_ctx.memory_budget_ext_enabled = true;
 		}
+		if (Common::R3Diag::PassEnabled()) {
+			if (HasExtension(available_extensions, "VK_KHR_calibrated_timestamps")) {
+				device_extensions.push_back("VK_KHR_calibrated_timestamps");
+				std::fprintf(stderr, "R3_PASS: VK_KHR_calibrated_timestamps enabled\n");
+			} else if (HasExtension(available_extensions, "VK_EXT_calibrated_timestamps")) {
+				device_extensions.push_back("VK_EXT_calibrated_timestamps");
+				std::fprintf(stderr, "R3_PASS: VK_EXT_calibrated_timestamps enabled\n");
+			}
+		}
+#if defined(_WIN32)
+		if (HasExtension(available_extensions, "VK_EXT_full_screen_exclusive")) {
+			device_extensions.push_back("VK_EXT_full_screen_exclusive");
+			full_screen_exclusive_ext = true;
+		}
+#endif
 		// KYTY_FIX_DCC_GPU_CLEAR_CHECK / KYTY_PERF_DCC_GPU_ALL: conditional rendering for the GPU-side DCC clear
 		// check; the default device stays identical without the switches.
 		if ((Common::EnvRead::DccGpuClearCheck() != 0u || Common::EnvRead::DccGpuAll() != 0) &&
@@ -1357,7 +1488,6 @@ void WindowContext::CreateVulkan() {
 		                             VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
 		                             VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME,
 		                             VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
-		                             VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
 		                             VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME}) {
 			if (HasExtension(available_extensions, extension)) {
 				device_extensions.push_back(extension);
@@ -1369,6 +1499,23 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
 		}
 		Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
+		if (StreamlineDlss::IsInitialized()) {
+			StreamlineDlss::AppendDeviceExtensions(device_extensions, available_extensions);
+		} else {
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+			if (StreamlineDlss::RequestedNativeReflexMode() != StreamlineDlss::Core::kReflexOff &&
+			    device_properties.vendorID == 0x10DEu &&
+			    HasExtension(available_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
+				device_extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+				std::fprintf(stderr, "NVIDIA_REFLEX: requesting native %s (mode=%s)\n",
+				             VK_NV_LOW_LATENCY_2_EXTENSION_NAME,
+				             StreamlineDlss::Core::ReflexModeToString(
+				                 StreamlineDlss::RequestedNativeReflexMode()));
+			}
+#endif
+			Dlss::AppendDeviceExtensions(graphic_ctx.instance, graphic_ctx.physical_device,
+			                             device_properties.vendorID, device_extensions, available_extensions);
+		}
 	}
 
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions);
@@ -1381,11 +1528,25 @@ void WindowContext::CreateVulkan() {
 	TexMoveInstallGuard(); // texture relocation's stale-view guard: wraps the recorder's hooks
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
+	if (graphic_ctx.dedicated_present_queue_enabled) {
+		graphic_ctx.device.getQueue(graphic_ctx.queue_family, 1, &graphic_ctx.present_queue);
+		EXIT_IF(graphic_ctx.present_queue == nullptr);
+		std::fprintf(stderr, "PERF_PRESENT_DEDICATED_QUEUE active=1 family=%u\n", graphic_ctx.queue_family);
+		std::fflush(stderr);
+	}
+	if (!StreamlineDlss::IsInitialized()) {
+		Dlss::Initialize(graphic_ctx.instance, graphic_ctx.physical_device, graphic_ctx.device);
+	}
 
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");
 	}
+	if (StreamlineDlss::IsInitialized()) {
+		(void)StreamlineDlss::OnDeviceCreated(graphic_ctx);
+	}
+}
 
+void WindowContext::CreateVulkanRenderer() {
 	render_context = std::make_unique<RenderContext>(graphic_ctx);
 	LibKernel::Memory::InstallGpuResources(render_context.get());
 	presenter = std::make_unique<Presenter>(*this);
@@ -1403,15 +1564,11 @@ void WindowContext::RecreateSurface() {
 		graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);
 		surface = nullptr;
 	}
-	vk::SurfaceKHR::CType native_surface = VK_NULL_HANDLE;
-	if (!SDL_Vulkan_CreateSurface(window, static_cast<vk::Instance::CType>(graphic_ctx.instance),
-	                              nullptr, &native_surface)) {
-		EXIT("Could not recreate the Vulkan surface: %s\n", SDL_GetError());
-	}
-	surface = native_surface;
+	surface = CreateWindowVulkanSurface(window, graphic_ctx.instance);
 }
 
 WindowContext::~WindowContext() {
+	StreamlineDlss::ShutdownBeforeSwapchain();
 	Vr::OpenXrShutdown();
 	ShutdownSystemOverlayInput();
 	presenter.reset();
@@ -1420,10 +1577,17 @@ WindowContext::~WindowContext() {
 
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
+		if (!StreamlineDlss::IsInitialized()) {
+			Dlss::Shutdown(graphic_ctx.device);
+		}
 		graphic_ctx.DestroyAllocator();
+		if (StreamlineDlss::IsInitialized()) {
+			StreamlineDlss::ShutdownAfterDevice();
+		}
 		graphic_ctx.device.destroy(nullptr);
-		graphic_ctx.device = nullptr;
-		graphic_ctx.queue  = nullptr;
+		graphic_ctx.device        = nullptr;
+		graphic_ctx.queue         = nullptr;
+		graphic_ctx.present_queue = nullptr;
 	}
 	if (surface != nullptr) {
 		graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);

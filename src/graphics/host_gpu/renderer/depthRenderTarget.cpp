@@ -420,6 +420,48 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 	BindRenderTarget(r.image_id);
 }
 
+bool RenderExecutor::RefreshDepthStencilState(const HW::Context& hw, RenderDepthInfo& r) {
+	if (!r.stencil_test_enable) {
+		return true;
+	}
+	const auto& z  = hw.GetDepthRenderTarget();
+	const auto& rc = hw.GetRenderControl();
+	const auto& dc = hw.GetDepthControl();
+	const auto& sc = hw.GetStencilControl();
+	const auto& sm = hw.GetStencilMask();
+	if (dc.stencilfunc > static_cast<uint8_t>(vk::CompareOp::eAlways) ||
+	    (dc.backface_enable && dc.stencilfunc_bf > static_cast<uint8_t>(vk::CompareOp::eAlways))) {
+		return false;
+	}
+	const bool    stencil_ops_disabled = rc.stencil_clear_enable || z.depth_view.stencil_write_disable;
+	const uint8_t front_write_mask     = stencil_ops_disabled ? 0 : sm.stencil_writemask;
+	const uint8_t back_write_mask      = stencil_ops_disabled ? 0 : sm.stencil_writemask_bf;
+	const bool    prev_soft            = t_describe_soft;
+	const bool    prev_failed          = t_describe_failed;
+	t_describe_soft                    = true;
+	t_describe_failed                  = false;
+	const auto front = ConvertStencilState(
+	    dc.stencilfunc, {sc.stencil_fail, sc.stencil_zpass, sc.stencil_zfail},
+	    sm.stencil_opval, {.compareMask = sm.stencil_mask, .writeMask = front_write_mask,
+	                       .reference = sm.stencil_testval});
+	vk::StencilOpState back = front;
+	if (dc.backface_enable && !t_describe_failed) {
+		back = ConvertStencilState(
+		    dc.stencilfunc_bf, {sc.stencil_fail_bf, sc.stencil_zpass_bf, sc.stencil_zfail_bf},
+		    sm.stencil_opval_bf, {.compareMask = sm.stencil_mask_bf, .writeMask = back_write_mask,
+		                          .reference = sm.stencil_testval_bf});
+	}
+	const bool ok     = !t_describe_failed;
+	t_describe_soft   = prev_soft;
+	t_describe_failed = prev_failed;
+	if (!ok) {
+		return false;
+	}
+	r.stencil_front = front;
+	r.stencil_back  = back;
+	return true;
+}
+
 // The depth and stencil copies the registers ask instead of a draw; true when either (none unless the color mode is 0).
 static bool DepthStencilCopyKinds(const HW::Context& hw, bool& depth_copy, bool& stencil_copy) {
 	const auto& z        = hw.GetDepthRenderTarget();

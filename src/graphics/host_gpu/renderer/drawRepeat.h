@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWREPEAT_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWREPEAT_H_
 
+#include "common/adoptEventGuard.h"
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -89,8 +91,11 @@ inline uint64_t ImagePageEpochSumExact(uint64_t address, uint64_t size) {
 	}
 	return sum;
 }
-inline void NoteBufferRegistryChange() {
+inline void NoteBufferRegistryChange(uint64_t a, uint64_t bytes, bool safe) {
 	g_buffer_registry_epoch.fetch_add(1, std::memory_order_relaxed);
+	const auto& cfg = Common::AdoptEventGuard::GetConfig();
+	if (cfg.registry) Common::AdoptEventGuard::Global().RegistryRange(cfg,false,a,bytes,safe);
+	else Common::AdoptEventGuard::OnBufferRegistryChange();
 }
 
 } // namespace DrawRepeat

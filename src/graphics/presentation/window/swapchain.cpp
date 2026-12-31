@@ -1,4 +1,7 @@
+// Modified 2026-12-20: M01 carry flip_id with Presenter::Frame for exact present attribution (GPL-2.0-only).
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
+#include "common/r3Diagnostics.h"
+#include "common/adoptEventGuard.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -26,6 +29,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
+#include "graphics/presentation/streamlineDlss.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/windowInternal.h"
@@ -54,14 +58,30 @@
 
 // IWYU pragma: no_include <intrin.h>
 
+#include "common/gateLight.h"
 namespace Libs::Graphics {
 
 static void TraceFrameTime(uint32_t frame); // KYTY_TRACE_FRAMETIME, defined below
 
+static bool PresentUnlockRenderEnabled() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PERF_PRESENT_UNLOCK_RENDER");
+		const bool  enabled = v != nullptr && v[0] == '1';
+		if (enabled) {
+			std::fprintf(stderr, "PERF_PRESENT_UNLOCK_RENDER enabled=1\n");
+			std::fflush(stderr);
+		}
+		return enabled;
+	}();
+	return on;
+}
+
 struct Presenter::Frame {
 	VulkanImage   image;
-	vk::ImageView view         = nullptr;
-	uint64_t      present_tick = 0;
+	vk::ImageView view          = nullptr;
+	uint64_t      present_tick  = 0;
+	uint64_t      producer_tick = 0;
+	uint64_t      flip_id       = 0;
 	bool          busy         = false;
 	bool          hdr          = false;
 	bool          blank        = false;
@@ -304,7 +324,7 @@ public:
 	[[nodiscard]] bool   PrepareSystemOverlay();
 	void     RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
-	uint64_t Submit(CommandScheduler& scheduler);
+	uint64_t Submit(CommandScheduler& scheduler, uint64_t producer_tick = 0);
 	[[nodiscard]] Status Present();
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
@@ -359,12 +379,33 @@ private:
 	vk::Sampler                    m_overlay_sampler     = nullptr;
 	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
 	uint32_t                       m_frame_index         = 0;
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	bool                           m_reflex_active       = false;
+	uint64_t                       m_reflex_present_id   = 0;
+	vk::Semaphore                  m_reflex_semaphore    = nullptr;
+	PFN_vkSetLatencySleepModeNV    m_pfn_set_sleep_mode  = nullptr;
+	PFN_vkLatencySleepNV           m_pfn_latency_sleep   = nullptr;
+	PFN_vkSetLatencyMarkerNV       m_pfn_set_marker      = nullptr;
+
+	void SetReflexMarker(VkLatencyMarkerNV marker) const noexcept {
+		if (!m_reflex_active || m_pfn_set_marker == nullptr || m_reflex_present_id == 0) return;
+		VkSetLatencyMarkerInfoNV info {};
+		info.sType     = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+		info.presentID = m_reflex_present_id;
+		info.marker    = marker;
+		m_pfn_set_marker(static_cast<VkDevice>(m_window.graphic_ctx.device),
+		                 static_cast<VkSwapchainKHR>(m_handle), &info);
+	}
+#endif
+
+public:
+	[[nodiscard]] uint32_t CurrentImageIndex() const noexcept { return m_image_index; }
 };
 
 struct Presenter::Impl {
 	explicit Impl(WindowContext& owner)
 	    : renderer(*owner.render_context), window(owner), swapchain(owner),
-	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler) {
+	      present_scheduler(renderer, owner.graphic_ctx, true), frames(owner, present_scheduler) {
 		EXIT_IF(owner.render_context == nullptr);
 		swapchain.Create();
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
@@ -414,6 +455,7 @@ struct Presenter::Impl {
 	WindowContext&        window;
 	Swapchain             swapchain;
 	CommandScheduler      present_scheduler;
+	Common::Mutex         present_scheduler_mutex;
 	FramePool             frames;
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
@@ -530,10 +572,82 @@ void Swapchain::Create() {
 		create_info.presentMode = vk::PresentModeKHR::eFifo;
 	}
 	create_info.clipped = VK_TRUE;
+#if defined(_WIN32)
+	// Prevent NVIDIA/Win11 24H2 fullscreen exclusive / Legacy Flip promotion that freezes scanout
+	// on physical displays when the window matches monitor extent (unless KYTY_FULLSCREEN_EXCLUSIVE=1).
+	struct KytySurfaceFullScreenExclusiveInfoEXT {
+		VkStructureType sType;
+		void*           pNext;
+		int32_t         fullScreenExclusive;
+	};
+	KytySurfaceFullScreenExclusiveInfoEXT fse_info {};
+	const bool allow_fse = [] {
+		const char* v = std::getenv("KYTY_FULLSCREEN_EXCLUSIVE");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (m_window.full_screen_exclusive_ext && !allow_fse) {
+		fse_info.sType               = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT;
+		fse_info.pNext               = const_cast<void*>(create_info.pNext);
+		fse_info.fullScreenExclusive = 2; // VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT
+		create_info.pNext            = &fse_info;
+		std::fprintf(stderr, "SWAPCHAIN_FSE mode=disallowed\n");
+	}
+#endif
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	uint32_t reflex_mode = 0u; // 0=off, 1=on, 2=boost
+	if (!StreamlineDlss::IsInitialized()) {
+		reflex_mode = StreamlineDlss::RequestedNativeReflexMode();
+	}
+	VkSwapchainLatencyCreateInfoNV latency_ci {};
+	if (reflex_mode > 0u) {
+		m_pfn_set_sleep_mode = reinterpret_cast<PFN_vkSetLatencySleepModeNV>(
+		    graphics.device.getProcAddr("vkSetLatencySleepModeNV"));
+		m_pfn_latency_sleep = reinterpret_cast<PFN_vkLatencySleepNV>(
+		    graphics.device.getProcAddr("vkLatencySleepNV"));
+		m_pfn_set_marker = reinterpret_cast<PFN_vkSetLatencyMarkerNV>(
+		    graphics.device.getProcAddr("vkSetLatencyMarkerNV"));
+		if (m_pfn_set_sleep_mode != nullptr && m_pfn_latency_sleep != nullptr && m_pfn_set_marker != nullptr) {
+			latency_ci.sType             = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV;
+			latency_ci.pNext             = const_cast<void*>(create_info.pNext);
+			latency_ci.latencyModeEnable = VK_TRUE;
+			create_info.pNext            = &latency_ci;
+		} else {
+			reflex_mode = 0u;
+		}
+	}
+#endif
 	RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
 	                     "vkCreateSwapchainKHR");
 	EXIT_IF(m_handle == nullptr);
 	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	if (reflex_mode > 0u) {
+		vk::SemaphoreTypeCreateInfo tl {};
+		tl.semaphoreType = vk::SemaphoreType::eTimeline;
+		tl.initialValue  = 0;
+		vk::SemaphoreCreateInfo sci {};
+		sci.pNext = &tl;
+		if (graphics.device.createSemaphore(&sci, nullptr, &m_reflex_semaphore) == vk::Result::eSuccess) {
+			VkLatencySleepModeInfoNV mode_info {};
+			mode_info.sType           = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+			mode_info.lowLatencyMode  = VK_TRUE;
+			mode_info.lowLatencyBoost = (reflex_mode == StreamlineDlss::Core::kReflexLowLatencyBoost)
+			                                ? VK_TRUE
+			                                : VK_FALSE;
+			if (m_pfn_set_sleep_mode(static_cast<VkDevice>(graphics.device),
+			                         static_cast<VkSwapchainKHR>(m_handle), &mode_info) == VK_SUCCESS) {
+				m_reflex_active     = true;
+				m_reflex_present_id = 0;
+				StreamlineDlss::SetNativeReflexActive(true);
+				LOGF("NVIDIA Reflex (VK_NV_low_latency2): active (mode=%s)\n",
+				     StreamlineDlss::Core::ReflexModeToString(reflex_mode));
+			} else {
+				graphics.device.destroySemaphore(m_reflex_semaphore, nullptr);
+				m_reflex_semaphore = nullptr;
+			}
+		}
+	}
+#endif
 
 	m_images = EnumerateVulkan<vk::Image>(
 	    "vkGetSwapchainImagesKHR", [&](uint32_t* count, vk::Image* images) {
@@ -588,6 +702,10 @@ void Swapchain::Destroy() {
 	}
 	auto& graphics = m_window.graphic_ctx;
 
+	if (graphics.present_queue != nullptr) {
+		QueueLockGuard pq_lock(graphics.present_queue_mutex, "swapchain.cpp:destroy_pq");
+		RequireVulkanSuccess(graphics.present_queue.waitIdle(), "wait for swapchain present queue");
+	}
 	{
 		CommandRecorder::SyncQueue(); // before the queue lock
 		QueueLockGuard queue_lock(graphics.queue_mutex, "swapchain.cpp:652");
@@ -620,6 +738,20 @@ void Swapchain::Destroy() {
 			graphics.device.destroyImageView(view, nullptr);
 		}
 	}
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	if (m_reflex_semaphore != nullptr) {
+		graphics.device.destroySemaphore(m_reflex_semaphore, nullptr);
+		m_reflex_semaphore = nullptr;
+	}
+	if (m_reflex_active) {
+		m_reflex_active = false;
+		StreamlineDlss::SetNativeReflexActive(false);
+	}
+	m_reflex_present_id  = 0;
+	m_pfn_set_sleep_mode = nullptr;
+	m_pfn_latency_sleep  = nullptr;
+	m_pfn_set_marker     = nullptr;
+#endif
 	if (m_handle != nullptr) {
 		graphics.device.destroySwapchainKHR(m_handle, nullptr);
 	}
@@ -666,6 +798,27 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	{
 		WaitBreakdown::Scope wb_scope(WaitBreakdown::Site::Swapchain);
 		scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
+	}
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	if (m_reflex_active && m_pfn_latency_sleep != nullptr && m_reflex_semaphore != nullptr) {
+		const uint64_t next_id = ++m_reflex_present_id;
+		VkLatencySleepInfoNV sleep_info {};
+		sleep_info.sType           = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV;
+		sleep_info.signalSemaphore = static_cast<VkSemaphore>(m_reflex_semaphore);
+		sleep_info.value           = next_id;
+		if (m_pfn_latency_sleep(static_cast<VkDevice>(m_window.graphic_ctx.device),
+		                        static_cast<VkSwapchainKHR>(m_handle), &sleep_info) == VK_SUCCESS) {
+			vk::SemaphoreWaitInfo wi {};
+			wi.semaphoreCount = 1;
+			wi.pSemaphores    = &m_reflex_semaphore;
+			wi.pValues        = &next_id;
+			(void)m_window.graphic_ctx.device.waitSemaphores(&wi, 2000000000ULL);
+		}
+		SetReflexMarker(VK_LATENCY_MARKER_SIMULATION_START_NV);
+	}
+#endif
+	if (StreamlineDlss::FgActive()) {
+		StreamlineDlss::OnBeforeAcquire();
 	}
 	m_image_index     = static_cast<uint32_t>(-1);
 	const auto result = m_window.graphic_ctx.device.acquireNextImageKHR(
@@ -1047,15 +1200,44 @@ void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer
 		                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
 		                           &to_present);
 	}
+	if (StreamlineDlss::FgActive()) {
+		StreamlineDlss::SceneAttachment backbuffer {};
+		backbuffer.image  = m_images[m_image_index];
+		backbuffer.view   = m_image_views[m_image_index];
+		backbuffer.format = m_format;
+		backbuffer.layout = vk::ImageLayout::ePresentSrcKHR;
+		backbuffer.usage  = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eColorAttachment;
+		backbuffer.width  = m_extent.width;
+		backbuffer.height = m_extent.height;
+		StreamlineDlss::TagFrameForPresent(vk_command, backbuffer, m_extent);
+	}
 	ScaleStamp(vk_command, 3);
 }
 
-uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
+uint64_t Swapchain::Submit(CommandScheduler& scheduler, uint64_t producer_tick) {
 	EXIT_IF(m_frame_index >= m_image_acquired.size() || m_image_index >= m_render_complete.size());
 	SubmitInfo submit;
 	submit.AddWait(m_image_acquired[m_frame_index], 1, vk::PipelineStageFlagBits::eTransfer);
+	if (m_window.graphic_ctx.present_queue != nullptr && producer_tick != 0 &&
+	    m_window.render_context != nullptr) {
+		submit.AddWait(m_window.render_context->GetCommandScheduler().GetMasterSemaphore().Handle(),
+		               producer_tick, vk::PipelineStageFlagBits::eTransfer);
+	}
 	submit.AddSignal(m_render_complete[m_image_index]);
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	SetReflexMarker(VK_LATENCY_MARKER_SIMULATION_END_NV);
+	SetReflexMarker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+#endif
+	if (StreamlineDlss::FgActive()) {
+		StreamlineDlss::OnBeforeSubmit();
+	}
 	const auto tick                       = scheduler.Submit(submit);
+	if (StreamlineDlss::FgActive()) {
+		StreamlineDlss::OnAfterSubmit();
+	}
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	SetReflexMarker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
+#endif
 	m_image_acquired_ticks[m_frame_index] = tick;
 	if (m_scale_active >= 0) {
 		m_scale_samples[static_cast<uint32_t>(m_scale_active)].tick = tick;
@@ -1077,11 +1259,28 @@ Swapchain::Status Swapchain::Present() {
 
 	vk::Result result;
 	uint64_t present_qpc;
-	{
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	SetReflexMarker(VK_LATENCY_MARKER_PRESENT_START_NV);
+#endif
+	if (StreamlineDlss::FgActive()) {
+		StreamlineDlss::OnBeforePresent();
+	}
+	if (m_window.graphic_ctx.present_queue != nullptr) {
+		QueueLockGuard lock(m_window.graphic_ctx.present_queue_mutex, "swapchain.cpp:present_pq");
+		present_qpc = FrameReadiness::Stamp();
+		result = m_window.graphic_ctx.present_queue.presentKHR(&present);
+	} else {
 		CommandRecorder::SyncQueue(); // before the queue lock
 		QueueLockGuard lock(m_window.graphic_ctx.queue_mutex, "swapchain.cpp:1019");
 		present_qpc = FrameReadiness::Stamp();
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
+	}
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	SetReflexMarker(VK_LATENCY_MARKER_PRESENT_END_NV);
+#endif
+	if ((result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) &&
+	    StreamlineDlss::FgActive()) {
+		StreamlineDlss::OnAfterPresent();
 	}
 	if (present_qpc != 0) {
 		FrameReadiness::Record({"present", FrameReadiness::present_id, present_qpc, 0, 0, 0, 0,
@@ -1135,7 +1334,15 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		             frame->image.extent.height, static_cast<uint32_t>(frame_format));
 	}
 	frame->CopyFrom(buffer, image);
-	TraceFrameTime(DebugPresentCount().fetch_add(1) + 1);
+    if (ShadowProbe::active)ShadowProbe::copy(m_impl->window.graphic_ctx,buffer.Handle(),image,"final");
+	frame->producer_tick = m_impl->renderer.GetCommandScheduler().CurrentTick();
+	frame->flip_id = Common::R3Diag::GetCounters().active_flip_id.fetch_add(1, std::memory_order_release) + 1u;
+	Common::R3Diag::GetCounters().unique_flips.fetch_add(1, std::memory_order_relaxed);
+	const auto present_frame = DebugPresentCount().fetch_add(1) + 1;
+	Common::AdoptEventGuard::OnFramePresented(present_frame);
+    ShadowProbe::tick(m_impl->window.graphic_ctx,m_impl->renderer.GetCommandScheduler(),present_frame,frame->flip_id);
+    GateSeq::tick(m_impl->window.graphic_ctx,m_impl->renderer.GetCommandScheduler(),buffer.Handle(),image,present_frame,frame->flip_id);
+	TraceFrameTime(present_frame);
 	SyncTimeline::NoteFrame(DebugPresentCount().load()); // KYTY_TRACE_SYNC_TIMELINE
 	Common::StartupTrace::NoteFrame(DebugPresentCount().load()); // KYTY_TRACE_STARTUP
 	if (DebugRtEnabled()) {
@@ -1313,11 +1520,30 @@ static void TraceFrameTime(uint32_t frame) {
 		const char* value = std::getenv("KYTY_TRACE_FRAMETIME");
 		return value != nullptr && value[0] == '1';
 	}();
+	static const bool summary = [] {
+		const char* v = std::getenv("KYTY_BASIC_FRAME_STATS");
+		return v && v[0] == '1';
+	}();
+	if (!on && !summary) return;
+	const auto now = std::chrono::steady_clock::now();
+	static thread_local auto last = now;
+	const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+	last = now;
+	if (summary && ms > 0) {
+		static thread_local double elapsed = 0, peak = 0;
+		static thread_local unsigned frames = 0, stalls = 0;
+		++frames;
+		elapsed += ms;
+		peak = std::max(peak, ms);
+		if (ms >= 100.0) ++stalls;
+		if (elapsed >= 5000.0) {
+			std::fprintf(stderr, "FRAME_STATS frame=%u count=%u fps=%.2f mean_ms=%.3f max_ms=%.3f ge100=%u\n",
+			             frame, frames, 1000.0 * frames / elapsed, elapsed / frames, peak, stalls);
+			elapsed = peak = 0;
+			frames = stalls = 0;
+		}
+	}
 	if (!on) return;
-	static auto last = std::chrono::steady_clock::now();
-	const auto  now  = std::chrono::steady_clock::now();
-	const auto  ms   = std::chrono::duration<double, std::milli>(now - last).count();
-	last             = now;
 	std::fprintf(stderr, "FRAMETIME frame=%u ms=%.1f\n", frame, ms);
 	Common::SlowFrame::Report(frame, ms); // KYTY_TRACE_SLOW_FRAMES
 }
@@ -1332,7 +1558,9 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	// The renderer lock stays in presentation (upstream d58aefde4 removed it): it also orders the present scheduler
 	// below with Impl::Present, which takes it under present_mutex, so this path must not take present_mutex inside it.
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
-	TraceFrameTime(DebugPresentCount().fetch_add(1) + 1);
+	const auto present_frame = DebugPresentCount().fetch_add(1) + 1;
+	Common::AdoptEventGuard::OnFramePresented(present_frame);
+	TraceFrameTime(present_frame);
 	SyncTimeline::NoteFrame(DebugPresentCount().load()); // KYTY_TRACE_SYNC_TIMELINE
 	frame->Configure(m_impl->window.graphic_ctx, {width, height}, format);
 	vk::ClearColorValue clear {};
@@ -1340,7 +1568,10 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	if (producer != nullptr) {
 		EXIT_IF(producer->IsInvalid());
 		frame->Clear(*producer, clear);
+		frame->producer_tick = m_impl->renderer.GetCommandScheduler().CurrentTick();
 	} else {
+		frame->producer_tick = 0;
+		Common::LockGuard ps_lock(m_impl->present_scheduler_mutex);
 		auto& command = m_impl->present_scheduler.BeginCommand();
 		frame->Clear(command, clear);
 		frame->present_tick = m_impl->present_scheduler.Submit();
@@ -1408,6 +1639,9 @@ void Presenter::ClearLayer(int bus) {
 
 void Presenter::Impl::Present() {
 	KYTY_PROFILER_FUNCTION();
+	const uint64_t r3_present_begin_qpc = (Common::R3Diag::FrameEnabled() || Common::R3Diag::FlowEnabled())
+	                                          ? Common::R3Diag::NowQpc()
+	                                          : 0ull;
 	window.graphic_ctx.presented_frames.fetch_add(1, std::memory_order_relaxed);
 
 	const auto overlay_visual = GetSystemOverlayVisualState();
@@ -1430,24 +1664,35 @@ void Presenter::Impl::Present() {
 		}
 		{
 			// The renderer lock stays here (upstream d58aefde4 dropped it from presentation and relies on present_mutex
-			// and queue_mutex only); our renderer and KYTY_TRACE_PERF render_lock statistics keep it.
+			// and queue_mutex only); our renderer and KYTY_TRACE_PERF render_lock statistics keep it unless
+			// KYTY_PERF_PRESENT_UNLOCK_RENDER=1 and no overlay draw is requested.
+			const bool sw_lamp=ShadowWatch::visible();
+            const bool need_render_lock =
+			    !PresentUnlockRenderEnabled() || overlay_visual.active || sw_lamp || PerformanceOverlayEnabled();
 			std::optional<Common::LockGuard> render_lock_holder;
 			const auto lock_start = std::chrono::steady_clock::now(); // KYTY_TRACE_PERF: RenderLockStats
-			{
+			if (need_render_lock) {
 				KYTY_PROFILER_BLOCK("Present::RenderLock");
 				render_lock_holder.emplace(renderer.GetMutex());
 			}
+			Common::LockGuard ps_lock(present_scheduler_mutex);
 			const auto lock_got = std::chrono::steady_clock::now();
 			KYTY_PROFILER_BLOCK("Present::RecordSubmit");
 			auto&             command = present_scheduler.BeginCommand();
 			// The performance panel (F2) is drawn by the same pass.
 			const bool draw_system_overlay =
-			    (overlay_visual.active || PerformanceOverlayEnabled()) &&
+			    (overlay_visual.active || sw_lamp || PerformanceOverlayEnabled()) &&
 			    swapchain.PrepareSystemOverlay();
 			swapchain.RecordPresentCommands(present_scheduler, command, layers[0].frame, layers[1],
 			                                draw_system_overlay);
 			const auto submit_start = std::chrono::steady_clock::now();
-			const auto tick = swapchain.Submit(present_scheduler);
+			uint64_t max_producer_tick = 0;
+			for (const auto& layer: layers) {
+				if (layer.frame != nullptr) {
+					max_producer_tick = std::max(max_producer_tick, layer.frame->producer_tick);
+				}
+			}
+			const auto tick = swapchain.Submit(present_scheduler, max_producer_tick);
 			for (const auto& layer: layers) {
 				if (layer.frame != nullptr) {
 					layer.frame->present_tick = tick;
@@ -1478,6 +1723,54 @@ void Presenter::Impl::Present() {
 
 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
 		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+		{
+			auto&          c         = Common::R3Diag::GetCounters();
+			const bool     is_blank  = (main_frame == nullptr || main_frame->blank);
+			// M01 (ASTRA-63): read the flip_id carried by the presented Frame itself instead of a racing global counter.
+			const uint64_t cur_flip  =
+			    (!is_blank && main_frame->flip_id != 0) ? main_frame->flip_id : c.active_flip_id.load(std::memory_order_acquire);
+			const uint64_t prev_flip = is_blank ? cur_flip : c.last_presented_flip_id.exchange(cur_flip, std::memory_order_acq_rel);
+			const bool     is_repeat = (!is_blank && cur_flip == prev_flip);
+			if (is_blank) c.blank_presents.fetch_add(1, std::memory_order_relaxed);
+			if (is_repeat) c.repeat_presents.fetch_add(1, std::memory_order_relaxed);
+			const uint64_t pseq = c.present_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+			if (Common::R3Diag::FrameEnabled() || Common::R3Diag::FlowEnabled()) {
+				const uint64_t qpc_end = Common::R3Diag::NowQpc();
+				if (Common::R3Diag::FrameEnabled()) {
+					Common::R3Diag::FrameRow row {};
+					row.present_id             = pseq;
+					row.qpc_present            = qpc_end;
+					row.active_flip_id         = cur_flip;
+					row.swapchain_img          = swapchain.CurrentImageIndex();
+					row.is_blank               = is_blank ? 1u : 0u;
+					row.is_repeat              = is_repeat ? 1u : 0u;
+					row.guest_draws_in         = c.guest_draws_in.load(std::memory_order_relaxed);
+					row.host_draws_issued      = c.host_draws_issued.load(std::memory_order_relaxed);
+					row.host_draws_skipped_pso = c.host_draws_skipped_pso.load(std::memory_order_relaxed);
+					row.guest_dispatches_in    = c.guest_dispatches_in.load(std::memory_order_relaxed);
+					row.host_dispatches_issued = c.host_dispatches_issued.load(std::memory_order_relaxed);
+					row.dispatch_base_expanded = c.dispatch_base_expanded.load(std::memory_order_relaxed);
+					row.host_dispatches_zero   = c.host_dispatches_skipped_zero.load(std::memory_order_relaxed);
+					row.unique_flips           = c.unique_flips.load(std::memory_order_relaxed);
+					row.blank_presents         = c.blank_presents.load(std::memory_order_relaxed);
+					row.repeat_presents        = c.repeat_presents.load(std::memory_order_relaxed);
+					Common::R3Diag::Store::Instance().RecordFrame(row);
+				}
+				if (Common::R3Diag::FlowEnabled()) {
+					static std::atomic<uint64_t> flow_seq {0};
+					Common::R3Diag::FlowRow frow {};
+					frow.seq            = flow_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+					frow.kind           = 1u; // present
+					frow.queue          = 1u; // present
+					frow.active_flip_id = cur_flip;
+					frow.present_id     = pseq;
+					frow.reason         = (is_blank ? 1u : 0u) | (is_repeat ? 2u : 0u);
+					frow.qpc_begin      = r3_present_begin_qpc;
+					frow.qpc_end        = qpc_end;
+					Common::R3Diag::Store::Instance().RecordFlow(frow);
+				}
+			}
+		}
 		return;
 	}
 	LOGF("Vulkan presentation retry exhausted; dropping frame\n");

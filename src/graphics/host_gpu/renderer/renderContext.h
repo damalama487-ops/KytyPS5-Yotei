@@ -63,6 +63,7 @@ public:
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
+	[[nodiscard]] bool TryHandleWriteOverlay(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 	// Image read coherence (textureCache.cpp). Serve: a guest thread's read of an armed page; it waits for the GPU itself.
 	// Lift: opens the pages now, for anything else, and they stay open until the image's next write.
 	void ServeImageRead(uint64_t vaddr);

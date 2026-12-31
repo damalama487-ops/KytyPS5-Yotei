@@ -1,3 +1,4 @@
+#include "common/vramAnomalyLog.h"
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "common/profiler.h"
 #include "graphics/guest_gpu/command_processor/passCensus.h"
@@ -116,6 +117,8 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
 	const uint64_t wb_wait_ns = static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - block_start).count());
+    if (Common::VramAnomaly::Enabled())
+        Common::VramAnomaly::WaitSample(tick,wb_wait_ns,static_cast<int>(result));
 	PassCensus::t_wait_ns += wb_wait_ns; // KYTY_TRACE_PASS_CENSUS
 	if (WaitBreakdown::Enabled()) WaitBreakdown::RecordWait(wb_wait_ns, PerfIsGpuThread());
 	if (GpuTimer::Enabled() && GpuTimer::TimelineCpuActive()) GpuTimer::NoteCpuWait('f', block_start); // KYTY_TRACE_GPU_TIMELINE

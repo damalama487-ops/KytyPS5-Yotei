@@ -1,17 +1,26 @@
+// Modified 2026-12-20: DLFAIL restore compute image layouts, bindings and hazard barrier on NGX failure (GPL-2.0-only).
+#include "common/vramAnomalyLog.h"
 #include "graphics/host_gpu/renderer/memoryAudit.h"
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
+#include "common/r3Diagnostics.h"
 #include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/host_gpu/renderer/cleanDraws.h"
 #include "graphics/host_gpu/renderer/debugSample.h"
+#include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/refCapture.h"
 #include "graphics/host_gpu/renderer/renderComputeTrace.h"
 #include "graphics/guest_gpu/chunkLead.h"
 #include "graphics/host_gpu/renderer/twinDispatch.h"
 #include "graphics/host_gpu/renderer/gpuTimer.h"
 #include "graphics/host_gpu/renderer/scaleChainTrace.h"
+#include "graphics/host_gpu/renderer/dlss/dlssNgxBridge.h"
+#include "graphics/host_gpu/renderer/dlss/dlssFsr3Parser.h"
+#include "graphics/presentation/streamlineDlss.h"
 #include "graphics/host_gpu/gpuCheckpoints.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/computeOptFlags.h"
+#include "common/cutsceneVisualFlags.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/envRead.h"
@@ -20,6 +29,7 @@
 #include "common/profiler.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include <cstring>
 #include <optional>
 #include "common/threads.h"
 #include "graphics/guest_gpu/chunkCensus.h"
@@ -40,6 +50,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
+#include "graphics/host_gpu/renderer/pipeline/decalGate.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 
@@ -53,6 +64,7 @@
 #include <span>
 #include <vector>
 
+#include "common/gateLight.h"
 namespace Libs::Graphics {
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
                                  GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
@@ -95,6 +107,7 @@ static void RecordHtileRewriteClear(TextureCache& cache, const ShaderComputeInpu
 		meta_size = descriptor.GetSize();
 	}
 	if (meta != 0 && cache.ClearMetaRmw(meta, meta_size, program.shader_hash)) {
+        if (ShadowWatch::on()) ShadowWatch::record("HTILE",meta,meta_size,0,0,program.shader_hash);
 		static std::atomic<uint32_t> logged {0};
 		if (logged.fetch_add(1, std::memory_order_relaxed) < 16u) {
 			std::fprintf(stderr, "HTILE_RMW_CLEAR hash=%016llx meta=0x%llx frame=%u" "\n",
@@ -327,6 +340,576 @@ static void FullMemoryBarrier(vk::CommandBuffer vk_buffer) {
 	vk_buffer.pipelineBarrier2(dependency);
 }
 
+namespace {
+// Diagnostics E + Variant B/C bind state epoch and run-local 4 KiB page dedup (Bounded DWB).
+std::atomic<uint64_t> g_compute_bind_epoch {1};
+thread_local bool     g_in_pure_compute_run = false;
+std::atomic<uint32_t> g_dump_seq {0};
+std::atomic<bool>     g_dump_last_was_compute {false};
+std::atomic<uint32_t> g_dump_frame_seen {UINT32_MAX};
+
+// Variant D: Particle Finalize shader hashes and target DrawIndirect buffer slot.
+constexpr uint64_t kPfClear = 0xd96ad85984ac34b8ull; // V#[0]
+constexpr uint64_t kPfCull  = 0x525a55d3242304c9ull; // V#[1]
+constexpr uint64_t kPfScan  = 0x68beec32ff5a4babull; // V#[0]
+constexpr uint64_t kPfScat  = 0x01025cd5c3102c4cull; // V#[1]
+
+struct AddrRange {
+	uint64_t start = 0;
+	uint64_t end   = 0;
+};
+
+[[nodiscard]] bool RangesOverlap(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size) noexcept {
+	if (a == 0u || a_size == 0u || b == 0u || b_size == 0u) return false;
+	const uint64_t a_end = (a + a_size > a) ? (a + a_size) : UINT64_MAX;
+	const uint64_t b_end = (b + b_size > b) ? (b + b_size) : UINT64_MAX;
+	return a < b_end && b < a_end;
+}
+
+[[nodiscard]] bool IsPfHash(uint64_t hash, uint32_t& di_slot_out) noexcept {
+	switch (hash) {
+		case kPfClear: di_slot_out = 0u; return true;
+		case kPfCull:  di_slot_out = 1u; return true;
+		case kPfScan:  di_slot_out = 0u; return true;
+		case kPfScat:  di_slot_out = 1u; return true;
+		default: return false;
+	}
+}
+
+[[nodiscard]] uint64_t ExtractBufferAddress(const ShaderRecompiler::IR::ResourceSnapshot& snap,
+                                            uint32_t resource_index, uint64_t& size_out) noexcept {
+	size_out = 0;
+	if (resource_index >= snap.buffers.size()) return 0;
+	const auto& val = snap.buffers[resource_index];
+	if (val.dword_count < 4u) return 0;
+	ShaderBufferResource desc {};
+	std::memcpy(&desc, val.dwords.data(), sizeof(desc));
+	size_out = desc.GetSize();
+	return desc.Base48();
+}
+
+[[nodiscard]] bool IsPureBufferComputeCached(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                             bool lds_storage) noexcept {
+	struct Entry {
+		const ShaderRecompiler::IR::CompiledShaderInfo* ptr  = nullptr;
+		bool                                            pure = false;
+	};
+	thread_local std::array<Entry, 64> cache {};
+	thread_local uint32_t              next_slot = 0;
+	if (lds_storage) return false;
+	for (const auto& e: cache) {
+		if (e.ptr == &program) return e.pure;
+	}
+	bool pure = program.info.images.empty() && !program.info.uses_image_heap && !program.info.uses_gds &&
+	            !program.has_address_writes &&
+	            program.bindings.descriptor_counts[static_cast<size_t>(
+	                ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] == 0u &&
+	            program.bindings.descriptor_counts[static_cast<size_t>(
+	                ShaderRecompiler::IR::DescriptorBindingKind::Gds)] == 0u &&
+	            program.shader_hash != 0x2bd3cd129405f9a9ull;
+	if (pure) {
+		for (const auto& b: program.info.buffers) {
+			if (b.append_counter != ShaderRecompiler::IR::BufferResource::NoAppendCounter) {
+				pure = false;
+				break;
+			}
+		}
+	}
+	cache[next_slot] = Entry {&program, pure};
+	next_slot        = (next_slot + 1u) % static_cast<uint32_t>(cache.size());
+	return pure;
+}
+
+[[nodiscard]] uint32_t CountWrittenPages4k(const PreparedBindings& prepared,
+                                          const ShaderRecompiler::IR::CompiledShaderInfo& program) noexcept {
+	std::array<uint64_t, 64> pages {};
+	uint32_t                 count = 0;
+	for (const auto& b: program.info.buffers) {
+		if (!b.written || b.descriptor_index == UINT32_MAX || b.descriptor_index >= prepared.buffer_sources.size()) {
+			continue;
+		}
+		const auto& src = prepared.buffer_sources[b.descriptor_index];
+		if (src.address == 0u || src.size == 0u) continue;
+		const uint64_t lo = src.address & ~uint64_t {0xfffu};
+		const uint64_t hi = (src.address + src.size - 1u) & ~uint64_t {0xfffu};
+		for (uint64_t p = lo; p <= hi; p += 0x1000u) {
+			bool seen = false;
+			for (uint32_t i = 0; i < count; ++i) {
+				if (pages[i] == p) {
+					seen = true;
+					break;
+				}
+			}
+			if (!seen) {
+				if (count < pages.size()) {
+					pages[count++] = p;
+				} else {
+					return count + 1u;
+				}
+			}
+		}
+	}
+	return count;
+}
+
+void DumpComputeRunRow(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                       const PreparedBindings& prepared, uint32_t gx, uint32_t gy, uint32_t gz,
+                       uint32_t mode, bool pure, bool indirect) noexcept {
+	const uint32_t df = Common::ComputeOpt::DumpFrame();
+	if (df == 0u) return;
+	const uint32_t frame = DebugPresentCount().load(std::memory_order_relaxed);
+	if (frame != df) return;
+	if (g_dump_frame_seen.load(std::memory_order_relaxed) != df) {
+		g_dump_frame_seen.store(df, std::memory_order_relaxed);
+		g_dump_seq.store(0u, std::memory_order_relaxed);
+	}
+	uint32_t n_written = 0;
+	for (const auto& b: program.info.buffers) {
+		if (b.written) ++n_written;
+	}
+	const uint32_t seq     = g_dump_seq.fetch_add(1u, std::memory_order_relaxed);
+	const uint32_t w_pages = CountWrittenPages4k(prepared, program);
+	const size_t   n_srt   = prepared.runtime != nullptr && prepared.runtime->resources != nullptr
+	                             ? prepared.runtime->resources->flattened_srt.size()
+	                             : 0u;
+	g_dump_last_was_compute.store(true, std::memory_order_relaxed);
+	std::fprintf(stderr,
+	             "COMPUTE_RUN_ROW seq=%u hash=%016llx gx=%u gy=%u gz=%u mode=%x pure=%u ind=%u n_buf=%zu n_w=%u n_img=%zu n_srt=%zu w_pages=%u\n",
+	             seq, static_cast<unsigned long long>(program.shader_hash), gx, gy, gz, mode,
+	             pure ? 1u : 0u, indirect ? 1u : 0u, program.info.buffers.size(), n_written,
+	             program.info.images.size(), n_srt, w_pages);
+}
+} // namespace
+
+void NotifyComputeBindStateBroken() noexcept {
+	g_compute_bind_epoch.fetch_add(1u, std::memory_order_relaxed);
+}
+
+// Variant C (KYTY_PERF_COMPUTE_RUN=1): run-local O(1) 4 KiB page dedup for TextureCache::InvalidateMemoryFromGPU.
+// Returns true if at least one 4 KiB page in [address, address + size) has not yet been invalidated in this run.
+bool RunPageDedupShouldInvalidate(uint64_t address, uint64_t size) noexcept {
+	if (!g_in_pure_compute_run || address == 0u || size == 0u) return true;
+	struct Slot {
+		uint64_t epoch = 0;
+		uint64_t page  = 0;
+	};
+	constexpr uint32_t           kSlots = 256u;
+	constexpr uint32_t           kMask  = kSlots - 1u;
+	thread_local std::array<Slot, kSlots> table {};
+	const uint64_t epoch = g_compute_bind_epoch.load(std::memory_order_relaxed);
+	const uint64_t lo    = address >> 12u;
+	const uint64_t hi    = (address + size - 1u) >> 12u;
+	if (hi - lo >= 16u) return true;
+	bool need = false;
+	for (uint64_t p = lo; p <= hi; ++p) {
+		uint32_t idx = static_cast<uint32_t>((p * 0x9E3779B97F4A7C15ull) >> 56u) & kMask;
+		bool     found = false;
+		uint32_t empty = kSlots;
+		for (uint32_t probe = 0; probe < 8u; ++probe) {
+			const uint32_t i = (idx + probe) & kMask;
+			if (table[i].epoch == epoch && table[i].page == p) {
+				found = true;
+				break;
+			}
+			if (table[i].epoch != epoch && empty == kSlots) {
+				empty = i;
+			}
+		}
+		if (!found) {
+			need = true;
+			const uint32_t dst = (empty < kSlots) ? empty : idx;
+			table[dst]         = Slot {epoch, p};
+		}
+	}
+	return need;
+}
+
+void NoteComputeRunBreak(const char* kind) noexcept {
+	BufferCache::InvalidateComputeWriteCache();
+	if (g_dump_last_was_compute.exchange(false, std::memory_order_relaxed)) {
+		const uint32_t seq = g_dump_seq.load(std::memory_order_relaxed);
+		std::fprintf(stderr, "COMPUTE_RUN_BREAK kind=%s seq=%u\n", kind, seq);
+	}
+}
+
+struct PendingPfEntry {
+	uint64_t                                   shader_hash   = 0;
+	uint64_t                                   di_addr       = 0;
+	uint64_t                                   di_size       = 0;
+	uint64_t                                   submit_id     = 0;
+	uint32_t                                   gx            = 0;
+	uint32_t                                   gy            = 0;
+	uint32_t                                   gz            = 0;
+	uint32_t                                   mode          = 0;
+	bool                                       async_compute = false;
+	ShaderProgram                              compute_program {};
+	ShaderComputeInputInfo                     input_info {};
+	ShaderRecompiler::IR::ResourceSnapshot     snapshot {};
+	ShaderRecompiler::IR::ResourceSpecialization specialization {};
+	bool                                       has_specialization = false;
+	std::vector<AddrRange>                     written_ranges;
+};
+
+struct RenderExecutor::PendingPfState {
+	std::vector<PendingPfEntry> entries;
+	// Dry-run / live telemetry per presented frame.
+	uint32_t frame         = UINT32_MAX;
+	uint32_t total         = 0;
+	uint32_t dead          = 0;
+	uint32_t live_draw     = 0;
+	uint32_t flush_submit  = 0;
+	uint32_t flush_compute = 0;
+	uint32_t flush_readmem = 0;
+	uint32_t flush_other   = 0;
+
+	void RollFrame(uint32_t now, int mode) noexcept {
+		if (frame == now) return;
+		if (frame != UINT32_MAX && total != 0u) {
+			std::fprintf(stderr,
+			             "DEAD_PF_STATS mode=%d frame=%u total=%u dead=%u live_draw=%u flush_submit=%u flush_compute=%u flush_readmem=%u flush_other=%u\n",
+			             mode, frame, total, dead, live_draw, flush_submit, flush_compute, flush_readmem, flush_other);
+		}
+		frame         = now;
+		total         = 0;
+		dead          = 0;
+		live_draw     = 0;
+		flush_submit  = 0;
+		flush_compute = 0;
+		flush_readmem = 0;
+		flush_other   = 0;
+	}
+};
+
+void RenderExecutor::EnsurePfHooksInstalled() {
+	if (m_pf_hooks_installed) return;
+	m_pf_hooks_installed = true;
+	m_pending_pf_state   = {new PendingPfState {}, [](PendingPfState* s) { delete s; }};
+	m_context.GetCommandScheduler().SetPfHardFlushHook([this] {
+		if (!m_flushing_pf) FlushAllPendingPf("submit");
+	});
+	BufferCache::SetPfFlushHook(this, [](void* user, uint64_t vaddr, uint64_t size) {
+		auto* self = static_cast<RenderExecutor*>(user);
+		if (self != nullptr && !self->m_flushing_pf) {
+			self->FlushPendingPfForRange(vaddr, size, "readmem");
+		}
+	});
+}
+
+void RenderExecutor::ExecuteDeferredPfEntry(PendingPfEntry& entry, CommandBuffer& buffer) {
+	// Rebind pointers to entry's owned snapshot & specialization.
+	entry.input_info.stage.resources      = &entry.snapshot;
+	entry.input_info.stage.specialization = entry.has_specialization ? &entry.specialization : nullptr;
+	entry.input_info.stage.stagef_record  = nullptr;
+
+	Common::VramAnomaly::CommandScope diag_command("Deferred",0,entry.compute_program.id);
+    if (diag_command.active) Common::VramAnomaly::CurrentContext().frame=DebugPresentCount().load();
+	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(entry.input_info, entry.compute_program);
+	PreparedBindings  bindings {};
+	PreparedBindings* descriptor_stage = &bindings;
+	PrepareBindings(entry.input_info.stage, bindings);
+	FindBuffers(std::span {&descriptor_stage, 1u});
+	RebindBuffers(bindings);
+	auto vk_buffer = buffer.Handle();
+	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+	               std::span {&descriptor_stage, 1u});
+	const bool after_dispatch = ComputeAccessPending() && ComputeHazardCovered() &&
+	                            bindings.shared_memory.buffer == nullptr;
+	if (!after_dispatch) {
+		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		NoteComputeHazardBarrier();
+	}
+	const uint64_t epoch = g_compute_bind_epoch.load(std::memory_order_relaxed);
+	const bool     skip_bind = Common::ComputeOpt::ComputeCct() && m_last_op_was_pure_compute &&
+	                       m_last_compute_cmdbuf == vk_buffer &&
+	                       m_last_compute_pipeline == pipeline.pipeline &&
+	                       m_last_compute_epoch == epoch;
+	if (!skip_bind) {
+		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+		m_last_compute_cmdbuf      = vk_buffer;
+		m_last_compute_pipeline    = pipeline.pipeline;
+		m_last_compute_epoch       = epoch;
+		m_last_op_was_pure_compute = Common::ComputeOpt::ComputeCct();
+	}
+	vk_buffer.dispatch(entry.gx, entry.gy, entry.gz);
+	Common::R3Diag::GetCounters().host_dispatches_issued.fetch_add(1, std::memory_order_relaxed);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	m_context.GetBufferCache().NoteCommandEmitted();
+	SetComputeAccessPending();
+}
+
+void RenderExecutor::FlushPendingPfForRange(uint64_t addr, uint64_t size, const char* reason) {
+	if (!m_pending_pf_state || m_pending_pf_state->entries.empty() || m_flushing_pf) return;
+	auto& st       = *m_pending_pf_state;
+	const int mode = Common::ComputeOpt::DeadPfElision();
+	st.RollFrame(DebugPresentCount().load(std::memory_order_relaxed), mode);
+
+	bool any_match = false;
+	for (const auto& e: st.entries) {
+		if (RangesOverlap(addr, size, e.di_addr, e.di_size)) {
+			any_match = true;
+			break;
+		}
+		for (const auto& w: e.written_ranges) {
+			if (RangesOverlap(addr, size, w.start, w.end - w.start)) {
+				any_match = true;
+				break;
+			}
+		}
+		if (any_match) break;
+	}
+	if (!any_match) return;
+
+	// Fail-closed: preserve strict FIFO ordering by flushing all entries up to the latest matching entry,
+	// or simply all matching entries (for PF all writes are isolated per system except shared pools; flushing all
+	// guarantees strict order against the reader!).
+	const uint32_t flushed = static_cast<uint32_t>(st.entries.size());
+	if (std::strcmp(reason, "draw_indirect_args") == 0 || std::strcmp(reason, "draw_indirect_count") == 0) {
+		st.live_draw += flushed;
+	} else if (std::strcmp(reason, "readmem") == 0) {
+		st.flush_readmem += flushed;
+	} else if (std::strcmp(reason, "compute") == 0) {
+		st.flush_compute += flushed;
+	} else {
+		st.flush_other += flushed;
+	}
+	std::vector<PendingPfEntry> todo;
+	todo.swap(st.entries);
+	BufferCache::SetPendingPfCount(0u);
+	if (mode == 2) {
+		m_flushing_pf = true;
+		auto& sched = m_context.GetCommandScheduler();
+		if (sched.Active()) {
+			auto& cmd = sched.Current();
+			cmd.EndRendering();
+			for (auto& e: todo) {
+				ExecuteDeferredPfEntry(e, cmd);
+			}
+		}
+		m_flushing_pf = false;
+	}
+}
+
+void RenderExecutor::FlushAllPendingPf(const char* reason) {
+	if (!m_pending_pf_state || m_pending_pf_state->entries.empty() || m_flushing_pf) return;
+	auto& st       = *m_pending_pf_state;
+	const int mode = Common::ComputeOpt::DeadPfElision();
+	st.RollFrame(DebugPresentCount().load(std::memory_order_relaxed), mode);
+	const uint32_t flushed = static_cast<uint32_t>(st.entries.size());
+	if (std::strcmp(reason, "submit") == 0) {
+		st.flush_submit += flushed;
+	} else if (std::strcmp(reason, "compute") == 0) {
+		st.flush_compute += flushed;
+	} else if (std::strcmp(reason, "readmem") == 0) {
+		st.flush_readmem += flushed;
+	} else {
+		st.flush_other += flushed;
+	}
+	std::vector<PendingPfEntry> todo;
+	todo.swap(st.entries);
+	BufferCache::SetPendingPfCount(0u);
+	if (mode == 2) {
+		m_flushing_pf = true;
+		auto& sched = m_context.GetCommandScheduler();
+		if (sched.Active()) {
+			auto& cmd = sched.Current();
+			cmd.EndRendering();
+			for (auto& e: todo) {
+				ExecuteDeferredPfEntry(e, cmd);
+			}
+		}
+		m_flushing_pf = false;
+	}
+}
+
+// До CommitBindings, под блокировкой кэша. Переход к чтению выполнит общий путь.
+void TextureCache::WgWetRead(CommandBuffer& command, ImageId id, const ImageDesc& desc) {
+    const unsigned mode=WgWet::Mode();
+    if (!mode || !id || command.IsInvalid() || desc.type!=BindingType::Texture) return;
+    std::scoped_lock lock{m_lock};
+    auto* p=m_slot_images.try_get(id);
+    if (!p || !p->registered || p->depth_id || p->binding.needs_rebind) return;
+    auto& image=*p;
+    const auto& info=image.info;
+    // Проверяем тот же формат и аспект, что Image::FindView при привязке T#6.
+    // В исходном TextureViewInfo аспект ещё eColor даже для выборки глубины.
+    const auto v=image.NormalizeView(desc.view_info);
+    const auto base=info.data.address;
+    const auto meta=info.metadata.range.address;
+    const auto frame=DebugPresentCount().load(std::memory_order_relaxed);
+    const auto version=image.content_serial;
+    const auto it=m_surface_metas.find(meta);
+    const bool match=it!=m_surface_metas.end() && it->second.type==MetaDataInfo::Type::HTile;
+    const bool shape=match && HtileSliceClearMode()!=0 && it->second.layers==1 &&
+        it->second.size==WgWet::meta_size && info.metadata.range.size==WgWet::meta_size &&
+        info.metadata.kind==ImageMetadataKind::Htile && info.data.size==WgWet::size &&
+        desc.info.data==info.data && info.extent.width==1024 && info.extent.height==1024 &&
+        info.extent.depth==1 && info.resources.levels==1 && info.resources.layers==1 &&
+        info.samples==1 && !info.HasStencil() && image.backing.image && image.backing.samples==1 &&
+        image.backing.layers==1 && image.backing.mip_levels==1 &&
+        image.backing.format==vk::Format::eD32Sfloat && v.format==image.backing.format &&
+        v.aspect==vk::ImageAspectFlagBits::eDepth && !v.base_layer && !v.base_level &&
+        v.layer_count==1 && v.level_count==1 && image.usage.depth_target;
+    const bool pending=match && it->second.SliceCleared(0);
+    const auto state=match ? it->second.wg_wet : WgWet::State{};
+    const auto why=state.Check(mode,base,image.serial,frame,version,shape,pending,
+                               image.IsCpuDirty() || image.IsBufferModified());
+    const bool capture=GateSeq::active && GateSeq::active->window<1000000 && GateSeq::WetMode()==2;
+    if (pending && state.serial && why==WgWet::Shape) {
+        static std::atomic_uint failures {};
+        if (failures.fetch_add(1,std::memory_order_relaxed)<6) {
+            std::fprintf(stderr,"WG_WET_SHAPE owner=%d address=%d range=%d fmt=%d aspect=%d layers=%u levels=%u usage=%d image=%d samples=%u backing_layers=%u backing_levels=%u base_layer=%u base_level=%u\n",
+                int(state.owner==image.serial),int(state.base==base),int(desc.info.data==info.data),
+                int(v.format==image.backing.format),int(v.aspect==vk::ImageAspectFlagBits::eDepth),
+                unsigned(v.layer_count),unsigned(v.level_count),int(image.usage.depth_target),int(bool(image.backing.image)),
+                unsigned(image.backing.samples),unsigned(image.backing.layers),unsigned(image.backing.mip_levels),
+                unsigned(v.base_layer),unsigned(v.base_level));
+        }
+    }
+    if (capture && (why==WgWet::Apply || why==WgWet::Observe))
+        GateSeq::read(command.Handle(),image,WgWet::shader,6,'X');
+    if (why==WgWet::Apply) {
+        auto& m=it->second;
+        m.wg_wet.Consume(why,m,[&] {
+            vk::ClearValue value{};
+            value.depthStencil=vk::ClearDepthStencilValue{0.0f,0u};
+            ClearImage(command,id,image.backing.format,{vk::ImageAspectFlagBits::eDepth,0,1,0,1},value);
+        },[&]{ BumpMetaEpoch(); });
+    }
+    static std::atomic_uint64_t counts[WgWet::Count]{};
+    const auto n=1+counts[why].fetch_add(1,std::memory_order_relaxed);
+    if (capture || n<=8 || (n&(n-1))==0 || n%512==0) {
+        static constexpr const char* names[]={"off","shape","no_clear","unproven","changed","unknown_z","dirty","observe","apply"};
+        using U=unsigned long long;
+        std::fprintf(stderr,"WG_WET frame=%u mode=%u event=%s n=%llu base=%llx meta=%llx pending=%u zero=%u "
+                     "stamp=%u arm=%llu before=%llu after=%llu window=%u ix=%u\n",
+                     frame,mode,names[why],U(n),U(base),U(meta),unsigned(pending),unsigned(state.zero),
+                     state.stamp,U(state.serial),U(version),U(image.content_serial),
+                     capture?GateSeq::active->window:~0u,capture?GateSeq::active->ix:~0u);
+    }
+}
+
+static void WgWetBefore(RenderContext& ctx,CommandBuffer& cmd,
+                        const ShaderRecompiler::IR::CompiledShaderInfo& program,PreparedBindings& bindings) {
+    if (program.shader_hash!=WgWet::shader || !WgWet::Mode() ||
+        program.info.images.size()<=6 || bindings.images.size()<=6) return;
+    const auto& resource=program.info.images[6];
+    if (!WgWet::Target(program.shader_hash,6,resource.depth_compare,resource.written)) return;
+    const auto& b=bindings.images[6];
+    for (size_t i=0;i<bindings.images.size();++i)
+        if (i!=6 && bindings.images[i].image_id==b.image_id &&
+            bindings.images[i].desc.type==TextureCache::BindingType::Storage) return;
+    ctx.GetTextureCache().WgWetRead(cmd,b.image_id,b.desc);
+}
+
+// Выборка перед чтением для известных стадий и после записи для экранных вычислительных буферов.
+static void SequenceBindings(RenderContext& ctx,vk::CommandBuffer cmd,
+                             const ShaderRecompiler::IR::CompiledShaderInfo& program,PreparedBindings& bindings,bool after) {
+    auto& a=*GateSeq::active;
+    if(!after)++a.dispatch;
+    const auto hash=program.shader_hash;
+    const bool screen=hash==0x728cb4935198d722ull || hash==0xb90e2024732c6111ull;
+    const bool combine=hash==0x3b9d96bf1ea203beull;
+    // Состояние до сравнения глубины и записи цвета. Не вызывать поиск текстур из диагностики.
+    const auto wet_mode=GateSeq::WetMode();
+    if(wet_mode && a.window<1000000){
+        const bool wet=hash==0x84f5a0d3f1b8fe6aull;
+        const bool fog=hash==0x2b6417d1a9a30084ull;
+        const bool light=hash==0xa2a4f71136296227ull;
+        const bool prep=hash==0x5e221bbbc179b208ull;
+        if(wet || fog || light || prep){
+            for(uint32_t i=0;i<program.info.images.size();++i){
+                const auto& im=program.info.images[i];
+                const bool cmp=(wet||fog) && !after && im.depth_compare;
+                const bool albedo=wet && ((i==12 && !after)||i==16);
+                const bool shade=(light && after && i==16)||(prep && !after && i==3);
+                if(!cmp && !albedo && !shade)continue;
+                if(i>=bindings.images.size() || !bindings.images[i].image_id){
+                    std::fprintf(stderr,"WET_MISSING w=%u ix=%u dispatch=%u hash=%016llx i=%u\n",
+                        a.window,a.ix,a.dispatch,(unsigned long long)hash,i);
+                    continue;
+                }
+                const auto& tex=bindings.images[i];
+                auto& img=ctx.GetTextureCache().GetImage(tex.image_id);
+                const auto& want=tex.desc.view_info;
+                const auto view=tex.mip_views.empty()?tex.image_view:tex.mip_views.front();
+                const ImageViewInfo* cached=nullptr;
+                for(const auto& item:img.views)if(item.view==view){cached=&item.info;break;}
+                const auto n=a.taps.size();
+                const char role=cmp?'D':prep?'P':after?'W':i==16?'B':'I';
+                // В первом режиме карту глубины только идентифицируем. Читаем цвет после wetness.
+                const bool sample=shade || (wet && i==16 && after) ||
+                    (wet_mode==2 && wet && (cmp || (i==12 && !after)));
+                if(sample && cached && !cached->base_layer && !cached->base_level &&
+                   tex.layout!=vk::ImageLayout::eUndefined)
+                    GateSeq::read(cmd,img,hash,i,role);
+                const auto kind=ShaderRecompiler::IR::DescriptorBindingForImage(im);
+                std::fprintf(stderr,
+                    "WET_BIND w=%u ix=%u dispatch=%u hash=%016llx i=%u role=%c vk=%u index=%u "
+                    "object=%p view=%llx addr=%llx bytes=%llu extent=%ux%u backing=%u requested=%u "
+                    "cached=%u aspect=%u base_level=%u base_layer=%u version=%llu mode=%u sample=%u copied=%u\n",
+                    a.window,a.ix,a.dispatch,(unsigned long long)hash,i,role,kind?unsigned(*kind):~0u,im.descriptor_index,
+                    static_cast<void*>(&img),(unsigned long long)reinterpret_cast<uintptr_t>(static_cast<VkImageView>(view)),
+                    (unsigned long long)img.info.data.address,(unsigned long long)img.info.data.size,
+                    img.backing.extent.width,img.backing.extent.height,unsigned(img.backing.format),unsigned(want.format),
+                    cached?unsigned(cached->format):0u,cached?unsigned(static_cast<VkImageAspectFlags>(cached->aspect)):0u,
+                    cached?cached->base_level:~0u,cached?cached->base_layer:~0u,
+                    (unsigned long long)img.content_serial,wet_mode,unsigned(sample),unsigned(a.taps.size()>n));
+            }
+            return;
+        }
+    }
+    if(!screen && !combine)return;
+    for(uint32_t i=0;i<bindings.images.size() && i<program.info.images.size();++i){
+        auto& b=bindings.images[i];
+        if(!b.image_id || b.layout==vk::ImageLayout::eUndefined || b.desc.view_info.base_layer!=0)continue;
+        if(screen ? (i!=6 && (after || i!=4)) : (i!=(after?16u:8u)))continue;
+        auto& target=ctx.GetTextureCache().GetImage(b.image_id);
+        const auto count=a.taps.size();
+        GateSeq::read(cmd,target,hash,i,after?'W':'S');
+        std::fprintf(stderr,"HDR_BIND window=%u ix=%u dispatch=%u bind=%u after=%d ptr=%p addr=%llx bytes=%llu fmt=%u copied=%d\n",
+            a.window,a.ix,a.dispatch,i,int(after),static_cast<void*>(&target),(unsigned long long)target.info.data.address,
+            (unsigned long long)target.info.data.size,unsigned(target.backing.format),int(a.taps.size()>count));
+    }
+}
+
+static void ShadowBindings(RenderContext& ctx,vk::CommandBuffer cmd,
+                           const ShaderRecompiler::IR::CompiledShaderInfo& program,PreparedBindings& bindings,bool after) {
+    constexpr uint64_t resolve=0xf166de5295d00708ull;
+    const auto hash=program.shader_hash;
+    const bool prep=hash==0x5e221bbbc179b208ull;
+    const bool mask=hash==0x358db4f3f031ca28ull;
+    if(!after && (hash==0x728cb4935198d722ull || hash==0xb90e2024732c6111ull))
+        GateSeq::sample(ctx.GetGraphics(),DebugPresentCount().load());
+    if(hash!=resolve && !mask && !prep)return;
+    if(after && hash==resolve && ShadowProbe::active)++ShadowProbe::active->cascades;
+    for(uint32_t i=0;i<bindings.images.size() && i<program.info.images.size();++i){
+        auto& b=bindings.images[i];
+        if(!b.image_id || b.layout==vk::ImageLayout::eUndefined || program.info.images[i].written!=after)continue;
+        if(prep && (i!=3 || after))continue;
+        if(mask && (i!=3 || !after))continue;
+        auto& image=ctx.GetTextureCache().GetImage(b.image_id);
+        const uint64_t a=image.info.data.address,n=image.info.data.size;
+        if(!after && n && (i==0 || i==5 || prep))ctx.GetTextureCache().WatchAlias(b.image_id);
+        ShadowWatch::record(after?"CS_WRITE":"CS_READ",a,n,i,b.desc.view_info.base_layer,hash);
+        if(n && a && hash==resolve && (i==0 || i==3 || i==6))
+            ShadowWatch::direct(a,n,i,ctx.GetBufferCache().WatchDirectOverlap(a,n));
+        if(!ShadowProbe::active || b.desc.view_info.base_layer!=0 || image.backing.extent.width<960)continue;
+        auto& g=ctx.GetGraphics();
+        if(prep)ShadowProbe::copy(g,cmd,image,"colorIn");
+        else if(mask)ShadowProbe::copy(g,cmd,image,"mask");
+        else if(i==0 && !after && image.backing.format==vk::Format::eR32Sfloat)
+            ShadowProbe::copy(g,cmd,image,"resolveZ");
+        else if(i==1 && !after && image.backing.format==vk::Format::eR8Uint)
+            ShadowProbe::copy(g,cmd,image,"plane");
+        else if(i==3 && !after && image.backing.format==vk::Format::eD32Sfloat &&
+                image.backing.extent.width==2048 && ShadowProbe::active->cascades<2)
+            ShadowProbe::copy(g,cmd,image,"map"+std::to_string(ShadowProbe::active->cascades+1));
+        else if(i==5 && !after)ShadowProbe::copy(g,cmd,image,"prior");
+        else if(i==6 && after && ShadowProbe::active->cascades<=4)
+            ShadowProbe::copy(g,cmd,image,"cascade"+std::to_string(ShadowProbe::active->cascades));
+    }
+}
+
 void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
                                     uint32_t thread_group_z, uint32_t mode, bool async_compute) {
@@ -446,15 +1029,106 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 
 	const auto& program   = *input_info.stage.program;
+    VillageWriter::ImageTag readProbe(program.shader_hash,1);
 	const auto& resources = *input_info.stage.resources;
-	if (ComputeTrace::ProxyPhaseOn()) ComputeTrace::ProxyPhaseNote(program.shader_hash, &resources);
+	const int   pf_mode   = Common::ComputeOpt::DeadPfElision();
+	if (pf_mode != 0 && !m_flushing_pf) {
+		EnsurePfHooksInstalled();
+		auto& st = *m_pending_pf_state;
+		st.RollFrame(DebugPresentCount().load(std::memory_order_relaxed), pf_mode);
+		uint32_t pf_di_slot = 0;
+		if (IsPfHash(program.shader_hash, pf_di_slot)) {
+			uint64_t       di_size = 0;
+			const uint64_t di_addr = ExtractBufferAddress(resources, pf_di_slot, di_size);
+			if (di_addr != 0u && di_size != 0u && program.info.images.empty() && !program.info.uses_image_heap &&
+			    !program.info.uses_gds && !program.has_address_writes && !program.info.uses_dma &&
+			    !input_info.lds_storage &&
+			    program.bindings.descriptor_counts[static_cast<size_t>(
+			        ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] == 0u) {
+				// On new Clear (d96a) for di_addr, any earlier un-read PF entries targeting the same di_addr are dead.
+				if (program.shader_hash == kPfClear) {
+					for (size_t i = 0; i < st.entries.size();) {
+						if (st.entries[i].di_addr == di_addr) {
+							++st.dead;
+							st.entries.erase(st.entries.begin() + static_cast<ptrdiff_t>(i));
+						} else {
+							++i;
+						}
+					}
+				}
+				++st.total;
+				PendingPfEntry entry;
+				entry.shader_hash   = program.shader_hash;
+				entry.di_addr       = di_addr;
+				entry.di_size       = di_size;
+				entry.submit_id     = submit_id;
+				entry.gx            = thread_group_x;
+				entry.gy            = thread_group_y;
+				entry.gz            = thread_group_z;
+				entry.mode          = mode;
+				entry.async_compute = async_compute;
+				for (uint32_t ri = 0; ri < program.info.buffers.size(); ++ri) {
+					if (!program.info.buffers[ri].written) continue;
+					uint64_t       ws = 0;
+					const uint64_t wa = ExtractBufferAddress(resources, ri, ws);
+					if (wa != 0u && ws != 0u) entry.written_ranges.push_back(AddrRange {wa, wa + ws});
+				}
+				if (pf_mode == 2) {
+					entry.compute_program = compute_program;
+					entry.input_info      = input_info;
+					entry.snapshot        = resources;
+					entry.has_specialization = (input_info.stage.specialization != nullptr);
+					if (entry.has_specialization) {
+						entry.specialization = *input_info.stage.specialization;
+					}
+					entry.input_info.stage.resources      = &entry.snapshot;
+					entry.input_info.stage.specialization = entry.has_specialization ? &entry.specialization : nullptr;
+					entry.input_info.stage.stagef_record  = nullptr;
+					st.entries.push_back(std::move(entry));
+					BufferCache::SetPendingPfCount(static_cast<uint32_t>(st.entries.size()));
+					return;
+				} else {
+					st.entries.push_back(std::move(entry));
+					BufferCache::SetPendingPfCount(static_cast<uint32_t>(st.entries.size()));
+				}
+			} else if (!st.entries.empty()) {
+				FlushAllPendingPf("compute");
+			}
+		} else if (!st.entries.empty()) {
+			if (program.info.uses_dma || program.has_address_writes) {
+				FlushAllPendingPf("compute");
+			} else {
+				for (uint32_t ri = 0; ri < program.info.buffers.size() && !st.entries.empty(); ++ri) {
+					uint64_t       rs = 0;
+					const uint64_t ra = ExtractBufferAddress(resources, ri, rs);
+					if (ra != 0u && rs != 0u) {
+						FlushPendingPfForRange(ra, rs, "compute");
+					}
+				}
+			}
+		}
+	}
+	static const bool ref_capture_env = std::getenv("KYTY_TRACE_REF_CAPTURE") != nullptr;
+	const bool pure_buf = IsPureBufferComputeCached(program, input_info.lds_storage) &&
+	                      !TwinDispatch::Enabled() && !ref_capture_env &&
+	                      !Config::GraphicsDebugDumpEnabled() && !DebugRtCollecting() &&
+	                      !DebugCaptureFrame().load(std::memory_order_relaxed) &&
+	                      !ComputeTrace::ProxyPhaseOn() && !ComputeTrace::ProxyCountsOn() &&
+	                      !ComputeTrace::GuestWatchOn() && !ComputeTrace::ObjCensusOn() &&
+	                      !ComputeTrace::GuestPokeOn() && !DebugStencilWindow();
+	const bool cct_pure = Common::ComputeOpt::ComputeCct() && pure_buf;
+	const bool run_pure = Common::ComputeOpt::ComputeRun() && pure_buf;
+	const bool dwb_pure = Common::ComputeOpt::ComputeDwb() && pure_buf;
+	const bool keep_run = cct_pure || run_pure;
+	if (!cct_pure && ComputeTrace::ProxyPhaseOn()) ComputeTrace::ProxyPhaseNote(program.shader_hash, &resources);
 	if (DispatchCensusTimer::Enabled()) census_timer.NoteDispatch(input_info, mode); // KYTY_TRACE_DISPATCH_CENSUS
 	RecordHtileRewriteClear(m_context.GetTextureCache(), input_info);
 	// upstream 01ce9738: metadata addresses can be reused as ordinary buffers, so a metadata write only records the
 	// clear state and the dispatch still runs (the guest's stores are kept).
 	if (resources.specialization_reads.empty()) {
 		UpdateComputeMetaClears(input_info, buffer);
-		if (TryConsumeComputeImageClear(input_info, buffer, thread_group_x, thread_group_y, thread_group_z, mode)) {
+		if ((!cct_pure || resources.uniform_fill.kind != ShaderRecompiler::IR::UniformFillKind::None) &&
+		    TryConsumeComputeImageClear(input_info, buffer, thread_group_x, thread_group_y, thread_group_z, mode)) {
 			ResetBindings();
 			return;
 		}
@@ -484,9 +1158,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	const bool ref_capture = RefCapture::Claim(program.shader_hash);
 	if (ref_capture) RefCapture::Prefetch(cs_regs);
 	buffer.EndRendering();
+	if (Dlss::ShouldSkipComputeBeforeBindings(program.shader_hash)) {
+		SetComputeAccessPending();
+		return;
+	}
 	census_timer.Mark(3);
 	floor_phase.Next(ChunkLead::FpD4);
 	std::optional<DispatchSubTimer> sub_timer(std::in_place, DispatchSub::Pipeline); // KYTY_TRACE_DISPATCH_CENSUS
+	Common::VramAnomaly::CommandScope diag_command("Dispatch",submit_id,compute_program.id);
+    if (diag_command.active) Common::VramAnomaly::CurrentContext().frame=DebugPresentCount().load();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	auto& bindings = m_compute_bindings;
 	PreparedBindings* descriptor_stage = &bindings;
@@ -513,22 +1193,45 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			m_context.PrepareBda();
 		}
 		sub_timer.emplace(DispatchSub::RebindImages);
-		if (program.info.uses_image_heap) {
-			m_context.GetImageHeap().Rebind(*this);
+		if (!cct_pure) {
+			if (program.info.uses_image_heap) {
+				m_context.GetImageHeap().Rebind(*this);
+			}
+			RebindImages(prepared);
 		}
-		RebindImages(prepared);
 		sub_timer.emplace(DispatchSub::SharedMemory);
-		BindSharedMemory(m_context, input_info, prepared);
+		if (!cct_pure) {
+			BindSharedMemory(m_context, input_info, prepared);
+		}
 		sub_timer.emplace(DispatchSub::RebindBuffers);
-		RebindBuffers(prepared);
+		{
+			struct RunDedupGuard {
+				bool prev;
+				bool dwb_on;
+				explicit RunDedupGuard(bool on, bool dwb) noexcept: prev(g_in_pure_compute_run), dwb_on(dwb) {
+					g_in_pure_compute_run = on;
+					if (dwb_on) BufferCache::SetComputeDwbActive(true);
+				}
+				~RunDedupGuard() noexcept {
+					if (dwb_on) BufferCache::SetComputeDwbActive(false);
+					g_in_pure_compute_run = prev;
+				}
+			} run_guard(run_pure, dwb_pure);
+			RebindBuffers(prepared);
+		}
 		sub_timer.reset();
 		if (preparation == 0u) ChunkCheckFirst(std::span {&prepared_stage, 1u}, nullptr);
 	}
 	if (chunk_check) ChunkCheckSecond(std::span {&descriptor_stage, 1u}, nullptr, true);
+	if (Common::ComputeOpt::DumpFrame() != 0u) {
+		DumpComputeRunRow(program, bindings, thread_group_x, thread_group_y, thread_group_z, mode,
+		                  IsPureBufferComputeCached(program, input_info.lds_storage), false);
+	}
 	census_timer.Mark(5);
 	floor_phase.Next(ChunkLead::FpD6);
 
 	auto              vk_buffer        = buffer.Handle();
+	WgWetBefore(m_context,buffer,program,bindings);
 	sub_timer.emplace(DispatchSub::CommitBindings);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
@@ -554,6 +1257,127 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (has_storage_writes && !after_dispatch) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
+		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		NoteComputeHazardBarrier();
+	}
+	if (StreamlineDlss::Active()) [[unlikely]] {
+		const uint64_t sh = program.shader_hash;
+		// NEVER touch Postprocessing>FSR3 prepass mask (0x7564766c31f39455, read by Bloom)
+		// or generic clear (0x2bd3cd129405f9a9).
+		if (!StreamlineDlss::Core::IsProtectedNonSkipHash(sh) &&
+		    (sh == StreamlineDlss::Core::kHashFsr3PrepareInputs ||
+		     (sh == StreamlineDlss::Core::kHashFsr3Accumulate && StreamlineDlss::SrActive()))) {
+			auto make_sl_att = [&](const TextureBinding& tb) -> StreamlineDlss::SceneAttachment {
+				StreamlineDlss::SceneAttachment a {};
+				if (!tb.image_id || tb.image_view == nullptr) return a;
+				const auto& img = m_context.GetTextureCache().GetImage(tb.image_id);
+				a.image  = img.backing.image;
+				a.view   = tb.image_view;
+				// Как в Image::FindView. Гостевой R32 может ссылаться на плоскость глубины D32S8.
+				// От реального формата зависят и аспект копии, и барьеры Streamline.
+				a.format = IsSupportedSampledDepthFormat(img.backing.format, tb.desc.view_info.format)
+				               ? img.NormalizeView(tb.desc.view_info).format : tb.desc.view_info.format;
+				a.layout = tb.layout;
+				a.usage  = img.backing.usage;
+				a.width  = img.info.extent.width;
+				a.height = img.info.extent.height;
+				return a;
+			};
+			auto read_fsr3_cb = [&](StreamlineDlss::Fsr3Constants& out_cb) -> bool {
+				if (bindings.buffer_sources.empty()) return false;
+				const auto&    bs         = bindings.buffer_sources[0];
+				const uint32_t byte_off   = bindings.shader_data.empty() ? 0u : (bindings.shader_data[0] & 0xFFu);
+				if (bs.address == 0 || bs.size < static_cast<uint64_t>(byte_off) + Dlss::kFsr3ConstantsSizeBytes) {
+					return false;
+				}
+				const uint64_t addr      = bs.address + byte_off;
+				auto&          buf_cache = m_context.GetBufferCache();
+				std::array<uint8_t, Dlss::kFsr3ConstantsSizeBytes> raw_bytes {};
+				bool got = false;
+				if (!buf_cache.IsRegionGpuModified(addr, Dlss::kFsr3ConstantsSizeBytes)) {
+					std::memcpy(raw_bytes.data(), reinterpret_cast<const void*>(addr), Dlss::kFsr3ConstantsSizeBytes);
+					got = true;
+				} else if (bs.id) {
+					Buffer& host = buf_cache.GetBuffer(bs.id);
+					if (host.IsDirect()) {
+						std::memcpy(raw_bytes.data(), reinterpret_cast<const void*>(addr), Dlss::kFsr3ConstantsSizeBytes);
+						got = true;
+					} else {
+						const auto mapped = host.Mapped();
+						if (!mapped.empty() && addr >= host.CpuAddress()) {
+							const uint64_t rel = addr - host.CpuAddress();
+							if (rel + Dlss::kFsr3ConstantsSizeBytes <= mapped.size()) {
+								std::memcpy(raw_bytes.data(), mapped.data() + rel, Dlss::kFsr3ConstantsSizeBytes);
+								got = true;
+							}
+						}
+					}
+				}
+				if (!got) return false;
+				const auto parsed = Dlss::ParseFsr3Constants(raw_bytes);
+				if (!parsed.ok) return false;
+				const auto& c = parsed.raw;
+				out_cb.render_w              = static_cast<uint32_t>(c.renderWidth);
+				out_cb.render_h              = static_cast<uint32_t>(c.renderHeight);
+				out_cb.upscale_w             = static_cast<uint32_t>(c.upscaleWidth);
+				out_cb.upscale_h             = static_cast<uint32_t>(c.upscaleHeight);
+				for (int k = 0; k < 4; ++k) out_cb.device_to_view_depth[k] = c.deviceToViewDepth[k];
+				out_cb.jitter[0]             = c.jitterOffsetX;
+				out_cb.jitter[1]             = c.jitterOffsetY;
+				out_cb.mvec_scale[0]         = c.motionVectorScaleX;
+				out_cb.mvec_scale[1]         = c.motionVectorScaleY;
+				out_cb.mvec_jitter_cancel[0] = c.mvJitterCancellationX;
+				out_cb.mvec_jitter_cancel[1] = c.mvJitterCancellationY;
+				out_cb.tan_half_fov          = c.tanHalfFov;
+				out_cb.frame_index           = c.frameIndex;
+				out_cb.delta_time            = c.deltaTimeSec;
+				out_cb.valid                 = true;
+				return true;
+			};
+
+			if (sh == StreamlineDlss::Core::kHashFsr3PrepareInputs && bindings.images.size() >= 4u) {
+				StreamlineDlss::Fsr3Constants sl_cb {};
+				(void)read_fsr3_cb(sl_cb);
+				const auto depth_att = make_sl_att(bindings.images[0]);
+				const auto mvec_att  = make_sl_att(bindings.images[1]);
+				const auto color_att = make_sl_att(bindings.images[3]);
+				StreamlineDlss::NoteFsr3PrepareInputs(vk_buffer, depth_att, mvec_att, color_att, sl_cb);
+				// Restore compute bindings/pipeline after SnapshotPairToPrivate barriers before running stock FSR3-PREPARE-INPUTS.
+				RebindImages(bindings);
+				CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+				               std::span {&descriptor_stage, 1u});
+				ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+				NoteComputeHazardBarrier();
+			} else if (sh == StreamlineDlss::Core::kHashFsr3Accumulate &&
+			           StreamlineDlss::SrActive() && bindings.images.size() > 9u) {
+				StreamlineDlss::Fsr3Constants sl_cb {};
+				const bool has_cb = read_fsr3_cb(sl_cb);
+				const auto out_att = make_sl_att(bindings.images[9]);
+				const auto col_att = make_sl_att(bindings.images[3]);
+				const StreamlineDlss::SceneAttachment exp_att {};
+				if (StreamlineDlss::TryEvaluateDlssSr(vk_buffer, out_att, col_att, exp_att,
+				                                      has_cb ? &sl_cb : nullptr)) {
+					auto& out_img               = m_context.GetTextureCache().GetImage(bindings.images[9].image_id);
+					out_img.MarkGpuModified();
+					out_img.shader_write_serial = out_img.content_serial;
+					SetComputeAccessPending();
+					ResetBindings();
+					return;
+				}
+			}
+		}
+	} else if (const auto dlss_outcome =
+	               Dlss::TryHandleComputeDispatch(m_context, buffer, vk_buffer, program.shader_hash, bindings);
+	           dlss_outcome == Dlss::DispatchOutcome::Handled) {
+		SetComputeAccessPending();
+		ResetBindings();
+		return;
+	} else if (dlss_outcome == Dlss::DispatchOutcome::FallbackRestoreNeeded) {
+		// DLFAIL (ASTRA-63): NGX Evaluate failed after layout transitions / external Vulkan calls.
+		// Restore all FSR3 image layouts, compute descriptor bindings, and hazard barrier before running stock FSR3.
+		RebindImages(bindings);
+		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+		               std::span {&descriptor_stage, 1u});
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 		NoteComputeHazardBarrier();
 	}
@@ -629,8 +1453,12 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			if (TextureCache::DccFastClearEnabled() && v.Base48() != 0 && v.Stride() == 16u && !v.SwizzleEnabled() &&
 			    !v.AddTid() && bytes != 0) {
 				const auto key = static_cast<uint8_t>(value & 0xffu);
+                if(v.Base48()==0x5062d80000ull)
+                    std::fprintf(stderr,"HDR_DISPATCH frame=%u bytes=%llu uniform=%d word=%08x hash=%016llx\n",
+                        DebugPresentCount().load(),(unsigned long long)bytes,int(same),value,(unsigned long long)program.shader_hash);
 				m_context.GetTextureCache().RegisterDccFill(v.Base48(), bytes,
 				                                            same && value == key * 0x01010101u ? key : uint8_t {0xff});
+				NoteComputeRunBreak("dcc_fill");
 			}
 			if (TextureCache::DccKey10FixEnabled() && v.Base48() != 0 && v.Stride() == 256u && !v.SwizzleEnabled() &&
 			    !v.AddTid()) {
@@ -647,6 +1475,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 					std::array<uint32_t, 4> element {};
 					for (uint32_t i = 0; i < channels; i++) element[i] = resources.user_data[4u + i];
 					m_context.GetTextureCache().RegisterDccPixelFill(v.Base48(), store_bytes, element, channels * 4u);
+					NoteComputeRunBreak("dcc_fill");
 					dcc_pixel_fill = true;
 				}
 			}
@@ -707,6 +1536,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		RefCapture::Before(m_context, vk_buffer, cs_regs, input_info, program, bindings, resources, thread_group_x,
 		                   thread_group_y, thread_group_z);
 	}
+	if (ShadowWatch::on()) ShadowBindings(m_context,vk_buffer,program,bindings,false);
+	if (GateSeq::active) SequenceBindings(m_context,vk_buffer,program,bindings,false);
 	if (ComputeTrace::CsImageDumpOn()) ComputeTrace::CsImageDumpTrace(m_context, vk_buffer, program, bindings, input_info.stage.resources);
 	// KYTY_TRACE_DISPATCH_WATCH=<hex hash> (diagnostic, 4.11: the 2.002 post-cutscene slowdown): per presented frame, the
 	// listed shader's dispatches, their thread groups, and the V# in its user data s[0:3] (largest record count, distinct
@@ -781,7 +1612,23 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                        command.dispatch(x, y, z);
 	                        });
 	sub_timer.emplace(DispatchSub::Record);
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	const uint64_t bind_epoch = g_compute_bind_epoch.load(std::memory_order_relaxed);
+	const bool     skip_pipe_bind = keep_run && m_last_op_was_pure_compute &&
+	                            m_last_compute_cmdbuf == vk_buffer &&
+	                            m_last_compute_pipeline == pipeline.pipeline &&
+	                            m_last_compute_epoch == bind_epoch;
+	if (!skip_pipe_bind) {
+		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	}
+	if (keep_run) {
+		m_last_compute_cmdbuf      = vk_buffer;
+		m_last_compute_pipeline    = pipeline.pipeline;
+		m_last_compute_epoch       = bind_epoch;
+		m_last_op_was_pure_compute = true;
+	} else {
+		m_last_op_was_pure_compute = false;
+		g_compute_bind_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
 	GpuCheckpoints::Mark(vk_buffer, program.shader_hash);
 	if (BarrierEveryCmdEnabled()) FullMemoryBarrier(vk_buffer);
 	if (ScaleChainTrace::Detail()) {
@@ -804,6 +1651,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	                                   std::max(input_info.threads_num[2], 1u);
 	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
+		uint64_t expanded = 0;
 		for (uint32_t z = 0; z < thread_group_z; ++z) {
 			for (uint32_t y = 0; y < thread_group_y; ++y) {
 				for (uint32_t x = 0; x < thread_group_x; ++x) {
@@ -811,11 +1659,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 						ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 					}
 					vk_buffer.dispatchBase(x, y, z, 1, 1, 1);
+					expanded++;
 				}
 			}
 		}
+		Common::R3Diag::GetCounters().host_dispatches_issued.fetch_add(1, std::memory_order_relaxed);
+		Common::R3Diag::GetCounters().dispatch_base_expanded.fetch_add(expanded, std::memory_order_relaxed);
 	} else {
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
+		Common::R3Diag::GetCounters().host_dispatches_issued.fetch_add(1, std::memory_order_relaxed);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	sub_timer.emplace(DispatchSub::TailPost); // KYTY_TRACE_DISPATCH_CENSUS: to the binding reset
@@ -845,6 +1697,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		RefCapture::After(m_context, vk_buffer, program, bindings, resources);
 	}
 	if (ComputeTrace::ProxyCountsOn()) ComputeTrace::ProxyCountsDump(m_context, vk_buffer, program, input_info.stage.resources);
+	if (ShadowWatch::on()) ShadowBindings(m_context,vk_buffer,program,bindings,true);
+	if (GateSeq::active) SequenceBindings(m_context,vk_buffer,program,bindings,true);
 	if (DebugStencilWindow()) ComputeTrace::CsImageDumpAfter(m_context, vk_buffer, program, bindings);
 	if (!m_stencil_shadows.empty()) {
 		FlushStencilShadows(vk_buffer);
@@ -854,8 +1708,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	// The removed host fence also ordered read-only dispatches before later writers.
 	SetComputeAccessPending();
-	sub_timer.emplace(DispatchSub::Reset);
-	ResetBindings();
+	if (!cct_pure) {
+		sub_timer.emplace(DispatchSub::Reset);
+		ResetBindings();
+	}
 }
 
 void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
@@ -872,12 +1728,18 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	                    static_cast<uint32_t>(args_addr), static_cast<uint32_t>(args_addr >> 32u),
 	                    0, mode, buffer.GetShaders().GetCs().cs_regs.data_addr);
 	Common::LockGuard lock(m_context.GetMutex());
+	NoteComputeRunBreak("indirect");
+	if (Common::ComputeOpt::DeadPfElision() != 0 && !m_flushing_pf) {
+		EnsurePfHooksInstalled();
+		FlushAllPendingPf("compute");
+	}
 	// Upstream be5915c24: an indirect dispatch whose CPU-visible arguments hold an empty group count does nothing on
 	// the GPU, so it is dropped before its shader is prepared.
 	vk::DispatchIndirectCommand args {};
 	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
 	    (args.x == 0 || args.y == 0 || args.z == 0)) {
+		Common::R3Diag::GetCounters().host_dispatches_skipped_zero.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
@@ -914,13 +1776,27 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (ref_capture) RefCapture::Prefetch(cs_regs);
 	buffer.EndRendering();
 	census_timer.Mark(3);
+	Common::VramAnomaly::CommandScope diag_command("DispatchIndirect",submit_id,compute_program.id);
+    if (diag_command.active) Common::VramAnomaly::CurrentContext().frame=DebugPresentCount().load();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	auto& bindings = m_compute_bindings;
-	PrepareBindings(input_info.stage, bindings);
+	VillageWriter::ImageTag readProbe(input_info.stage.program->shader_hash,2);
+    DecalGate::Proof decal_proof;
+    if(input_info.stage.program->shader_hash==DecalGate::Shader && DecalGate::On()){
+        DecalGate::Scope scope(&input_info.stage,decal_proof);
+        PrepareBindings(input_info.stage, bindings);
+    }else
+    PrepareBindings(input_info.stage, bindings);
 	census_timer.Mark(4);
 	PreparedBindings* descriptor_stage = &bindings;
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	const auto& program = *input_info.stage.program;
+	if (Common::ComputeOpt::DeadPfElision() != 0 && !m_flushing_pf) {
+		EnsurePfHooksInstalled();
+		FlushAllPendingPf("compute");
+	}
+	g_compute_bind_epoch.fetch_add(1u, std::memory_order_relaxed);
+	m_last_op_was_pure_compute = false;
 	if (program.info.uses_dma) {
 		m_context.PrepareBda();
 	}
@@ -928,12 +1804,25 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}
+    if(decal_proof.accepted) {
+        DecalGate::Inputs io{input_info.stage,bindings,m_context.GetBufferCache()};
+        const auto status=DecalGate::Confirm(io,decal_proof);
+        if(status!=DecalGate::Closed) {
+            // Вне Scope: заново выполнить штатную подготовку со всеми полями.
+            PrepareBindlessHeaps(input_info.stage,bindings);
+        }
+    }
 	RebindImages(bindings);
 	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward.
 	const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
 	RebindBuffers(bindings);
+	if (Common::ComputeOpt::DumpFrame() != 0u) {
+		DumpComputeRunRow(program, bindings, 0u, 0u, 0u, mode,
+		                  IsPureBufferComputeCached(program, input_info.lds_storage), true);
+	}
+	WgWetBefore(m_context,buffer,program,bindings);
 	census_timer.Mark(5);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
@@ -967,6 +1856,8 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		RefCapture::BeforeIndirect(m_context, vk_buffer, cs_regs, input_info, program, bindings,
 		                           *input_info.stage.resources, args_buffer->Handle(), args_offset);
 	}
+	if (ShadowWatch::on()) ShadowBindings(m_context,vk_buffer,program,bindings,false);
+	if (GateSeq::active) SequenceBindings(m_context,vk_buffer,program,bindings,false);
 	if (DebugCaptureFrame().load()) ComputeTrace::CapturePreIndirect(m_context, buffer, vk_buffer, program, *input_info.stage.resources);
 	// KYTY_DIAG_TWIN_DISPATCH: B first, between copies of what the dispatch writes; A below runs on the originals.
 	const bool twin_open =
@@ -1010,6 +1901,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	const uint32_t gpu_time = GpuTimer::BeginCommand(vk_buffer);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	Common::R3Diag::GetCounters().host_dispatches_issued.fetch_add(1, std::memory_order_relaxed);
 	if (GpuTimer::LabelsEnabled()) GpuTimer::LabelEnd(vk_buffer);
 	if (gpu_time != ~0u) GpuTimer::EndCommand(vk_buffer, gpu_time, 'c', program.shader_hash, 1);
 	m_context.GetBufferCache().DiagGpuDelayAfter(vk_buffer, program.shader_hash); // KYTY_DIAG_GPU_DELAY_HASHES (measurement only)
@@ -1021,6 +1913,11 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (ComputeTrace::GuestPokeOn()) ComputeTrace::GuestPoke::Poll();
 	if (ref_capture) {
 		RefCapture::After(m_context, vk_buffer, program, bindings, *input_info.stage.resources);
+	}
+	if (ShadowWatch::on()) ShadowBindings(m_context,vk_buffer,program,bindings,true);
+	if (GateSeq::active) SequenceBindings(m_context,vk_buffer,program,bindings,true);
+	if (Common::CutsceneVisual::FixStencilDirtyAndIndirect() && !m_stencil_shadows.empty()) {
+		FlushStencilShadows(vk_buffer);
 	}
 	if (DebugCaptureFrame().load()) {
 		ComputeTrace::CaptureAfterIndirect(m_context, buffer, vk_buffer, program, *input_info.stage.resources, args_addr, *args_buffer, args_offset);

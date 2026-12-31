@@ -40,6 +40,8 @@ struct WindowContext {
 	[[nodiscard]] static vk::PhysicalDeviceVulkan13Features RequiredVulkan13Features() noexcept;
 	[[nodiscard]] static uint32_t InitialWindowFlags(bool fullscreen) noexcept;
 	void                                                    CreateVulkan();
+	void                                                    CreateVulkanDevice();
+	void                                                    CreateVulkanRenderer();
 	void                                                    RecreateSurface();
 	void                                                    RefreshSurfaceCapabilities();
 	void                                                    UpdateIcon();
@@ -52,7 +54,8 @@ struct WindowContext {
 
 	GraphicContext                 graphic_ctx;
 	SDL_Window*                    window        = nullptr;
-	vk::SurfaceKHR                 surface       = nullptr;
+	vk::SurfaceKHR                 surface                    = nullptr;
+	bool                           full_screen_exclusive_ext  = false;
 	SurfaceCapabilities            surface_capabilities;
 	std::unique_ptr<RenderContext> render_context;
 	std::unique_ptr<Presenter>     presenter;

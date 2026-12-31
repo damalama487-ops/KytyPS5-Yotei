@@ -1,3 +1,13 @@
+#include "common/barProbe.h"
+#include <thread>
+#include <algorithm>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+#include <condition_variable>
 #include "graphics/guest_gpu/stallWatch.h" // KYTY_DIAG_STALL_WATCH_DRIVER_MS
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -22,7 +32,9 @@
 #include "common/assert.h"
 #include "common/envDefaults.h"
 #include "common/logging/log.h"
+#include "common/vramAnomalyLog.h"
 #include "common/profiler.h"
+#include "common/zmPack1Flags.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
@@ -30,6 +42,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -69,8 +82,8 @@ bool VramBudgetEnabled() {
 // KYTY_VRAM_BUDGET_MB=<n>: the caches size their garbage-collection thresholds for at most n MiB.
 static uint64_t VramBudgetCap() {
 	static const uint64_t cap = [] {
-		const char* value = std::getenv("KYTY_VRAM_BUDGET_MB"); // default 11264 (user limit: 11 GB); =0 turns the cap off
-		const auto  mib   = value != nullptr ? std::strtoull(value, nullptr, 10) : 11264ull;
+		const char* value = std::getenv("KYTY_VRAM_BUDGET_MB"); // default 13312 (13 GiB cap); =0 turns the cap off
+		const auto  mib   = value != nullptr ? std::strtoull(value, nullptr, 10) : 13312ull;
 		if (mib != 0) std::fprintf(stderr, "VRAM_BUDGET cap=%lluMiB\n", static_cast<unsigned long long>(mib));
 		return mib << 20u;
 	}();
@@ -104,12 +117,79 @@ uint64_t NanosSince(std::chrono::steady_clock::time_point start) {
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
 }
 
+// Один общий журнал для физического пула. Редкие вызовы под блокировкой VMA
+// только складывают события, запись и запрос статистики идут на отдельном потоке.
+struct BarSummary {
+    struct Event { unsigned long long a,b; int code; unsigned count; bool alloc; };
+    std::mutex guard;
+    std::condition_variable cv;
+    Event events[512]{};
+    unsigned pending=0, dropped=0, peak=0, growth=0;
+    unsigned long long worst=0;
+    bool done=false;
+    std::thread worker;
+    std::unordered_map<VkDeviceMemory,bool> blocks;
+    const bool enabled=[] {const auto* p=std::getenv("KYTY_BAR_STATS");return p && *p=='1';}();
+    static unsigned long long now() {
+#ifdef _WIN32
+        LARGE_INTEGER q{}; QueryPerformanceCounter(&q);return q.QuadPart;
+#else
+        return std::chrono::steady_clock::now().time_since_epoch().count();
+#endif
+    }
+    void event(bool alloc,VkDeviceMemory mem,int code,unsigned long long a) {
+        if (!enabled) return;
+        auto b=now();
+        std::lock_guard lock(guard);
+        if(alloc) { if(!code)blocks[mem]=true; }
+        else if(!blocks.erase(mem))return;
+        unsigned n=static_cast<unsigned>(blocks.size());
+        if(n>peak)peak=n;
+        if(alloc&&!code&&n>BarProbe::Minimum()){growth++;if(b-a>worst)worst=b-a;}
+        if(pending<512)events[pending++]={a,b,code,n,alloc};else dropped++;
+    }
+    void start(VmaAllocator allocator,VmaPool pool) {
+        if(!enabled)return;
+        done=false;
+        worker=std::thread([this,allocator,pool] {
+            std::unique_lock lock(guard);
+            while(true){
+                cv.wait_for(lock,std::chrono::seconds(5),[&]{return done;});
+                Event batch[512];auto n=pending;std::copy_n(events,n,batch);pending=0;
+                bool last=done;
+                lock.unlock();
+                VmaStatistics stat{};vmaGetPoolStatistics(allocator,pool,&stat);
+                std::fprintf(stderr,"BAR_SAMPLE blocks=%u used=%llu reserved=%llu\n",stat.blockCount,
+                    (unsigned long long)stat.allocationBytes,(unsigned long long)stat.blockBytes);
+                for(unsigned i=0;i<n;++i){auto e=batch[i];std::fprintf(stderr,"BAR_BLOCK op=%s qpc_start=%llu qpc_end=%llu rc=%d blocks=%u\n",
+                     e.alloc?"grow":"free",e.a,e.b,e.code,e.count);}
+                if(last) break;
+                lock.lock();
+            }
+        });
+    }
+    void stop(){
+        if(!worker.joinable())return;
+        {std::lock_guard lock(guard);done=true;}
+        cv.notify_one();worker.join();
+        double hz=1e9;
+#ifdef _WIN32
+        LARGE_INTEGER q{};QueryPerformanceFrequency(&q);hz=double(q.QuadPart);
+#endif
+        std::fprintf(stderr,"BAR_SUMMARY peak=%u growth=%u max_ms=%.3f dropped=%u\n",peak,growth,worst*1000./hz,dropped);
+    }
+    ~BarSummary(){stop();}
+};
+BarSummary& BarLog(){static BarSummary log;return log;}
+
 VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* info,
                                                    const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
 	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::MemAlloc); // KYTY_TRACE_SLOW_FRAMES
 	const auto     start  = std::chrono::steady_clock::now();
 	const StallWatch::DriverCallMark driver_mark(Common::SlowFrame::t_exec); // KYTY_DIAG_STALL_WATCH_DRIVER_MS
+	const auto qpc=BarProbe::inPool ? BarSummary::now() : 0;
 	const VkResult result = g_real_allocate(device, info, callbacks, memory);
+	if(BarProbe::inPool)BarLog().event(true,result==VK_SUCCESS?*memory:VK_NULL_HANDLE,int(result),qpc);
 	const uint64_t ns     = NanosSince(start);
 	auto&          c      = g_memory_calls;
 	c.allocs.fetch_add(1, std::memory_order_relaxed);
@@ -144,7 +224,9 @@ VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device, const VkMemo
 VKAPI_ATTR void VKAPI_CALL TimedFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* callbacks) {
 	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::MemFree); // KYTY_TRACE_SLOW_FRAMES
 	const auto start = std::chrono::steady_clock::now();
+	const auto qpc=BarSummary::now();
 	g_real_free(device, memory, callbacks);
+	BarLog().event(false,memory,0,qpc);
 	auto& c = g_memory_calls;
 	c.frees.fetch_add(1, std::memory_order_relaxed);
 	c.free_ns.fetch_add(NanosSince(start), std::memory_order_relaxed);
@@ -186,13 +268,15 @@ struct RecycledImage {
 	uint64_t                              bytes      = 0;
 	std::chrono::steady_clock::time_point parked;
 };
-constexpr size_t   RecycleMaxImages = 32;
+constexpr size_t   RecycleMaxImages = 256;
 constexpr uint64_t RecycleMaxBytes  = uint64_t {512} << 20u;
-constexpr auto     RecycleMaxAge    = std::chrono::seconds(2);
+constexpr auto     RecycleMaxAge    = std::chrono::seconds(4);
 std::mutex                                g_recycle_mutex;
 std::vector<RecycledImage>                g_recycled; // oldest first
 uint64_t                                  g_recycled_bytes = 0;
 std::unordered_map<VkImage, RecycleKey>   g_recyclable; // live images created through CreateImage with a plain create info
+constexpr size_t RecycleMaxViewsPerImage = 16;
+std::unordered_map<VkImage, std::vector<std::pair<GraphicContext::RecycledImageViewKey, vk::ImageView>>> g_recycled_views;
 std::atomic<uint64_t>                     g_recycle_hits {0}, g_recycle_parks {0}, g_recycle_destroys {0};
 
 // Only plain create infos (no pNext chain, exclusive, optimal tiling, undefined initial layout) are recycled.
@@ -213,7 +297,18 @@ bool RecycleKeyOf(const vk::ImageCreateInfo& info, RecycleKey& key) {
 }
 
 // Destroys parked images past the age or count/byte limits (under g_recycle_mutex); `all` destroys every one.
-void TrimRecycled(VmaAllocator allocator, bool all) {
+void DestroyParkedViewsLocked(vk::Device device, VkImage img) {
+	const auto it = g_recycled_views.find(img);
+	if (it == g_recycled_views.end()) return;
+	if (device != nullptr) {
+		for (const auto& entry: it->second) {
+			if (entry.second != nullptr) device.destroyImageView(entry.second, nullptr);
+		}
+	}
+	g_recycled_views.erase(it);
+}
+
+void TrimRecycled(vk::Device device, VmaAllocator allocator, bool all) {
 	const auto now = std::chrono::steady_clock::now();
 	size_t     drop = 0;
 	uint64_t   bytes = g_recycled_bytes;
@@ -227,6 +322,7 @@ void TrimRecycled(VmaAllocator allocator, bool all) {
 	// A command in the ring may still name these images.
 	CommandRecorder::DrainBeforeDestroy();
 	for (size_t i = 0; i < drop; i++) {
+		DestroyParkedViewsLocked(device, g_recycled[i].image);
 		vmaDestroyImage(allocator, g_recycled[i].image, g_recycled[i].allocation);
 		g_recycle_destroys.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -274,6 +370,32 @@ std::string TakeDeviceMemoryCallStats() {
 	return line;
 }
 
+static std::atomic<const GraphicContext*> g_vram_anomaly_graphics {nullptr};
+
+static Common::VramAnomaly::HeapSnapshot CaptureVramHeapSnapshot() noexcept {
+	Common::VramAnomaly::HeapSnapshot snap {};
+	const auto* ctx = g_vram_anomaly_graphics.load(std::memory_order_acquire);
+	if (ctx == nullptr || ctx->allocator == nullptr || ctx->physical_device == nullptr) {
+		return snap;
+	}
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+	vmaGetHeapBudgets(ctx->allocator, budgets);
+	const auto& properties = ctx->GetPhysicalDeviceMemoryProperties();
+	for (uint32_t i = 0; i < properties.memoryHeapCount; i++) {
+		if (properties.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+			snap.vram_used_bytes   += budgets[i].usage;
+			snap.vram_budget_bytes += budgets[i].budget;
+			snap.vram_alloc_bytes  += budgets[i].statistics.allocationBytes;
+			snap.vram_block_bytes  += budgets[i].statistics.blockBytes;
+		} else {
+			snap.host_used_bytes   += budgets[i].usage;
+			snap.host_budget_bytes += budgets[i].budget;
+		}
+	}
+	snap.valid = true;
+	return snap;
+}
+
 bool GraphicContext::CreateAllocator() {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(instance == nullptr || physical_device == nullptr || device == nullptr ||
@@ -295,9 +417,15 @@ bool GraphicContext::CreateAllocator() {
 	info.device           = device;
 	info.pVulkanFunctions = &functions;
 	info.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
+	if (const uint64_t block_mb = Common::ZmPack1::VmaBlockMb(); block_mb != 0) {
+		info.preferredLargeHeapBlockSize = block_mb * 1024ull * 1024ull;
+	}
 	info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+	}
+	if (memory_priority_ext_enabled) {
+		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT;
 	}
 
 	const auto result = static_cast<vk::Result>(vmaCreateAllocator(&info, &allocator));
@@ -305,17 +433,101 @@ bool GraphicContext::CreateAllocator() {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
 		return false;
 	}
+	g_vram_anomaly_graphics.store(this, std::memory_order_release);
+	Common::VramAnomaly::RegisterHeapSnapshotCallback(&CaptureVramHeapSnapshot);
+
+	if (Common::ZmPack1::VmaBufferPool()) {
+		VkBufferCreateInfo probe_buf {};
+		probe_buf.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		probe_buf.size  = 65536;
+		probe_buf.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+		                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+		                  VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		VmaAllocationCreateInfo probe_alloc {};
+		probe_alloc.usage         = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		probe_alloc.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		uint32_t mem_type_idx     = 0;
+		if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &probe_buf, &probe_alloc, &mem_type_idx) == VK_SUCCESS) {
+			VmaPoolCreateInfo pool_info {};
+			pool_info.memoryTypeIndex = mem_type_idx;
+			pool_info.priority        = memory_priority_ext_enabled ? 1.0f : 0.0f;
+			if (vmaCreatePool(allocator, &pool_info, &device_buffer_pool) == VK_SUCCESS) {
+				LOGF("VMA dedicated device-local buffer pool created (memType=%u, priority=%.1f)\n",
+				     mem_type_idx, pool_info.priority);
+			}
+		}
+	}
+	if (const char* bar_pool_env = std::getenv("KYTY_VMA_BAR_POOL");
+	    bar_pool_env != nullptr && bar_pool_env[0] != '\0' && bar_pool_env[0] != '0') {
+		uint64_t block_mb = std::strtoull(bar_pool_env, nullptr, 10);
+		if (block_mb < 32ull) {
+			block_mb = 256ull;
+		}
+		VkBufferCreateInfo probe_buf {};
+		probe_buf.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		probe_buf.size  = 65536;
+		probe_buf.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+		                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+		                  VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		VmaAllocationCreateInfo probe_alloc {};
+		probe_alloc.flags         = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+		probe_alloc.usage         = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		probe_alloc.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+		uint32_t mem_type_idx     = 0;
+		if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &probe_buf, &probe_alloc, &mem_type_idx) == VK_SUCCESS) {
+			VmaPoolCreateInfo pool_info {};
+			pool_info.memoryTypeIndex = mem_type_idx;
+			pool_info.blockSize       = block_mb << 20ull;
+			pool_info.minBlockCount   = BarProbe::Minimum();
+			pool_info.priority        = memory_priority_ext_enabled ? 1.0f : 0.0f;
+			BarProbe::Scope bar_request;
+			if (vmaCreatePool(allocator, &pool_info, &bar_buffer_pool) == VK_SUCCESS) {
+				std::fprintf(stderr, "VMA_BAR_POOL created memType=%u block_MiB=%llu min_blocks=%u\n",
+				             mem_type_idx, static_cast<unsigned long long>(block_mb),BarProbe::Minimum());
+				BarLog().start(allocator,bar_buffer_pool);
+			} else {
+				std::fprintf(stderr, "VMA_BAR_POOL create failed memType=%u block_MiB=%llu\n",
+				             mem_type_idx, static_cast<unsigned long long>(block_mb));
+			}
+		} else {
+			std::fprintf(stderr, "VMA_BAR_POOL no matching memory type found\n");
+		}
+	}
 	return true;
 }
 
 void GraphicContext::DestroyAllocator() {
+	if (g_vram_anomaly_graphics.load(std::memory_order_acquire) == this) {
+		Common::VramAnomaly::RegisterHeapSnapshotCallback(nullptr);
+		g_vram_anomaly_graphics.store(nullptr, std::memory_order_release);
+	}
 	if (allocator == nullptr) {
 		return;
 	}
 	{
 		std::lock_guard lock(g_recycle_mutex);
-		TrimRecycled(allocator, true);
+		TrimRecycled(device, allocator, true);
+		if (device != nullptr) {
+			for (auto& [img, vec]: g_recycled_views) {
+				(void)img;
+				for (const auto& entry: vec) {
+					if (entry.second != nullptr) device.destroyImageView(entry.second, nullptr);
+				}
+			}
+		}
+		g_recycled_views.clear();
 		g_recyclable.clear();
+	}
+	if (device_buffer_pool != nullptr) {
+		vmaDestroyPool(allocator, device_buffer_pool);
+		device_buffer_pool = nullptr;
+	}
+	if (bar_buffer_pool != nullptr) {
+		BarLog().stop();
+		vmaDestroyPool(allocator, bar_buffer_pool);
+		bar_buffer_pool = nullptr;
 	}
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
@@ -375,6 +587,75 @@ void GraphicContext::GetMemoryCounts(uint64_t& device_blocks, uint64_t& device_a
 	}
 }
 
+static bool VramHeadroomFloorEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_VRAM_HEADROOM_FLOOR");
+		return value == nullptr || value[0] == '\0' || value[0] != '0';
+	}();
+	return on;
+}
+
+static uint64_t VramHeadroomMarginBytes() {
+	static const uint64_t margin = [] {
+		// Starting experimental margin: 768/1024/1280/1440 MiB all trigger 0 times across 146 archived runs
+		// (min(budget-usage)=1443 MiB). Optimality and live pending bytes are to be measured on zorin-rer-pc.
+		const char* value = std::getenv("KYTY_VRAM_HEADROOM_MB");
+		const auto  mib   = value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 10) : 1024ull;
+		return mib << 20u;
+	}();
+	return margin;
+}
+
+bool VramPreflightEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_VRAM_PREFLIGHT");
+		return !value || !*value || *value != '0';
+	}();
+	return on;
+}
+
+// Снимать статистику вне аллокатора и блокировок журнала. Поля a..d в bar_pool:
+// число блоков, занято, зарезервировано, наличие пула.
+void GraphicContext::TraceBarPool() const {
+	if (!Common::VramAnomaly::InAllocation()) return;
+	VmaStatistics stat {};
+	if (bar_buffer_pool) vmaGetPoolStatistics(allocator, bar_buffer_pool, &stat);
+	Common::VramAnomaly::Trace("bar_pool", stat.blockCount, stat.allocationBytes, stat.blockBytes,
+	                           bar_buffer_pool != nullptr);
+}
+
+static uint64_t GrowthSum(uint64_t x, uint64_t y) {
+	return y > UINT64_MAX - x ? UINT64_MAX : x + y;
+}
+
+// Оценка до первой аллокации. Учитываем только текущий бюджет, без вычета
+// отложенных освобождений и свободных фрагментов чужих пулов.
+void GraphicContext::PrepareVramGrowth(uint64_t image, uint64_t span, uint64_t scratch,
+	                       uint64_t& usage, uint64_t& budget) {
+	const uint64_t growth = GrowthSum(GrowthSum(image, span), scratch);
+	if (!growth) return;
+	const uint64_t margin = VramHeadroomFloorEnabled() ? VramHeadroomMarginBytes() : 0;
+	uint64_t blocks = 0, allocated = 0;
+	if (!budget) return;
+	const auto deficit = [&] {
+		const uint64_t limit = budget > margin ? budget - margin : 0;
+		const uint64_t peak = GrowthSum(usage, growth);
+		return peak > limit ? peak - limit : 0;
+	};
+	const uint64_t need = deficit();
+	if (Common::VramAnomaly::InAllocation()) {
+		TraceBarPool();
+		Common::VramAnomaly::Trace("vram_plan", image, span, scratch, need);
+	}
+	if (!need) return;
+	// Только уже припаркованные ресурсы. Не ждать GPU под блокировкой кэша.
+	const uint64_t before = usage;
+	TrimRecycledImages();
+	GetDeviceLocalMemoryStats(usage, budget, blocks, allocated);
+	if (Common::VramAnomaly::InAllocation())
+		Common::VramAnomaly::Trace("vram_trim", before, usage, budget, budget ? deficit() : UINT64_MAX);
+}
+
 void GraphicContext::GetVramBudgetState(uint64_t& target, uint64_t& effective) const {
 	uint64_t usage = 0, budget = 0, blocks = 0, allocated = 0;
 	GetDeviceLocalMemoryStats(usage, budget, blocks, allocated);
@@ -386,6 +667,17 @@ void GraphicContext::GetVramBudgetState(uint64_t& target, uint64_t& effective) c
 	// lower it, and counting it would make the collectors evict for nothing.
 	const uint64_t empty = blocks > allocated ? blocks - allocated : 0;
 	effective            = usage > empty ? usage - empty : 0;
+	if (VramHeadroomFloorEnabled() && target != 0) {
+		const uint64_t margin   = VramHeadroomMarginBytes();
+		const uint64_t headroom = budget > margin ? budget - margin : 0;
+		if (usage > headroom) {
+			constexpr uint64_t HalfG  = 512ull * 1024 * 1024;
+			const uint64_t     excess = usage - headroom;
+			const uint64_t     base   = target > HalfG ? target - HalfG : 0;
+			const uint64_t     floor  = base <= UINT64_MAX - excess ? base + excess : UINT64_MAX;
+			effective                 = std::max(effective, floor);
+		}
+	}
 }
 
 
@@ -470,13 +762,19 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 }
 
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
-                                 const ImageRelocation* relocation) {
+                                 const ImageRelocation* relocation, const ImageUploadGrowth* growth) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	if (memory_priority_ext_enabled) {
+		const bool high_prio = bool(image_info.usage & (vk::ImageUsageFlagBits::eColorAttachment |
+		                                                vk::ImageUsageFlagBits::eDepthStencilAttachment |
+		                                                vk::ImageUsageFlagBits::eStorage));
+		alloc_info.priority = high_prio ? 1.0f : 0.5f;
+	}
 	if (relocation != nullptr) {
 		// Texture relocation: the old image's memory type (AUTO_PREFER_DEVICE may pick the BAR type), the fullest block with room
 		// (VMA walks its blocks fullest first), no new block unless the batch allows one, and never a parked image (its
@@ -493,7 +791,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	bool              reused     = false;
 	if (recyclable && relocation == nullptr) {
 		std::lock_guard lock(g_recycle_mutex);
-		TrimRecycled(allocator, false);
+		TrimRecycled(device, allocator, false);
 		for (size_t i = g_recycled.size(); i-- > 0;) {
 			if (g_recycled[i].key == key) {
 				native_image     = g_recycled[i].image;
@@ -506,17 +804,43 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			}
 		}
 	}
+	// Попавшее в повторное использование изображение уже извлечено из g_recycled.
+	if (growth) {
+		uint64_t image_bytes = 0;
+		if (!reused) {
+			image_bytes = growth->fallback_image;
+			if (auto query = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceImageMemoryRequirements) {
+				VkDeviceImageMemoryRequirements request {};
+				request.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS;
+				request.pCreateInfo = static_cast<const VkImageCreateInfo*>(image_info);
+				VkMemoryRequirements2 result {};
+				result.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+				query(static_cast<VkDevice>(device), &request, &result);
+				if (result.memoryRequirements.size) image_bytes = result.memoryRequirements.size;
+			}
+		}
+		uint64_t usage = 0, budget = 0, blocks = 0, allocated = 0;
+		GetDeviceLocalMemoryStats(usage, budget, blocks, allocated);
+		PrepareVramGrowth(image_bytes, growth->span, growth->scratch, usage, budget);
+	}
 	if (!reused) {
 		const auto result = static_cast<vk::Result>(
 		    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info), &alloc_info,
 		                   &native_image, &image.allocation, nullptr));
 		if (result != vk::Result::eSuccess) {
-			image.image = native_image;
+			if (Common::VramAnomaly::InAllocation())
+                Common::VramAnomaly::Trace("image_error",static_cast<uint32_t>(result));
+            image.image = native_image;
 			if (relocation == nullptr) LogMemoryBudget(); // a relocation without room is expected (counted no_room)
 			return false;
 		}
 	}
 	image.image = native_image;
+    if (Common::VramAnomaly::InAllocation()) {
+        VmaAllocationInfo allocation{};
+        vmaGetAllocationInfo(allocator,image.allocation,&allocation);
+        Common::VramAnomaly::Trace("vma_image",allocation.size,allocation.memoryType,reused,allocation.offset);
+    }
 	if (recyclable) {
 		std::lock_guard lock(g_recycle_mutex);
 		g_recyclable[native_image] = key;
@@ -564,15 +888,28 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 			g_recycled_bytes += info.size;
 			g_recyclable.erase(found);
 			g_recycle_parks.fetch_add(1, std::memory_order_relaxed);
-			TrimRecycled(allocator, false);
+			TrimRecycled(device, allocator, false);
 			image.image      = nullptr;
 			image.allocation = nullptr;
 			return;
 		}
 	}
+	std::vector<vk::ImageView> orphan_views;
+	{
+		std::lock_guard lock(g_recycle_mutex);
+		if (const auto it = g_recycled_views.find(static_cast<VkImage>(image.image)); it != g_recycled_views.end()) {
+			for (const auto& entry: it->second) orphan_views.push_back(entry.second);
+			g_recycled_views.erase(it);
+		}
+	}
 	// A command in the ring may still name this image (VMA does not go through the
 	// dispatcher's destroy functions).
 	CommandRecorder::DrainBeforeDestroy();
+	if (device != nullptr) {
+		for (const auto v: orphan_views) {
+			if (v != nullptr) device.destroyImageView(v, nullptr);
+		}
+	}
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	image.image      = nullptr;
 	image.allocation = nullptr;
@@ -581,11 +918,21 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 void GraphicContext::DestroyImageNow(VulkanImage& image) {
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 	g_image_deletes.fetch_add(1, std::memory_order_relaxed);
+	std::vector<vk::ImageView> orphan_views;
 	{
 		std::lock_guard lock(g_recycle_mutex);
 		g_recyclable.erase(static_cast<VkImage>(image.image));
+		if (const auto it = g_recycled_views.find(static_cast<VkImage>(image.image)); it != g_recycled_views.end()) {
+			for (const auto& entry: it->second) orphan_views.push_back(entry.second);
+			g_recycled_views.erase(it);
+		}
 	}
 	CommandRecorder::DrainBeforeDestroy(); // as DeleteImage: VMA does not go through the dispatcher
+	if (device != nullptr) {
+		for (const auto v: orphan_views) {
+			if (v != nullptr) device.destroyImageView(v, nullptr);
+		}
+	}
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	image.image      = nullptr;
 	image.allocation = nullptr;
@@ -594,7 +941,39 @@ void GraphicContext::DestroyImageNow(VulkanImage& image) {
 void GraphicContext::TrimRecycledImages() {
 	if (allocator == nullptr) return;
 	std::lock_guard lock(g_recycle_mutex);
-	TrimRecycled(allocator, true);
+	TrimRecycled(device, allocator, true);
+}
+
+vk::ImageView GraphicContext::TakeRecycledImageView(vk::Image image, const RecycledImageViewKey& key) {
+	if (image == nullptr) return nullptr;
+	std::lock_guard lock(g_recycle_mutex);
+	const auto it = g_recycled_views.find(static_cast<VkImage>(image));
+	if (it == g_recycled_views.end()) return nullptr;
+	auto& vec = it->second;
+	for (size_t i = 0; i < vec.size(); ++i) {
+		if (vec[i].first == key) {
+			const vk::ImageView view = vec[i].second;
+			vec[i]                   = vec.back();
+			vec.pop_back();
+			if (vec.empty()) g_recycled_views.erase(it);
+			return view;
+		}
+	}
+	return nullptr;
+}
+
+bool GraphicContext::ParkRecycledImageView(vk::Image image, const RecycledImageViewKey& key, vk::ImageView view) {
+	if (image == nullptr || view == nullptr) return false;
+	std::lock_guard lock(g_recycle_mutex);
+	const auto vk_img = static_cast<VkImage>(image);
+	if (!g_recyclable.contains(vk_img)) return false;
+	auto& vec = g_recycled_views[vk_img];
+	if (vec.size() >= RecycleMaxViewsPerImage) return false;
+	for (const auto& entry: vec) {
+		if (entry.first == key) return false;
+	}
+	vec.emplace_back(key, view);
+	return true;
 }
 
 std::vector<GraphicContext::BlockCensus> GraphicContext::CollectBlocks(uint32_t list_pct, bool ranges) const {

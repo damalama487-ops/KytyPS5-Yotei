@@ -392,7 +392,7 @@ public:
 	void PrefillBindlessHeap(BindlessTable::Heap& heap, uint32_t words);
 	void ReleaseUnusedBindlessSlots(uint64_t frame);
 	void RefreshBindlessDescriptor(BindlessTable::Heap& heap, const std::array<uint32_t, 8>& words,
-	                               BindlessTable::DescriptorSlot& cached);
+	                               uint32_t entry, BindlessTable::DescriptorSlot& cached);
 	// immediate: resolved while preparing a draw, not from feedback (the key trace names the origin).
 	bool ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t entry, bool immediate = false);
 	// The bindless tables (bindlessTable.h): the heap of a draw as the table it is, translated before the draw;
@@ -413,7 +413,7 @@ public:
 	[[nodiscard]] int TranslateTableDiff(BindlessTable::Table& table, uint32_t covered, uint64_t hash, uint64_t frame);
 	// The table slot of one descriptor, resolving its texture now when no table slot shows it yet; 0 = placeholder.
 	[[nodiscard]] uint32_t ResolveTableDescriptor(BindlessTable::Table& table, const std::array<uint32_t, 8>& words,
-	                                              uint64_t frame);
+	                                              uint64_t frame, uint32_t entry, uint32_t field, const char* path);
 	// Looks the table's textures up again once per presented frame (every draw for images the GPU writes), as the
 	// heap path does for its resolved keys, and lists their images for the draw.
 	void RefreshTableSlots(BindlessTable::Table& table, uint64_t frame);
@@ -482,6 +482,8 @@ private:
 	                                                    uint32_t rt_slot, bool ignore_target_mask);
 	// Project 15 S2c: the depth target from the registers alone (depthRenderTarget.cpp); false: no attachment.
 	[[nodiscard]] static bool DescribeRenderDepthTarget(GraphicContext& graphics, const HW::Context& hw, RenderDepthInfo& r);
+	// KYTY_PERF_TARGET_ACQUIRE_FAST: recompute only stencil_front/stencil_back on a TargetMemo hit whose sc/sm changed.
+	[[nodiscard]] static bool RefreshDepthStencilState(const HW::Context& hw, RenderDepthInfo& r);
 	// The registers ask a depth/stencil copy instead of a draw (DepthStencilCopy's condition).
 	[[nodiscard]] static bool DepthStencilCopyAsked(const HW::Context& hw);
 	// Project 15 S2b: a stage's images and samplers without a write (descriptors.cpp); true: every slot and the samplers
@@ -606,6 +608,7 @@ private:
 	uint32_t                          m_bindless_layout_memo_next = 0;
 	// A running hash of this draw's image binds (BindImage / BindRenderTarget: id and order), reset by ResetBindings.
 	uint64_t                          m_bound_hash = 0;
+	uint64_t                          m_clear_binding_epoch = 0;
 	// Uniform const buffers (ShaderIR.h): words padded to whole uvec4 elements before an upload read as a uniform buffer.
 	// The soft-resolve flag below: set and reset around a soft resolve; read by its own image slots and table-set keys.
 	static inline thread_local std::vector<uint32_t> m_uniform_words;
@@ -630,6 +633,12 @@ private:
 	std::vector<uint32_t>                      m_diff_seen;  // per slot, the stamp of the difference translation that listed it
 	std::vector<ImageId>                       m_diff_touch; // their images to touch (differential tables step 2)
 	std::vector<std::pair<uint32_t, uint32_t>> m_diff_slots;
+	struct DiffChange {
+		uint32_t old_slot;
+		uint32_t new_slot;
+		bool     was_dead;
+	};
+	std::vector<DiffChange>                    m_diff_changed;
 	uint64_t                              m_table_frame         = 0;
 	uint64_t                              m_table_release_frame = 0;
 	PreparedBindings                     m_compute_bindings;
@@ -647,6 +656,23 @@ private:
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
+
+	// Variant B/C (KYTY_PERF_COMPUTE_CCT / KYTY_PERF_COMPUTE_RUN): safe compute pipeline/BDA bind filter state.
+	vk::CommandBuffer m_last_compute_cmdbuf {};
+	vk::Pipeline      m_last_compute_pipeline {};
+	uint64_t          m_last_compute_epoch       = 0;
+	uint64_t          m_last_bda_run_epoch       = 0;
+	bool              m_last_op_was_pure_compute = false;
+
+	// Variant D (KYTY_PERF_DEAD_PF_ELISION): deferred fail-closed Particle Finalize state.
+	struct PendingPfState;
+	std::unique_ptr<PendingPfState, void (*)(PendingPfState*)> m_pending_pf_state {nullptr, nullptr};
+	bool                                                       m_pf_hooks_installed = false;
+	bool                                                       m_flushing_pf        = false;
+	void EnsurePfHooksInstalled();
+	void FlushPendingPfForRange(uint64_t addr, uint64_t size, const char* reason);
+	void FlushAllPendingPf(const char* reason);
+	void ExecuteDeferredPfEntry(struct PendingPfEntry& entry, CommandBuffer& buffer);
 
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;

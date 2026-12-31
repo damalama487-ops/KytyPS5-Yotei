@@ -1,4 +1,5 @@
-﻿#include "graphics/presentation/window.h"
+#include "common/shadowWatch.h"
+#include "graphics/presentation/window.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -462,7 +463,11 @@ void WindowContext::ProcessEvent(double time_s) {
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
 		switch (event->key.key) {
-			case SDLK_F7:
+			case SDLK_F9:
+                if (!ShadowWatch::enabled) break;
+                if (pressed) ShadowWatch::manual.store(true);
+                return;
+            case SDLK_F7:
 				if (pressed) {
 					HostInputToggleMouseToJoystick();
 				}
@@ -835,9 +840,9 @@ static void WindowCreate(WindowContext& context) {
 		EXIT("%s\n", SDL_GetError());
 	}
 
-	SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-	HostInputInit(context.window);
-	InitializeSystemOverlayInput(context.window);
+	if ((window_flags & static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN)) == 0u) {
+		SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+	}
 	context.UpdateIcon();
 }
 
@@ -849,7 +854,7 @@ uint32_t WindowContext::InitialWindowFlags(bool fullscreen) noexcept {
 	return flags;
 }
 
-Presenter& WindowInit(uint32_t width, uint32_t height) {
+void WindowPreInit(uint32_t width, uint32_t height) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	EXIT_IF(g_window != nullptr);
 
@@ -859,10 +864,19 @@ Presenter& WindowInit(uint32_t width, uint32_t height) {
 	window->graphic_ctx.screen_height = height;
 
 	WindowCreate(*window);
-	window->CreateVulkan();
-	auto& presenter = *window->presenter;
-	g_window        = std::move(window);
-	return presenter;
+	window->CreateVulkanDevice();
+	g_window = std::move(window);
+}
+
+Presenter& WindowInit(uint32_t width, uint32_t height) {
+	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	if (g_window == nullptr) {
+		WindowPreInit(width, height);
+	}
+	g_window->CreateVulkanRenderer();
+	HostInputInit(g_window->window);
+	InitializeSystemOverlayInput(g_window->window);
+	return *g_window->presenter;
 }
 
 void WindowRun() {
@@ -871,7 +885,7 @@ void WindowRun() {
 
 	g_window->Run();
 	Common::LockGuard lock(g_window->render_context->GetMutex());
-	g_window->render_context->GetPipelineCache().Save();
+	g_window->render_context->GetPipelineCache().Save(false, "window_close");
 }
 
 int WindowPrecompileOnly(uint32_t threads, const std::atomic<bool>& stop) {

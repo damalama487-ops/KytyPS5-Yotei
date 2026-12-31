@@ -1,9 +1,12 @@
 #include "graphics/host_gpu/memoryTracker.h"
 
+#include "common/cpuPack2Flags.h"
+
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/debugSample.h"
 
+#include <algorithm>
 #include <vector>
 
 
@@ -125,7 +128,9 @@ void MemoryTracker::MarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
 
 void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
 	CheckNotInUploadCallback();
-	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+	const bool t5_batch = Common::CpuPack2::T5ProtectBatch();
+	Iterate<false>(vaddr, size, [t5_batch](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		if (t5_batch && !manager->MaybeModified<DirtySource::Gpu>()) return;
 		std::scoped_lock lock(manager->lock);
 		manager->ChangeState<DirtySource::Gpu, false>(manager->GetCpuAddr() + offset, bytes);
 	});
@@ -147,6 +152,51 @@ bool MemoryTracker::ReleaseGpuToCpu(uint64_t vaddr, uint64_t size) {
 	});
 	if (s_census_hook != nullptr) {
 		s_census_hook(vaddr, size, CensusRelease, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+	}
+	return merged;
+}
+
+bool MemoryTracker::ReleaseWindowGpuToCpu(uint64_t unmark_lo, uint64_t unmark_hi, uint64_t cpu_vaddr,
+                                          uint64_t cpu_size) {
+	CheckNotInUploadCallback();
+	if (unmark_lo >= unmark_hi) return ReleaseGpuToCpu(cpu_vaddr, cpu_size);
+	ValidateRange(unmark_lo, unmark_hi - unmark_lo);
+	ValidateRange(cpu_vaddr, cpu_size);
+	const uint64_t cpu_hi    = cpu_vaddr + cpu_size;
+	const uint64_t first_idx = unmark_lo / TRACKER_REGION_SIZE;
+	const uint64_t last_idx  = (unmark_hi - 1u) / TRACKER_REGION_SIZE;
+	bool           merged    = true;
+	for (uint64_t idx = first_idx; idx <= last_idx; ++idx) {
+		const uint64_t reg_base = idx * TRACKER_REGION_SIZE;
+		const uint64_t reg_end  = reg_base + TRACKER_REGION_SIZE;
+		const uint64_t u_lo     = std::max(reg_base, unmark_lo);
+		const uint64_t u_hi     = std::min(reg_end, unmark_hi);
+		const uint64_t c_lo     = std::max(reg_base, cpu_vaddr);
+		const uint64_t c_hi     = std::min(reg_end, cpu_hi);
+		const bool     has_cpu  = c_lo < c_hi;
+		auto*          manager  = m_regions[idx].load(std::memory_order_acquire);
+		if (manager == nullptr) {
+			if (!has_cpu) continue;
+			manager = GetOrCreateRegion(idx);
+		}
+		if (has_cpu) {
+			std::scoped_lock lock(manager->lock);
+			if (!manager->ReleaseWindowGpuToCpu(u_lo, u_hi - u_lo, c_lo, c_hi - c_lo)) {
+				merged = false;
+			}
+		} else {
+			if (!manager->MaybeModified<DirtySource::Gpu>()) continue;
+			std::scoped_lock lock(manager->lock);
+			manager->ChangeState<DirtySource::Gpu, false>(u_lo, u_hi - u_lo);
+		}
+	}
+	if (s_census_hook != nullptr) {
+		const uint64_t page_lo = std::max(unmark_lo, cpu_vaddr & ~(TRACKER_PAGE_SIZE - 1u));
+		const uint64_t page_hi = std::min(unmark_hi, (cpu_hi + TRACKER_PAGE_SIZE - 1u) & ~(TRACKER_PAGE_SIZE - 1u));
+		const auto     ret     = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+		if (unmark_lo < page_lo) s_census_hook(unmark_lo, page_lo - unmark_lo, CensusUnmark, ret);
+		if (page_hi < unmark_hi) s_census_hook(page_hi, unmark_hi - page_hi, CensusUnmark, ret);
+		s_census_hook(cpu_vaddr, cpu_size, CensusRelease, ret);
 	}
 	return merged;
 }

@@ -47,12 +47,14 @@ void main() {
     if (lane == 0u) {
         uniform_slice = 1u;
     }
+    memoryBarrierShared();
     barrier();
     for (uint i = lane; i < params.slice_words; i += gl_WorkGroupSize.x) {
         if (metadata[base + i] != pattern) {
             atomicAnd(uniform_slice, 0u);
         }
     }
+    memoryBarrierShared();
     barrier();
     const uint index   = CodeIndex(code);
     const bool cleared = uniform_slice != 0u && index < CODE_COUNT &&

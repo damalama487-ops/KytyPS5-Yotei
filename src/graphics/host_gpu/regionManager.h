@@ -501,6 +501,17 @@ public:
 		}
 	}
 
+	// Fast GPU-dirty mark after CPU-dirty bits in [vaddr, vaddr+size) were already cleared (lock held):
+	// skips 128B RegionBits copies and UpdateProtection when already GPU-dirty.
+	void MarkGpuDirtyAfterCpuClean(uint64_t vaddr, uint64_t size) {
+		const auto [start, end] = GetPageRange(vaddr, size);
+		if (!m_gpu_dirty.SetRangeChanged(start, end)) {
+			return;
+		}
+		GetSummary<DirtySource::Gpu>().store(true, std::memory_order_release);
+		UpdateProtection<true, true>();
+	}
+
 	// MemoryTracker::ReleaseGpuToCpu, with the lock held: ChangeState<Gpu, false>
 	// followed by ChangeState<Cpu, true> on [vaddr, vaddr + size) (BufferCache::ReadMemory's write request after the
 	// page's GPU bytes were published or dropped), with the same bookkeeping in the same order, but the opening halves of
@@ -513,6 +524,35 @@ public:
 	bool ReleaseGpuToCpu(uint64_t vaddr, uint64_t size) {
 		ChangeState<DirtySource::Gpu, false, false>(vaddr, size);
 		ChangeState<DirtySource::Cpu, true, false>(vaddr, size);
+		const RegionBits readable     = ~m_gpu_dirty;
+		const RegionBits read_mask    = readable ^ m_readable;
+		const RegionBits read_closing = read_mask & m_readable;
+		if (read_closing.Any()) {
+			UpdateProtection<false, true>();
+			UpdateProtection<false, false>();
+			return false;
+		}
+		const RegionBits read_opening  = read_mask & readable;
+		const RegionBits write_mask    = m_cpu_dirty ^ m_writable;
+		const RegionBits write_closing = write_mask & m_writable;
+		const RegionBits write_opening = write_mask & m_cpu_dirty;
+		m_readable                     = readable;
+		m_writable                     = m_cpu_dirty;
+		if (read_opening.Any() || write_opening.Any()) {
+			m_page_manager.OpenPageWatchersForRegion(m_cpu_addr, read_opening, write_opening);
+		}
+		if (write_closing.Any()) {
+			auto bits = write_closing;
+			m_page_manager.UpdatePageWatchersForRegion<true, false>(m_cpu_addr, bits);
+		}
+		return true;
+	}
+
+	// P2C (KYTY_PERF_T5_PROTECT_BATCH): coalesced window unmark [unmark_vaddr, unmark_vaddr + unmark_size) +
+	// CPU-dirty mark [cpu_vaddr, cpu_vaddr + cpu_size) under one lock hold and one OpenPageWatchersForRegion pass.
+	bool ReleaseWindowGpuToCpu(uint64_t unmark_vaddr, uint64_t unmark_size, uint64_t cpu_vaddr, uint64_t cpu_size) {
+		if (unmark_size > 0) ChangeState<DirtySource::Gpu, false, false>(unmark_vaddr, unmark_size);
+		if (cpu_size > 0) ChangeState<DirtySource::Cpu, true, false>(cpu_vaddr, cpu_size);
 		const RegionBits readable     = ~m_gpu_dirty;
 		const RegionBits read_mask    = readable ^ m_readable;
 		const RegionBits read_closing = read_mask & m_readable;

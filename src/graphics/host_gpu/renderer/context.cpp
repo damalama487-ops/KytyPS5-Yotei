@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/drawCoverage.h"
 #include "common/common.h"
+#include "common/envRead.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -17,7 +18,12 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <atomic>
+
 namespace Libs::Graphics {
+
+// KYTY_TRACE_PERF: counts actual vkCmdEndRendering calls (commandScheduler/graphicsRun PERF end_rendering).
+std::atomic<uint64_t> g_perf_end_rendering_calls {0};
 
 CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
     : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()) {}
@@ -136,6 +142,10 @@ void CommandBuffer::EndRendering() const {
 	auto& occlusion = m_context.GetOcclusionQueries();
 	occlusion.BeforeEndRendering(Handle());
 	Handle().endRendering();
+	static const bool kTracePerf = Common::EnvRead::Perf();
+	if (kTracePerf) {
+		g_perf_end_rendering_calls.fetch_add(1, std::memory_order_relaxed);
+	}
 	m_rendering    = false;
 	m_render_state = {};
 	occlusion.AfterEndRendering(Handle());

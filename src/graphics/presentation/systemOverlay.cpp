@@ -1,3 +1,4 @@
+#include "common/shadowWatch.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/presentation/systemOverlay.h"
 
@@ -46,6 +47,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/shadowPalette.h"
 namespace Libs::Graphics {
 
 namespace {
@@ -727,10 +729,17 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool loading       = g_loading_active.load(std::memory_order_acquire);
 	const bool badge         = ShaderBadgeVisible();
 	const auto cursor        = GetHostInputTouchPadVisualState();
+	// While the loading screen is active, advance revision at ~60 Hz so the animated progress bar repaints smoothly
+	// even before the guest submits frames or precompile counters tick.
+	const auto loading_tick =
+	    loading ? (static_cast<decltype(core.revision)>(
+	                   std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count() / 16) +
+	               static_cast<decltype(core.revision)>(GetPrecompileProgress().finished) + 4u)
+	            : static_cast<decltype(core.revision)>(0u);
 	return {core.active || dialog.active || system.active || trophy_active || splash || loading || badge ||
 	            (cursor.enabled && cursor.cursor_visible),
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
-	            (splash ? 2u : 0u) + (loading ? 4u : 0u) +
+	            (splash ? 2u : 0u) + loading_tick +
 	            (badge ? static_cast<decltype(core.revision)>(GetPrecompileProgress().finished) + 8u : 0u) +
 	            static_cast<decltype(core.revision)>(cursor.revision) + PerformanceOverlayRevision()};
 }
@@ -981,9 +990,9 @@ struct SystemOverlay::Impl {
 		return texture;
 	}
 
-	// The loading screen (Figma node 21:510; 1280x720 design, scaled to the window): art under a paper tint, a
-	// vignette and a centre wash; the fork's name, a gold bar and the stage (shader cache loading, shaders being
-	// prepared with their share, the game starting); the version at the bottom. False when it is not shown.
+	// The loading screen (v0.3.0): crisp full-bleed Ghost of Yotei art (assets/images/loading-valley.jpg),
+	// lower-centered translucent dark card with subtle gold border, fork title & author, shader precompile progress
+	// percentage + counts, gold progress bar (DrawGoldBar), and muted version label inside the card under the bar.
 	bool DrawLoadingScreen(vk::Extent2D frame_extent, Clock::time_point now) {
 		if (!g_loading_active.load(std::memory_order_acquire)) return false;
 		if (!loading_art_tried) {
@@ -991,106 +1000,178 @@ struct SystemOverlay::Impl {
 			loading_art       = LoadLoadingArt();
 		}
 		if (!loading_art) {
+			loading_fade_armed = false;
 			g_loading_active.store(false, std::memory_order_release);
 			return false;
 		}
-		const auto  hidden = g_splash_hidden_at.load(std::memory_order_acquire);
-		const float fade   = hidden == 0 ? 0.0f
-		                                 : std::chrono::duration<float>(now.time_since_epoch() - Clock::duration {hidden})
-		                                           .count() /
-		                                       0.3f;
+		const auto progress = GetPrecompileProgress();
+		const auto hidden   = g_splash_hidden_at.load(std::memory_order_acquire);
+		const bool precompile_active =
+		    ShaderPrecompiler::Enabled() && progress.started && !progress.done && progress.queued > 0;
+
+		constexpr float PRECOMPILE_HOLD_TIMEOUT_SEC = 180.0f;
+		constexpr float POST_READY_HOLD_SEC         = 0.5f;
+		constexpr float FADE_DURATION_SEC           = 0.3f;
+
+		float fade = 0.0f;
+		if (hidden == 0) {
+			loading_fade_armed = false;
+		} else {
+			const float since_hidden =
+			    std::chrono::duration<float>(now.time_since_epoch() - Clock::duration {hidden}).count();
+			if (precompile_active && since_hidden < PRECOMPILE_HOLD_TIMEOUT_SEC) {
+				loading_fade_armed = false;
+			} else {
+				if (!loading_fade_armed) {
+					loading_fade_armed = true;
+					loading_fade_start = now;
+				}
+				const float since_ready = std::chrono::duration<float>(now - loading_fade_start).count();
+				if (since_ready > POST_READY_HOLD_SEC) {
+					fade = (since_ready - POST_READY_HOLD_SEC) / FADE_DURATION_SEC;
+				}
+			}
+		}
 		const float alpha = 1.0f - std::clamp(fade, 0.0f, 1.0f);
-		if (alpha == 0.0f) {
+		if (alpha <= 0.0f) {
+			loading_fade_armed = false;
 			g_loading_active.store(false, std::memory_order_release);
 			g_splash_active.store(false, std::memory_order_release); // the game's splash is not drawn after it
 			return false;
 		}
-		const auto   a      = [alpha](int r, int g, int b, float o) {
-            return IM_COL32(r, g, b, static_cast<int>(255.0f * o * alpha));
+		const auto a = [alpha](int r, int g, int b, float o) {
+			return IM_COL32(r, g, b, static_cast<int>(255.0f * o * alpha));
 		};
 		const ImVec2 screen {static_cast<float>(frame_extent.width), static_cast<float>(frame_extent.height)};
 		const float  s    = std::min(screen.x / 1280.0f, screen.y / 720.0f);
 		auto*        draw = ImGui::GetBackgroundDrawList();
-		// Art (cover), paper tint #ece8e0 at 50%.
-		const float art_w = static_cast<float>(loading_art->Width);
-		const float art_h = static_cast<float>(loading_art->Height);
-		const float cover = std::max(screen.x / art_w, screen.y / art_h);
+
+		// Full-bleed crisp art (cover scaling) without paper veil or light rings.
+		const float  art_w = static_cast<float>(loading_art->Width);
+		const float  art_h = static_cast<float>(loading_art->Height);
+		const float  cover = std::max(screen.x / art_w, screen.y / art_h);
 		const ImVec2 art_size {art_w * cover, art_h * cover};
 		const ImVec2 art_pos {(screen.x - art_size.x) * 0.5f, (screen.y - art_size.y) * 0.5f};
-		draw->AddRectFilled({0, 0}, screen, a(236, 232, 224, 1.0f));
+		draw->AddRectFilled({0, 0}, screen, a(16, 15, 14, 1.0f));
 		draw->AddImage(loading_art->GetTexRef(), art_pos, {art_pos.x + art_size.x, art_pos.y + art_size.y}, {0, 0}, {1, 1},
 		               a(255, 255, 255, 1.0f));
-		draw->AddRectFilled({0, 0}, screen, a(236, 232, 224, 0.5f));
-		// Vignette (paper, 0 in the middle to 65% at the edges) and the centre wash (80% in the middle), as rings.
-		const ImVec2 centre {screen.x * 0.5f, screen.y * 0.5f};
-		constexpr int rings = 24;
-		for (int i = rings; i >= 1; --i) {
-			const float t = static_cast<float>(i) / rings; // 1 at the edge
-			const float o = t < 0.6f ? 0.1f * t / 0.6f : 0.1f + 0.55f * (t - 0.6f) / 0.4f;
-			draw->AddEllipseFilled(centre, {screen.x * 0.5f * t * 1.42f, screen.y * 0.5f * t * 1.42f},
-			                       a(236, 232, 224, o / rings * 2.0f), 0.0f, 64);
-		}
-		for (int i = rings; i >= 1; --i) {
-			const float t = static_cast<float>(i) / rings;
-			const float o = t < 0.6f ? 0.8f - 0.4f * t / 0.6f : 0.4f * (1.0f - (t - 0.6f) / 0.4f);
-			draw->AddEllipseFilled(centre, {480.0f * s * t, 200.0f * s * t}, a(236, 232, 224, o / rings * 2.0f), 0.0f,
-			                       64);
-		}
-		// Stage and progress.
-		const auto  progress = GetPrecompileProgress();
-		float       value    = 0.0f;
+
+		// Stage and progress (clamped 0..100%).
+		float       value         = 0.0f;
+		bool        indeterminate = false;
 		std::string stage;
-		if (!ShaderPrecompiler::Enabled() || (progress.started && (progress.done || progress.queued == 0))) {
-			stage = "Starting game…";
+		if (!ShaderPrecompiler::Enabled() || (progress.started && (progress.done || progress.queued == 0)) ||
+		    (!progress.started && hidden != 0)) {
+			stage = "Starting game\xE2\x80\xA6";
 			value = 1.0f;
 		} else if (!progress.started) {
-			stage = "Loading shader cache…";
+			stage         = "Loading shader cache\xE2\x80\xA6";
+			value         = 0.0f;
+			indeterminate = true;
 		} else {
-			value = static_cast<float>(std::min(progress.finished, progress.queued)) / static_cast<float>(progress.queued);
-			stage = fmt::format("Preparing shaders… {}%", static_cast<int>(value * 100.0f));
+			const auto done = std::min(progress.finished, progress.queued);
+			value           = std::clamp(static_cast<float>(done) / static_cast<float>(progress.queued), 0.0f, 1.0f);
+			const int pct   = std::clamp(static_cast<int>(value * 100.0f), 0, 100);
+			stage           = fmt::format("Preparing shaders\xE2\x80\xA6 {}% ({} / {})", pct, done, progress.queued);
 		}
-		// Name 32 px (Cormorant Garamond SemiBold, #171513), 24 px gap, stage 14 px (#6f6a62). The shader progress is the G9
-		// badge in the top-right corner (DrawShaderBadge, drawn over this screen too; 8.11: no bar, the circle in the
-		// corner while the game loads).
-		const char* name      = "KytyPS5 · Yōtei fork";
-		const float name_size = 32.0f * s;
-		const float body_size = 14.0f * s;
-		const float gap       = 24.0f * s;
-		ImFont*     brand     = brand_font != nullptr ? brand_font : ImGui::GetFont();
-		ImFont*     body      = ui_font != nullptr ? ui_font : ImGui::GetFont();
-		const auto  name_dim  = brand->CalcTextSizeA(name_size, std::numeric_limits<float>::max(), 0.0f, name);
-		const auto  stage_dim = body->CalcTextSizeA(body_size, std::numeric_limits<float>::max(), 0.0f, stage.c_str());
-		const float block_h   = 38.0f * s + gap + 20.0f * s;
-		float       y         = centre.y - block_h * 0.5f;
-		draw->AddText(brand, name_size, {centre.x - name_dim.x * 0.5f, y}, a(0x17, 0x15, 0x13, 1.0f), name);
-		y += 38.0f * s + gap;
-		(void)value; // the progress itself is the corner badge's
-		draw->AddText(body, body_size, {centre.x - stage_dim.x * 0.5f, y + (20.0f * s - stage_dim.y) * 0.5f},
-		              a(0x6f, 0x6a, 0x62, 1.0f), stage.c_str());
-		// Version, 12 px, 48 px from the bottom.
-		const char* version     = "v0.1";
-		const float small_size  = 12.0f * s;
-		const auto  version_dim = body->CalcTextSizeA(small_size, std::numeric_limits<float>::max(), 0.0f, version);
-		draw->AddText(body, small_size, {centre.x - version_dim.x * 0.5f, screen.y - 48.0f * s},
-		              a(0x6f, 0x6a, 0x62, 1.0f), version);
+
+		// Compact bottom-left translucent dark card (440x88 in 1280x720 base units, margin 24)
+		// so the heroine and title art in the center of the screen stay completely unobstructed.
+		const float  margin   = 24.0f * s;
+		const float  card_w   = std::min(440.0f * s, std::max(220.0f * s, screen.x - 2.0f * margin));
+		const float  card_h   = 88.0f * s;
+		const float  pad_x    = 18.0f * s;
+		const float  pad_y    = 12.0f * s;
+		const float  rounding = 10.0f * s;
+		const ImVec2 card_min {margin, std::max(margin, screen.y - margin - card_h)};
+		const ImVec2 card_max {card_min.x + card_w, card_min.y + card_h};
+
+		// Soft drop shadow behind the compact panel.
+		draw->AddRectFilled({card_min.x, card_min.y + 4.0f * s}, {card_max.x, card_max.y + 4.0f * s},
+		                    a(0, 0, 0, 0.38f), rounding + 2.0f * s);
+		draw->AddRectFilled(card_min, card_max, a(16, 14, 13, 0.84f), rounding);
+		draw->AddRect(card_min, card_max, a(0xe0, 0xa5, 0x26, 0.78f), rounding, ImDrawFlags_RoundCornersAll,
+		              std::max(1.0f, 1.5f * s));
+
+		ImFont*     brand        = brand_font != nullptr ? brand_font : ImGui::GetFont();
+		ImFont*     body         = ui_font != nullptr ? ui_font : ImGui::GetFont();
+		const char* name         = "KytyPS5 \xC2\xB7 Y\xC5\x8Dtei";
+		const char* author       = "by damaLama487";
+		const char* version      = "v0.3.0";
+		const float name_size    = 18.0f * s;
+		const float author_size  = 11.5f * s;
+		const float stage_size   = 13.5f * s;
+		const float version_size = 11.5f * s;
+
+		const auto name_dim    = brand->CalcTextSizeA(name_size, std::numeric_limits<float>::max(), 0.0f, name);
+		const auto stage_dim   = body->CalcTextSizeA(stage_size, std::numeric_limits<float>::max(), 0.0f, stage.c_str());
+		const auto version_dim = body->CalcTextSizeA(version_size, std::numeric_limits<float>::max(), 0.0f, version);
+
+		// Row 1: title + author on the left, muted version on the right.
+		const float row1_y = card_min.y + pad_y;
+		draw->AddText(brand, name_size, {card_min.x + pad_x, row1_y}, a(0xf4, 0xf1, 0xeb, 1.0f), name);
+		draw->AddText(body, author_size,
+		              {card_min.x + pad_x + name_dim.x + 8.0f * s, row1_y + (name_dim.y - author_size) * 0.72f},
+		              a(0xd8, 0xc7, 0xa4, 0.86f), author);
+		draw->AddText(body, version_size,
+		              {card_max.x - pad_x - version_dim.x, row1_y + (name_dim.y - version_dim.y) * 0.65f},
+		              a(0xd8, 0xc7, 0xa4, 0.72f), version);
+
+		// Row 2: live precompile status text.
+		const float row2_y = row1_y + name_dim.y + 7.0f * s;
+		draw->AddText(body, stage_size, {card_min.x + pad_x, row2_y}, a(0xf4, 0xf1, 0xeb, 0.96f), stage.c_str());
+
+		// Row 3: animated gold bar near bottom of panel.
+		const float  bar_w   = std::max(40.0f * s, card_w - 2.0f * pad_x);
+		const float  bar_h   = std::max(6.0f, 7.0f * s);
+		const float  bar_y   = std::min(card_max.y - pad_y - bar_h, row2_y + stage_dim.y + 8.0f * s);
+		const double elapsed = std::chrono::duration<double>(now - badge_epoch).count();
+		DrawGoldBar(draw, {card_min.x + pad_x, bar_y}, {bar_w, bar_h}, value, alpha, elapsed, indeterminate);
 		return true;
 	}
 
-	// ProgressBarGold: track #6f6a62, fill #e0a526, rounded.
-	static void DrawGoldBar(ImDrawList* draw, ImVec2 pos, ImVec2 size, float value, float alpha) {
+	// ProgressBarGold: track #6f6a62, animated fill #e0a526 with smooth marquee (indeterminate) or traveling highlight.
+	static void DrawGoldBar(ImDrawList* draw, ImVec2 pos, ImVec2 size, float value, float alpha, double elapsed_sec,
+	                        bool indeterminate) {
 		const auto  o      = static_cast<int>(255.0f * alpha);
 		const float radius = std::min(size.y * 0.5f, 6.0f);
-		draw->AddRectFilled(pos, {pos.x + size.x, pos.y + size.y}, IM_COL32(0x6f, 0x6a, 0x62, o), radius);
-		if (value > 0.0f) {
-			draw->AddRectFilled(pos, {pos.x + size.x * std::clamp(value, 0.0f, 1.0f), pos.y + size.y},
-			                    IM_COL32(0xe0, 0xa5, 0x26, o), radius);
+		const ImVec2 track_max {pos.x + size.x, pos.y + size.y};
+		draw->AddRectFilled(pos, track_max, IM_COL32(0x4b, 0x46, 0x40, static_cast<int>(230.0f * alpha)), radius);
+		draw->PushClipRect(pos, track_max, true);
+		if (indeterminate) {
+			// Smooth ping-pong gold runner while the driver cache loads from disk.
+			const float seg_w = std::max(size.x * 0.30f, size.y * 4.0f);
+			const float phase = 0.5f - 0.5f * std::cos(static_cast<float>(elapsed_sec * 3.2));
+			const float seg_x = pos.x + (size.x - seg_w) * phase;
+			draw->AddRectFilled({seg_x, pos.y}, {seg_x + seg_w, track_max.y}, IM_COL32(0xe0, 0xa5, 0x26, o), radius);
+			const float glow_w = seg_w * 0.42f;
+			const float glow_x = seg_x + (seg_w - glow_w) * 0.5f;
+			draw->AddRectFilled({glow_x, pos.y}, {glow_x + glow_w, track_max.y},
+			                    IM_COL32(0xff, 0xe3, 0x9b, static_cast<int>(190.0f * alpha)), radius);
+		} else {
+			const float clamped = std::clamp(value, 0.0f, 1.0f);
+			const float fill_w  = size.x * clamped;
+			if (fill_w > 0.0f) {
+				const ImVec2 fill_max {pos.x + fill_w, track_max.y};
+				draw->AddRectFilled(pos, fill_max, IM_COL32(0xe0, 0xa5, 0x26, o), radius);
+				// Traveling light-gold shimmer across the filled portion so progress visibly breathes.
+				draw->PushClipRect(pos, fill_max, true);
+				const float shimmer_w = std::max(size.x * 0.18f, 32.0f);
+				const float cycle     = static_cast<float>(std::fmod(elapsed_sec * 0.85, 1.0));
+				const float sx        = pos.x - shimmer_w + (size.x + shimmer_w * 2.0f) * cycle;
+				draw->AddRectFilled({sx, pos.y}, {sx + shimmer_w, track_max.y},
+				                    IM_COL32(0xff, 0xee, 0xb8, static_cast<int>(150.0f * alpha)), radius);
+				draw->PopClipRect();
+			}
 		}
+		draw->PopClipRect();
 	}
 
 	// The shader badge (design mockup, G9 "Żar ze stygnącymi rozpryskami"): a 56 px gold brush ensō
 	// at 1080p (112 px at 2160p), top-right 24 px from the edges, painted as the precompile progresses, the percentage in
-	// the middle. The ember at the brush tip, its sparks and the drops keep moving while the progress stalls.
+	// the middle. Hidden while the centered loading screen (g_loading_active) is shown; visible only in-game.
 	void DrawShaderBadge(vk::Extent2D frame_extent, Clock::time_point now) {
+		if (g_loading_active.load(std::memory_order_acquire)) return;
 		if (!ShaderBadgeVisible()) return;
 		const auto progress = GetPrecompileProgress();
 		if (progress.queued == 0) return;
@@ -2000,7 +2081,7 @@ struct SystemOverlay::Impl {
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) && !g_loading_active.load(std::memory_order_acquire) &&
 		    !ShaderBadgeVisible() &&
-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled()) {
+		    !GetHostInputTouchPadVisualState().enabled && !ShadowWatch::visible() && !PerformanceOverlayEnabled()) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -2045,6 +2126,17 @@ struct SystemOverlay::Impl {
 		}
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		DrawTouchPadCursor(GetHostInputTouchPadVisualState());
+        if (ShadowWatch::visible()) {
+            auto* fg=ImGui::GetForegroundDrawList();
+            const auto code=ShadowWatch::lamp.load();
+            const ImVec2 pos(28.f,float(frame_extent.height)-36.f);
+            fg->AddCircleFilled(pos,13.f,ShadowLamp::rim);
+            fg->AddCircleFilled(pos,9.f,ShadowWatch::red(code)?ShadowLamp::violation:ShadowLamp::suspicion);
+            const auto* label=ShadowWatch::name(code);
+            ImVec2 textPos(pos.x+18.f,pos.y-ImGui::GetFontSize()*0.5f);
+            fg->AddText(ImVec2(textPos.x+1,textPos.y+1),ShadowLamp::rim,label);
+            fg->AddText(textPos,ShadowWatch::red(code)?ShadowLamp::violation:ShadowLamp::suspicion,label);
+        }
 		ImGui::Render();
 		extent = frame_extent;
 		return true;
@@ -2103,7 +2195,9 @@ struct SystemOverlay::Impl {
 	OverlaySession                              session;
 	std::unique_ptr<ImTextureData>              trophy_notification_image;
 	std::unique_ptr<ImTextureData>              loading_art; // the loading screen's art (LoadLoadingArt)
-	bool                                        loading_art_tried = false;
+	bool                                        loading_art_tried  = false;
+	Clock::time_point                           loading_fade_start {};
+	bool                                        loading_fade_armed = false;
 	ImFont*                                     ui_font    = nullptr; // Manrope (loading screen)
 	ImFont*                                     brand_font = nullptr; // Cormorant Garamond (loading screen, badge)
 	Clock::time_point                           badge_epoch = Clock::now(); // the shader badge's motion clock

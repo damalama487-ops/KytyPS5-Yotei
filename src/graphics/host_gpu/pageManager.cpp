@@ -2,6 +2,8 @@
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/alignment.h"
+#include "common/cpuPack2Flags.h"
+#include "common/cpuWave1Flags.h"
 #include "common/profiler.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/regionDefinitions.h"
@@ -12,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -344,7 +347,27 @@ struct PageManager::Impl {
 			}
 		};
 
+		const bool word_scan = masked && Common::CpuPack2::T5ProtectBatch();
 		for (size_t page_index = first; page_index < last; page_index++) {
+			if constexpr (masked) {
+				if (word_scan && range_bytes == 0) {
+					size_t   w   = page_index / 64u;
+					uint64_t rem = mask->Word(w) >> (page_index & 63u);
+					if (rem == 0) {
+						size_t next_idx = (w + 1u) * 64u;
+						while (next_idx < last) {
+							rem = mask->Word(next_idx / 64u);
+							if (rem != 0) break;
+							next_idx += 64u;
+						}
+						if (next_idx >= last) break;
+						page_index = next_idx + static_cast<size_t>(std::countr_zero(rem));
+					} else {
+						page_index += static_cast<size_t>(std::countr_zero(rem));
+					}
+					if (page_index >= last) break;
+				}
+			}
 			auto&      page    = region.pages[page_index];
 			const auto address = base_addr + page_index * PAGE_SIZE;
 			const bool update  = !masked || mask->Get(page_index);
@@ -400,7 +423,29 @@ struct PageManager::Impl {
 			}
 		};
 
+		const bool word_scan = Common::CpuPack2::T5ProtectBatch();
 		for (size_t page_index = first; page_index < last; page_index++) {
+			if (word_scan && range_pages == 0) {
+				const auto combined_word = [&](size_t w) noexcept {
+					return (read_open != nullptr ? read_open->Word(w) : uint64_t {0}) |
+					       (write_open != nullptr ? write_open->Word(w) : uint64_t {0});
+				};
+				size_t   w   = page_index / 64u;
+				uint64_t rem = combined_word(w) >> (page_index & 63u);
+				if (rem == 0) {
+					size_t next_idx = (w + 1u) * 64u;
+					while (next_idx < last) {
+						rem = combined_word(next_idx / 64u);
+						if (rem != 0) break;
+						next_idx += 64u;
+					}
+					if (next_idx >= last) break;
+					page_index = next_idx + static_cast<size_t>(std::countr_zero(rem));
+				} else {
+					page_index += static_cast<size_t>(std::countr_zero(rem));
+				}
+				if (page_index >= last) break;
+			}
 			auto&      page       = states[page_index];
 			const auto address    = base_addr + page_index * PAGE_SIZE;
 			const bool open_read  = read_open != nullptr && read_open->Get(page_index);
@@ -499,31 +544,73 @@ struct PageManager::Impl {
 						run_bytes = 0;
 					}
 				};
-				for (size_t index = first; index < last; index++) {
-					auto&          word      = region->image_read[index / 64u];
-					const uint64_t bit       = uint64_t {1} << (index % 64u);
-					const auto     old_perms = PermsOf(*region, index);
-					if constexpr (arm) {
-						word.fetch_or(bit, std::memory_order_relaxed);
-					} else {
-						word.fetch_and(~bit, std::memory_order_relaxed);
-					}
-					const auto new_perms = PermsOf(*region, index);
-					const auto address   = region_base + index * PAGE_SIZE;
-					if (old_perms == new_perms) {
-						flush();
-						continue;
-					}
-					if (run_bytes != 0 && run_perms == new_perms && run_begin + run_bytes == address) {
-						run_bytes += PAGE_SIZE;
-						continue;
+				if (Common::CpuPack2::T5ProtectBatch()) {
+					const auto     w_first    = first / 64u;
+					const auto     w_last     = (last - 1u) / 64u;
+					const uint64_t first_mask = ~uint64_t {0} << (first & 63u);
+					const uint64_t last_mask  = ~uint64_t {0} >> ((64u - (last & 63u)) & 63u);
+					for (size_t w = w_first; w <= w_last; w++) {
+						uint64_t mask = ~uint64_t {0};
+						if (w == w_first) mask &= first_mask;
+						if (w == w_last) mask &= last_mask;
+						auto&          word    = region->image_read[w];
+						const uint64_t cur     = word.load(std::memory_order_relaxed);
+						const uint64_t changed = arm ? (~cur & mask) : (cur & mask);
+						if (changed == 0) {
+							flush();
+							continue;
+						}
+						word.store(arm ? (cur | mask) : (cur & ~mask), std::memory_order_relaxed);
+						uint64_t bits = changed;
+						while (bits != 0) {
+							const auto bit_idx = static_cast<size_t>(std::countr_zero(bits));
+							bits &= bits - 1u;
+							const size_t index = w * 64u + bit_idx;
+							const auto&  page  = region->pages[index];
+							if (page.access_watchers != 0) {
+								flush();
+								continue;
+							}
+							const auto new_perms = arm ? Common::VirtualMemory::Mode::NoAccess : page.Perms();
+							const auto address   = region_base + index * PAGE_SIZE;
+							if (run_bytes != 0 && run_perms == new_perms && run_begin + run_bytes == address) {
+								run_bytes += PAGE_SIZE;
+								continue;
+							}
+							flush();
+							run_begin = address;
+							run_bytes = PAGE_SIZE;
+							run_perms = new_perms;
+						}
 					}
 					flush();
-					run_begin = address;
-					run_bytes = PAGE_SIZE;
-					run_perms = new_perms;
+				} else {
+					for (size_t index = first; index < last; index++) {
+						auto&          word      = region->image_read[index / 64u];
+						const uint64_t bit       = uint64_t {1} << (index % 64u);
+						const auto     old_perms = PermsOf(*region, index);
+						if constexpr (arm) {
+							word.fetch_or(bit, std::memory_order_relaxed);
+						} else {
+							word.fetch_and(~bit, std::memory_order_relaxed);
+						}
+						const auto new_perms = PermsOf(*region, index);
+						const auto address   = region_base + index * PAGE_SIZE;
+						if (old_perms == new_perms) {
+							flush();
+							continue;
+						}
+						if (run_bytes != 0 && run_perms == new_perms && run_begin + run_bytes == address) {
+							run_bytes += PAGE_SIZE;
+							continue;
+						}
+						flush();
+						run_begin = address;
+						run_bytes = PAGE_SIZE;
+						run_perms = new_perms;
+					}
+					flush();
 				}
-				flush();
 			}
 			chunk_begin = chunk_end;
 		}
@@ -611,12 +698,45 @@ bool PageManager::ImageReadArmedInRange(uint64_t vaddr, uint64_t size) const noe
 	if (size == 0) {
 		return false;
 	}
-	const uint64_t last = Common::AlignDown(vaddr + size - 1, PAGE_SIZE);
-	for (uint64_t page = Common::AlignDown(vaddr, PAGE_SIZE);; page += PAGE_SIZE) {
+	const uint64_t first_page = Common::AlignDown(vaddr, PAGE_SIZE);
+	const uint64_t last_page  = Common::AlignDown(vaddr + size - 1, PAGE_SIZE);
+	if (Common::CpuWave1::CoalesceAndKey()) {
+		for (uint64_t cur = first_page;;) {
+			const uint64_t region_base      = Common::AlignDown(cur, REGION_SIZE);
+			const uint64_t region_last_page = region_base + (REGION_SIZE - PAGE_SIZE);
+			const uint64_t seg_last         = std::min(last_page, region_last_page);
+			if (const auto* region = m_impl->FindRegion(cur); region != nullptr) {
+				const size_t first_idx = static_cast<size_t>((cur - region_base) / PAGE_SIZE);
+				const size_t last_idx  = static_cast<size_t>((seg_last - region_base) / PAGE_SIZE);
+				const size_t first_w   = first_idx / 64u;
+				const size_t last_w    = last_idx / 64u;
+				for (size_t w = first_w; w <= last_w; ++w) {
+					uint64_t mask = ~0ull;
+					if (w == first_w) {
+						mask &= (~0ull << (first_idx & 63u));
+					}
+					if (w == last_w) {
+						const size_t hi = last_idx & 63u;
+						if (hi < 63u) {
+							mask &= ((1ull << (hi + 1u)) - 1ull);
+						}
+					}
+					if ((region->image_read[w].load(std::memory_order_relaxed) & mask) != 0u) {
+						return true;
+					}
+				}
+			}
+			if (seg_last == last_page) {
+				return false;
+			}
+			cur = region_base + REGION_SIZE;
+		}
+	}
+	for (uint64_t page = first_page;; page += PAGE_SIZE) {
 		if (ImageReadArmed(page)) {
 			return true;
 		}
-		if (page == last) {
+		if (page == last_page) {
 			return false;
 		}
 	}

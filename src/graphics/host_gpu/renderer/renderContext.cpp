@@ -47,8 +47,8 @@ RenderContext::RenderContext(GraphicContext& graphics)
       m_buffer_cache(graphics, m_command_scheduler, m_page_manager, m_texture_cache),
       m_texture_cache(graphics, m_command_scheduler, m_page_manager, m_buffer_cache),
       m_bindless_table(graphics, m_command_scheduler) {
-	m_texture_cache.on_bindless_unregister = [this](ImageId id, const char* reason) {
-		m_bindless_table.OnImageUnregistered(id, reason);
+	m_texture_cache.on_bindless_unregister = [this](ImageId id, const char* reason, uint64_t a, uint64_t bytes) {
+		m_bindless_table.OnImageUnregistered(id, reason, a, bytes);
 	};
 	// The list path of bindless tables over 1 MiB: their left-out LRU touches, answered for the cache (none without the
 	// tables).
@@ -77,6 +77,8 @@ void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 }
 
 void RenderContext::ShutdownGpu() {
+	// Cancel any active startup precompile wait first so GuestGpu::ExecutionThread exits promptly on window close.
+	m_pipeline_cache.CancelPrecompileWait();
 	if (m_gpu != nullptr) {
 		m_gpu->Shutdown();
 		m_gpu.reset();
@@ -148,6 +150,19 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
 	}
 	return true;
+}
+
+bool RenderContext::TryHandleWriteOverlay(uint64_t vaddr, const void* data, uint64_t size) noexcept {
+	if (!IsMapped(vaddr, size)) {
+		return false;
+	}
+	if (m_page_manager.ImageReadArmed(vaddr) || m_page_manager.WatchersAllow(vaddr, true)) {
+		return false;
+	}
+	if (m_gpu == nullptr || m_gpu->IsStopping()) {
+		return false;
+	}
+	return m_buffer_cache.TryGuestWriteOverlay(vaddr, data, size);
 }
 
 void RenderContext::ServeImageRead(uint64_t vaddr) {

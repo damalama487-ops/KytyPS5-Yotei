@@ -48,6 +48,14 @@ inline void TexMoveCheck(Handle handle, const char* path) {
 // Wraps the dispatcher functions above; after CommandRecorder::Install, so the wrappers see the renderer's calls first.
 void TexMoveInstallGuard();
 
+// Только синхронный вызов из ExpandImage. Все размеры в байтах.
+struct ImageUploadGrowth {
+	uint64_t span;
+	uint64_t scratch;
+	uint64_t fallback_image;
+};
+[[nodiscard]] bool VramPreflightEnabled();
+
 struct GraphicContext {
 	vk::Instance                       instance                              = nullptr;
 	vk::DebugUtilsMessengerEXT         debug_messenger                       = nullptr;
@@ -57,8 +65,12 @@ struct GraphicContext {
 	vk::Device                         device                                = nullptr;
 	VmaAllocator                       allocator                             = nullptr;
 	bool                               memory_budget_ext_enabled             = false;
+	bool                               memory_priority_ext_enabled           = false;
+	VmaPool                            device_buffer_pool                    = nullptr;
+	VmaPool                            bar_buffer_pool                       = nullptr;
 	// KYTY_TRACE_PIPELINE_STATS: VK_KHR_pipeline_executable_properties is enabled.
 	bool                               pipeline_stats_enabled                = false;
+	bool                               pipeline_creation_cache_control_enabled = false;
 	bool                               compute_subgroup_size_control_enabled = false;
 	bool                               sample_rate_shading_enabled           = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
@@ -102,6 +114,9 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
+	Common::Mutex                      present_queue_mutex;
+	vk::Queue                          present_queue                   = nullptr;
+	bool                               dedicated_present_queue_enabled = false;
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
@@ -166,6 +181,9 @@ struct GraphicContext {
 	// now (the driver budget moves with other processes; 0 when it reports none), and effective = the driver-reported
 	// usage minus the free space inside VMA blocks (what eviction can lower).
 	void GetVramBudgetState(uint64_t& target, uint64_t& effective) const;
+	void TraceBarPool() const;
+	void PrepareVramGrowth(uint64_t image, uint64_t span, uint64_t scratch,
+	                       uint64_t& usage, uint64_t& budget);
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
 
 	struct HeapUsage {
@@ -182,12 +200,32 @@ struct GraphicContext {
 		bool     allow_new_block = false;
 	};
 	[[nodiscard]] bool CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image,
-	                               const ImageRelocation* relocation = nullptr);
+	                               const ImageRelocation* relocation = nullptr, const ImageUploadGrowth* growth = nullptr);
 	void               DeleteImage(VulkanImage& image);
 	// Texture relocation: destroys the image and frees its allocation now (never parked for reuse: its block must empty).
 	void DestroyImageNow(VulkanImage& image);
 	// Texture relocation: destroys every parked image (they hold allocations in the blocks being emptied).
 	void TrimRecycledImages();
+	// Recycled VkImageView cache keyed by owning VkImage + view parameters.
+	struct RecycledImageViewKey {
+		uint32_t type         = 0;
+		uint32_t format       = 0;
+		uint8_t  swizzle_r    = 0;
+		uint8_t  swizzle_g    = 0;
+		uint8_t  swizzle_b    = 0;
+		uint8_t  swizzle_a    = 0;
+		uint32_t aspect       = 0;
+		uint32_t base_level   = 0;
+		uint32_t level_count  = 0;
+		uint32_t base_layer   = 0;
+		uint32_t layer_count  = 0;
+		uint32_t usage        = 0;
+		uint32_t min_lod_bits = 0;
+		bool     has_min_lod  = false;
+		bool     operator==(const RecycledImageViewKey& o) const = default;
+	};
+	[[nodiscard]] vk::ImageView TakeRecycledImageView(vk::Image image, const RecycledImageViewKey& key);
+	[[nodiscard]] bool          ParkRecycledImageView(vk::Image image, const RecycledImageViewKey& key, vk::ImageView view);
 	// Texture relocation: one VMA block of a device-local, not host-visible memory type, read from VMA's block lists.
 	struct BlockCensus {
 		VkDeviceMemory             memory = VK_NULL_HANDLE;
