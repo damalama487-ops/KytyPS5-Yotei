@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 
 #include "common/abi.h"
+#include "graphics/host_gpu/renderer/cache/wgWet.h"
 #include "common/common.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
@@ -53,7 +54,7 @@ public:
 	enum class BindingType : uint8_t { Texture, Storage, RenderTarget, DepthTarget, VideoOut };
 	// Called before a bindless-pinned image is unregistered, with the cache operation that drops
 	// it (unmap, expand, mip_growth, overlap, depth_overlap, gc, shutdown, other) for the log.
-	std::function<void(ImageId, const char*)> on_bindless_unregister;
+	std::function<void(ImageId, const char*, uint64_t, uint64_t)> on_bindless_unregister;
 	// The list path of bindless tables over 1 MiB (BindlessTable::FastTouchKeeps; null without the tables): such a table
 	// leaves its unchanged slots' images untouched, so a bindless-pinned image is asked whether such a table drew within
 	// `age` frames - kept then as the touch would have kept it (overlap deletion, collector, budget eviction).
@@ -72,7 +73,7 @@ public:
 	~TextureCache();
 	KYTY_CLASS_NO_COPY(TextureCache);
 
-	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false);
+	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false, bool try_slice = false);
 	// The cache's lock taken by LockTableRefresh, and its release.
 	void                               UnlockLookup() noexcept { m_lock.unlock(); }
 	// The GPU thread waits for the lock a lookup batch holds.
@@ -88,6 +89,7 @@ public:
 	[[nodiscard]] ImageId GetNullDepthImage(bool one);
 	// Whether another image at the address can be a source (with or without a newer copy to take).
 	bool SyncExtentAliases(ImageId id);
+	void WatchAlias(ImageId id);
 	// KYTY_FIX_SHARED_IMAGE_MEMORY (D4 step K1, textureCache.cpp); m_lock held exclusively. True when it recorded work.
 	bool SyncSharedImageMemory(ImageId id, uint32_t bind);
 	// KYTY_FIX_SHARED_IMAGE_MEMORY=3/4: the probe's check at a bind (bind: 0 texture, 1 storage, 2 render target, 3 depth target, 4 texture replay fast path); m_lock held exclusively.
@@ -190,12 +192,46 @@ public:
 	[[nodiscard]] bool ReplayTableSlotLocked(ImageId id);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc);
+	// M3e (KYTY_PERF_ZM_TARGET_FAST): read-only lock repeat verification for AcquireRenderTargets.
+	struct RepeatColorCheck {
+		ImageId               id;
+		uint32_t              samples;
+		vk::ImageLayout       expected_layout;
+		ImageSubresourceRange range {};
+		uint64_t              expected_page_epoch = 0;
+	};
+	struct RepeatDepthCheck {
+		ImageId               id;
+		uint32_t              samples;
+		vk::ImageLayout       expected_layout;
+		GuestRange            stencil;
+		ImageMetadataInfo     metadata;
+		ImageId               stencil_id;
+		ImageSubresourceRange range {};
+	};
+	struct RepeatTargetDiag {
+		uint64_t alias_serial_hits = 0;
+		uint64_t subres_hits       = 0;
+		uint64_t oracle_bad        = 0;
+		uint8_t  fail_reason       = 0; // 0 ok, 1 alias, 2 subres, 3 bound, 4 dirty, 5 lru, 6 readback, 7 stencil, 8 other
+	};
+	[[nodiscard]] uint64_t MetaEpoch() const noexcept { return m_meta_epoch.load(std::memory_order_acquire); }
+	[[nodiscard]] uint64_t ScanMetaEpoch() const noexcept { return m_scan_meta_epoch.load(std::memory_order_acquire); }
+	[[nodiscard]] bool     VerifyRepeatRenderTargets(std::span<const RepeatColorCheck> colors,
+	                                                 const RepeatDepthCheck* depth,
+	                                                 uint32_t ta_mode = 0,
+	                                                 uint64_t memo_content_serial = 0,
+	                                                 RepeatTargetDiag* diag = nullptr);
 	[[nodiscard]] Image&        GetImage(ImageId id) {
 		auto& image = m_slot_images[id];
 		TouchImage(image);
 		return image;
 	}
 	[[nodiscard]] const Image* AuditImage(ImageId id) const { return m_slot_images.try_get(id); }
+	template <typename Fn>
+	void AuditForEachImage(Fn&& fn) const {
+		m_slot_images.ForEach([&](ImageId, const Image& image) { fn(image); });
+	}
 	void MarkGpuWritten(ImageId id);
 
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -223,7 +259,9 @@ public:
 	// the metadata's bytes; a larger write is an ordinary memory write over memory another surface now uses, so the
 	// registration is dropped and the write must run (false).
 	[[nodiscard]] bool ClearMetaWrite(uint64_t address, uint64_t size);
-	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear,
+                                    uint64_t depth_base=0, uint32_t depth_word=~0u);
+    void WgWetRead(CommandBuffer& command, ImageId id, const ImageDesc& desc);
 	// KYTY_FIX_HTILE_SLICE_CLEAR (default off; =1 on; =2 on + check against the old decisions): HTILE clears of single
 	// array layers. The game clears one layer's HTILE inside a layered depth target (far shadow-page cache 0x509e720000,
 	// 256 layers); the old lookup took only writes at the metadata's first byte and
@@ -282,6 +320,10 @@ public:
 		Buffer*  buffer  = nullptr;
 	};
 	struct CpuReadServe {
+        uint64_t shared_ticket=0;
+        Buffer* test_buffer=nullptr;
+        uint64_t test_version=0;
+        ImageId test_id{};
 		std::vector<CpuReadItem> items;
 		std::vector<uint64_t>    detached; // DetachedRead::id of the copies on their way to the served pages
 		uint64_t                 tick = 0; // 0: nothing was recorded
@@ -341,6 +383,13 @@ public:
 	// KYTY_VRAM_BUDGET: memory of images freed in the last collector ticks (their deletion waits for the GPU) and
 	// of images whose eviction is pending: the measured usage still holds it.
 	[[nodiscard]] uint64_t PendingReleaseBytes();
+	// Lock-free cached sum of pending texture releases (safe to call from BufferCache without taking m_lock).
+	[[nodiscard]] uint64_t PendingReleaseBytesRelaxed() const noexcept {
+		return m_pending_release_cached.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] uint64_t MinReleasingTickRelaxed() const noexcept {
+		return m_min_releasing_tick.load(std::memory_order_relaxed);
+	}
 
 private:
 	struct MetaDataInfo {
@@ -357,6 +406,7 @@ private:
 		uint8_t              slice_fill = 1;
 		std::vector<uint8_t> slice_cleared;
 		uint64_t             diverged = 0;
+		WgWet::State         wg_wet{};
 
 		[[nodiscard]] bool SliceCleared(uint32_t slice) const {
 			return slice < slice_cleared.size() ? slice_cleared[slice] != 0 : slice_fill != 0;
@@ -422,7 +472,7 @@ private:
 		}
 	}
 
-	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info);
+	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, const ImageUploadGrowth* growth = nullptr);
 	// Our null images for unbound textures (upstream 892e70c8a binds native null descriptors instead; not taken).
 	[[nodiscard]] ImageId     GetNullImage(const ImageDesc& desc);
 	void                      RegisterImage(ImageId id);
@@ -468,7 +518,7 @@ private:
 	                                           ImageId cached, ImageId merged);
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
 	                                                ImageId cached);
-	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
+	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source, const char* expand_reason);
 	void                        RefreshImage(ImageId id);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
@@ -569,6 +619,7 @@ private:
 	void               NoteFreedBytes(uint64_t bytes);
 	[[nodiscard]] uint64_t RecentlyFreedBytes();
 	[[nodiscard]] uint64_t PendingEvictionBytes() const;
+	void                   UpdatePendingReleaseCached() const noexcept;
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -645,7 +696,50 @@ private:
 	// Host buffers of finished image read serves, for the next ones (under m_lock).
 	std::vector<std::unique_ptr<Buffer>>              m_cpu_read_buffers;
 	std::vector<std::unique_ptr<Buffer>>              m_cpu_read_buffers_busy;
+    // Опережающее чтение. Под m_lock, на потоке исполнения.
+    struct Forecast {
+        uint32_t last = 0, bits = 0;
+    };
+    struct Candidate {
+        uint64_t exact_version;
+        ImageId id;
+        uint64_t object;
+    };
+    struct ImageCopy {
+        ImageId id;
+        uint64_t object, version, tick, address, size;
+        Buffer* data;
+        std::vector<std::array<uint64_t,3>> neighborhood;
+    };
+    std::unordered_map<uint64_t, Forecast> m_observed;
+    std::vector<Candidate> m_forecast;
+    std::vector<ImageCopy> m_copies;
+    // Под m_lock. До первого Finish буфер принадлежит группе, затем он возвращается в пул.
+    struct ReadGroup { uint64_t ticket; ImageCopy copy; };
+    std::vector<ReadGroup> m_read_groups;
+    uint64_t m_last_ticket=0;
+    int m_pair_mode=0;
+    // Проба Village. Кандидаты существуют до первой отправки их пакета.
+    struct PairSlot { ImageId id{}; uint64_t object=0, version=0, tick=0; };
+    PairSlot m_pair[2]{};
+    std::atomic<bool> m_try_copy{false};
+    uint32_t m_copy_frame = 0;
+    uint64_t m_copy_bytes = 0;
+    uint64_t m_attempted = 0, m_total_bytes = 0, m_hits = 0, m_match = 0, m_wrong = 0, m_raced = 0;
+    int m_pre_mode = 0;
+    void PreCopy();
+    void ReturnCopy(Buffer* ptr);
+    std::vector<std::array<uint64_t,3>> Neighborhood(const Image& image);
+
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	std::atomic<uint64_t>                             m_meta_epoch {0};
+	void                                              BumpMetaEpoch() noexcept {
+		m_meta_epoch.fetch_add(1, std::memory_order_release);
+	}
+	std::atomic<uint64_t>                             m_scan_meta_epoch {0};
+	void                                              BumpScanMetaEpoch() noexcept {
+		m_scan_meta_epoch.fetch_add(1, std::memory_order_release);
+	}
 	// KYTY_WORKAROUND_DCC_FAST_CLEAR: metadata start address -> (filled size, clear key).
 	std::map<uint64_t, std::pair<uint64_t, uint8_t>> m_dcc_fills;
 	// KYTY_FIX_DCC_KNOWN_KEYS: GPU writes reported by the buffer cache, applied to m_dcc_fills
@@ -680,6 +774,11 @@ private:
 	std::mutex                                        m_dcc_checked_mutex;
 	std::map<uint64_t, DccChecked>                    m_dcc_checked;
 	std::atomic<size_t>                               m_dcc_checked_count {0};
+	std::atomic<uint64_t>                             m_dcc_checked_min {UINT64_MAX};
+	std::atomic<uint64_t>                             m_dcc_checked_max {0};
+	std::array<std::atomic<uint64_t>, 64>             m_dcc_bloom {};
+	std::atomic<uint64_t>                             m_dcc_filter_seq {0};
+	void                                              RebuildDccCheckedFilterLocked();
 	std::atomic<uint64_t>                             m_dcc_gpu_checks {0};
 	std::atomic<uint64_t>                             m_dcc_gpu_skips {0};
 	std::array<std::atomic<uint64_t>, 6>              m_dcc_gpu_fallbacks {};
@@ -724,7 +823,9 @@ private:
 		uint64_t tick  = 0;
 		uint64_t bytes = 0;
 	};
-	std::vector<ReleasingBytes> m_releasing;
+	std::vector<ReleasingBytes>   m_releasing;
+	mutable std::atomic<uint64_t> m_pending_release_cached {0};
+	mutable std::atomic<uint64_t> m_min_releasing_tick {~uint64_t {0}};
 	uint64_t                    m_make_room_dry_tick = ~uint64_t {0};
 	uint64_t                    m_budget_target      = 0;
 	uint64_t                    m_budget_used        = 0;
@@ -733,6 +834,42 @@ private:
 	// The operation unregistering images now (see on_bindless_unregister); nullptr = other.
 	const char*      m_unregister_reason      = nullptr;
 	bool             m_readback_tiled_images  = false;
+	// KYTY_FIX_DEPTH_R32_ALIAS: pool of unregistered companion VkImages for D32_SFLOAT <-> R32_SFLOAT
+	// depth_overlap pairs (eliminates per-frame destroy/recreate churn while preserving Vulkan validity).
+	struct DepthAliasEntry {
+		ImageId            id {};
+		uint64_t           address         = 0;
+		uint64_t           size            = 0;
+		vk::Format         pixel_format    = vk::Format::eUndefined;
+		vk::Extent3D       extent {};
+		ImageSubresources   resources {};
+		Prospero::TileMode  tile_mode       = Prospero::TileMode::kLinear;
+		Prospero::ImageType type            = Prospero::ImageType::kColor2D;
+		uint32_t           samples         = 1;
+		uint32_t           bytes_per_block = 0;
+		bool               has_stencil     = false;
+		ColorTransform     color_transform = ColorTransform::None;
+		uint64_t           last_tick       = 0;
+	};
+	struct DepthOverlapTraceStats {
+		uint64_t switches     = 0;
+		uint64_t d32_to_r32   = 0;
+		uint64_t r32_to_d32   = 0;
+		uint64_t pool_hits    = 0;
+		uint64_t pool_misses  = 0;
+		uint64_t evictions    = 0;
+		uint64_t unmap_evicts = 0;
+		uint64_t gc_evicts    = 0;
+		uint64_t bytes_copied = 0;
+	};
+	std::vector<DepthAliasEntry> m_depth_alias_pool;
+	DepthOverlapTraceStats       m_depth_overlap_stats;
+	[[nodiscard]] ImageId        AcquireDepthAlias(const ImageInfo& info);
+	void                         ParkDepthAlias(ImageId id);
+	void                         ReleaseDepthAliasId(ImageId id);
+	void                         InvalidateDepthAliasesInRange(uint64_t address, uint64_t size);
+	void                         EvictStaleDepthAliases(uint64_t tick);
+	void                         TraceDepthOverlap(const char* kind, const ImageInfo& info, bool hit, uint64_t bytes);
 
 	friend struct TextureCacheTestAccess;
 	friend class BufferCache;

@@ -2108,7 +2108,8 @@ bool TextureCache::SyncSharedImageMemory(ImageId id, uint32_t bind) {
 	std::vector<ImageId> newer;
 	for (const ImageId other_id: overlaps) {
 		const auto* other = m_slot_images.try_get(other_id);
-		if (other == nullptr || !other->registered || other->content_serial <= merged) continue;
+		if (other == nullptr || !other->registered || other->info.sampled_slice ||
+		    other->content_serial <= merged) continue;
 		if (!SharedImagePlain(*other)) {
 			s.skipped.fetch_add(1, std::memory_order_relaxed);
 			continue;

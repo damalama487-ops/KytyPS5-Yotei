@@ -38,6 +38,7 @@ struct ImageMetadataInfo {
 	bool                stencil_compressed   = false;
 	bool                clear_register_valid = false;
 	bool                dcc_alpha_msb        = true;
+	[[nodiscard]] bool  operator==(const ImageMetadataInfo&) const noexcept = default;
 };
 
 struct ImageSubresources {
@@ -91,6 +92,7 @@ struct ImageInfo {
 	uint32_t                     samples         = 1;
 	Prospero::TileMode           tile_mode       = Prospero::TileMode::kLinear;
 	bool                         bgra16          = false;
+	bool                         sampled_slice   = false; // Отдельная копия только для чтения, не владелец памяти.
 	std::array<ImageMipInfo, 16> mip_layout {};
 	TileTextureBlockLayout       tiling;
 	uint64_t                     tiled_slice_stride = 0;
@@ -151,6 +153,8 @@ struct ImageInfo {
 	// (unchanged) otherwise. Single-level arrays only: a sub-range inside an array the texture cache holds is then a
 	// slice view of it (SliceOf), never a second image over the same bytes.
 	bool ViewLayersAlone(uint32_t base_layer, uint32_t layer_count);
+	bool ViewFirstMipChain();
+	[[nodiscard]] bool AcceptsSlicePeer(const ImageInfo& peer) const;
 	[[nodiscard]] constexpr bool HasStencil() const noexcept { return !stencil.Empty(); }
 	[[nodiscard]] constexpr bool HasMetadata() const noexcept {
 		return metadata.kind != ImageMetadataKind::None;

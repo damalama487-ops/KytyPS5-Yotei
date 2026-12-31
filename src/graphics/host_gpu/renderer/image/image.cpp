@@ -766,7 +766,8 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
 
 } // namespace ImageOps
 
-Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info)
+Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info,
+             const ImageUploadGrowth* growth)
     : info(image_info),
       stencil_subresources {0, image_info.resources.levels, 0, image_info.resources.layers},
       m_graphics(graphics), m_scheduler(scheduler) {
@@ -802,7 +803,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		     static_cast<vk::ImageCreateFlags::MaskType>(create.flags), info.samples);
 	}
 
-	if (!graphics.CreateImage(create, backing)) {
+	if (!graphics.CreateImage(create, backing, nullptr, growth)) {
 		std::fprintf(stderr,
 		             "IMAGE_CREATE_FAILED address=0x%016llx size=0x%llx guest_format=%d type=%d tile_mode=%d "
 		             "pitch=%u slice_stride=0x%llx metadata=%d samples=%u\n",
@@ -848,7 +849,10 @@ Image::~Image() {
 	KYTY_PROFILER_FUNCTION();
 	for (const auto& cached: views) {
 		if (cached.view != nullptr) {
-			m_graphics.device.destroyImageView(cached.view, nullptr);
+			if (backing.image == nullptr || !cached.has_recycle_key ||
+			    !m_graphics.ParkRecycledImageView(backing.image, cached.recycle_key, cached.view)) {
+				m_graphics.device.destroyImageView(cached.view, nullptr);
+			}
 		}
 	}
 	if (backing.image != nullptr) {

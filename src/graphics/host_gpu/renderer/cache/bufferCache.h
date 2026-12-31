@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BUFFERCACHE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BUFFERCACHE_H_
 
+#include "directMiss.h"
 #include "common/abi.h"
 #include "common/spscQueue.h"
 #include "common/common.h"
@@ -18,9 +19,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <iterator>
 #include <thread>
 #include <functional>
 #include <map>
@@ -36,6 +39,7 @@
 #include <shared_mutex>
 #include <vector>
 
+namespace Libs::LibKernel::Memory {struct PageCopy;}
 namespace Libs::Graphics {
 
 struct GraphicContext;
@@ -107,6 +111,10 @@ public:
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
+	template <typename Fn>
+	void AuditForEachBuffer(Fn&& fn) const {
+		m_slot_buffers.ForEach([&](BufferId, const Buffer& buffer) { fn(buffer); });
+	}
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
 	// The resolve thread's lookups (stageFLookup.h). Resolve thread: the registry's lookup lock if it is free (never waits), and its
 	// release. Between them LookupBuffer answers FindBuffer(vaddr, size) when FindBuffer would find a buffer (a null id
@@ -138,7 +146,9 @@ public:
 		uint64_t offset       = 0;
 		uint64_t buffer_epoch = 0, image_sum = 0, region = 0;
 		uint32_t epochs[2] {};
+		uint32_t buf_epochs[2] {}; // M3b: per-region buffer registry epochs (g_buffer_region_epochs)
 		uint32_t regions = 0;
+		bool     has_buf_epochs = false;
 		bool     bda     = false; // ObtainBdaRange's peek: no image in the proof
 		bool     helper_direct = false; // way B W0: a helper's peek of a range overlapping a direct range (Upload, in order)
 		uint64_t direct_gen    = 0;     // W2.2: a Direct answer's generation of the direct ranges (g_direct_generation)
@@ -158,13 +168,19 @@ public:
 	[[nodiscard]] static bool     PeekProofHolds(const BufferPeek& peek, uint64_t vaddr, uint64_t size) {
         return PeekProofFail(peek, vaddr, size) == 0;
 	}
+	// M3b (KYTY_PERF_ZM_REGION_PROOF): local 4 MiB buffer-registry region epoch proof helpers.
+	[[nodiscard]] static bool RegionBufProofOn() noexcept;
+	[[nodiscard]] static bool CaptureBufferRegionEpochs(uint64_t vaddr, uint64_t size, uint64_t& region, uint32_t& regions,
+	                                                    uint32_t (&epochs)[2]) noexcept;
+	[[nodiscard]] static bool BufferRegionEpochsMatch(uint64_t region, uint32_t regions, const uint32_t (&epochs)[2]) noexcept;
 	// The translator guard (KYTY_CHECK_PEEK=2, translatorGuard.h): writes noted inside a peek (expected 0).
 	static void TranslatorNote(int site) { TranslatorNoteSite(site); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
 	                                                        bool     is_texel_buffer = false,
 	                                                        BufferId id              = {},
-	                                                        bool     image_source    = false);
+	                                                        bool     image_source    = false,
+	                                                        bool*    out_dwb_hit     = nullptr);
 	// ObtainBuffer's work (ObtainBuffer adds KYTY_CHECK_PEEK=2 around it).
 	// N4.2b (KYTY_CHECK_PLAN_BUFFERS=2, diagnostic): the running draw's plan entries; every acquisition with an entry of
 	// its key is checked against it (the entry's proof, today's path quiet and with the same buffer and offset).
@@ -183,7 +199,9 @@ public:
 	// acquisition whose entry is Ready and whose proof holds only touches the buffer). Only path since 10.11 (checkpoint 2:
 	// +2.8% fps, the execution thread -1.6 ms/frame); the checks that compare against today's way turn it off.
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferPath(uint64_t vaddr, uint64_t size, bool is_written, bool is_texel_buffer,
-	                                                            BufferId id, bool image_source);
+	                                                            BufferId id, bool image_source, bool* out_dwb_hit = nullptr);
+	static void InvalidateComputeWriteCache() noexcept;
+	static void SetComputeDwbActive(bool active) noexcept;
 	// KYTY_CHECK_PEEK=2: ObtainBufferPath's work that a Ready peek promised away (uploads, stream copies, image syncs).
 	inline static thread_local uint64_t t_obtain_work = 0;
 	// Asks the CPU to fetch the memo entry a later ObtainBuffer of this binding reads (the write memo's for a written one on
@@ -214,7 +232,8 @@ public:
 	[[nodiscard]] const Buffer* GetGdsBuffer() const noexcept { return &m_gds_buffer; }
 	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return &m_bda_pagetable_buffer; }
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
-	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] uint64_t ImageSourceGrowth(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size, Libs::LibKernel::Memory::PageCopy* op=nullptr);
 	// KYTY_FIX_IMAGE_MEMORY_OWNER: the cached buffer that holds all of [vaddr, vaddr + size) and its offset there, or
 	// none; nothing is created, synchronized or touched.
 	[[nodiscard]] std::pair<Buffer*, uint64_t> CachedBufferFor(uint64_t vaddr, uint64_t size);
@@ -265,6 +284,13 @@ public:
 	// Only pools this large are tracked: whole-binding marks of small pools cost little, and the pool table and the
 	// per-write checks stay short.
 	static constexpr uint64_t AppendMinPoolBytes = 1024u * 1024u;
+	// KYTY_PERF_APPEND_RANGE=0|1 (default 0): isolate D4b counter-window PeekGpuCopyAsync BEFORE/AFTER
+	// while preserving AppendBeforePoolMark, InvalidateComputeWriteCache, AppendSetTaggedObtain and
+	// conservative whole-buffer GPU-dirty marking.
+	[[nodiscard]] static bool ParseAppendRangeEnv(const char* value) noexcept {
+		return value != nullptr && value[0] == '1' && value[1] == '\0';
+	}
+	[[nodiscard]] static bool AppendRangeEnabled() noexcept;
 	// RebindBuffers of a dispatch with tagged pools: their counters (own marks, not foreign writes), cleared after.
 	void AppendSetDispatchCounters(std::vector<uint64_t> counters) { m_append_self_counters = std::move(counters); }
 	// NativeStorageBuffer, before ObtainBuffer marks a tagged pool: opens the pool's cycle (bytes GPU-dirty now are kept).
@@ -375,6 +401,10 @@ public:
 	// Called (GPU thread) for every range a draw, dispatch or tracked BDA store writes; the texture
 	// cache uses it to forget metadata keys it knows (KYTY_FIX_DCC_KNOWN_KEYS).
 	void SetGpuWriteObserver(std::function<void(uint64_t, uint64_t)> observer) { m_gpu_write_observer = std::move(observer); }
+	// Variant D (KYTY_PERF_DEAD_PF_ELISION): flush pending PF entries before a GPU-thread readback overlaps them.
+	using PfFlushHook = void (*)(void* user, uint64_t vaddr, uint64_t size);
+	static void SetPfFlushHook(void* user, PfFlushHook hook) noexcept;
+	static void SetPendingPfCount(uint32_t count) noexcept;
 	// The BDA fallback (M06): a mapped direct-memory page without a buffer gets a BDA table entry into the imported
 	// direct-memory backing (bit 0 set = fallback), so a shader reads and writes the guest's real bytes instead of zeros /
 	// a dropped store; the shader still reports the page (BDA_FAULT), and the fault pass gives it a device-local buffer as
@@ -447,6 +477,7 @@ public:
 	// true: written to guest memory and to the GPU copy at this point of the command stream, the page left GPU-owned;
 	// false: the caller writes it as before (the write faults and synchronizes the page).
 	[[nodiscard]] bool TryCpWriteThrough(uint64_t address, const void* data, uint64_t size);
+	[[nodiscard]] bool TryGuestWriteOverlay(uint64_t vaddr, const void* data, uint64_t size);
 	// KYTY_PERF_DIRECT_RANGES (A1 stage 2), GPU thread. A direct range's guest memory is the
 	// memory of one cache buffer: the host GPU reads and writes the guest's bytes in place, no page of it is tracked.
 	//   - InDirectRange: [vaddr, vaddr + size) overlaps an active direct range;
@@ -457,6 +488,11 @@ public:
 	// thread knows) are not waited for; WaitDirectGpuWrites then returns true when such writes are still pending over
 	// the range, and the caller puts ApplyDirectCpWrites over the guest memory it reads right after.
 	[[nodiscard]] bool InDirectRange(uint64_t vaddr, uint64_t size) const;
+    [[nodiscard]] bool WatchDirectOverlap(uint64_t a,uint64_t n) const {
+        for(const auto& r:m_direct_ranges)
+            if(r.active && r.auto_promoted && a<r.end && (r.start<=a || r.start-a<n))return true;
+        return false;
+    }
 	bool               WaitDirectGpuWrites(uint64_t vaddr, uint64_t size, bool cp_overlay = false);
 	void               ApplyDirectCpWrites(uint64_t vaddr, void* data, uint64_t size) const;
 	void               UnmapDirect(uint64_t vaddr, uint64_t size);
@@ -723,7 +759,7 @@ private:
 	void NoteObtainedWrite(uint64_t vaddr, uint64_t size);
 	// The write memo: NoteObtainedWrite of a range noted at this tick with nothing undone since (the GPU-dirty set,
 	// the write ticks and the granule ticks already hold it): only its notifications.
-	void NoteObtainedWriteRepeat(uint64_t vaddr, uint64_t size, bool same_tick);
+	void NoteObtainedWriteRepeat(uint64_t vaddr, uint64_t size, bool same_tick, bool same_frame = false);
 	// KYTY_TRACE_RING_CENSUS (diagnostic, bufferCacheRingCensus.cpp; execution thread): the writer of a range a draw or
 	// dispatch is about to write; a write request's start, its byte compare (before the page is released) and its record.
 	void RingCensusWrite(uint64_t vaddr, uint64_t size, bool repeat);
@@ -732,11 +768,28 @@ private:
 	void RingCensusEnd(RingCensus::Request& request);
 	// KYTY_PERF_DIRECT_RANGES (see InDirectRange).
 	struct DirectRange {
-		uint64_t start   = 0;
-		uint64_t end     = 0;
-		BufferId id      = {};
-		bool     active  = false;
-		bool     refused = false; // cannot be imported / holds images: the range stays on the tracked path
+		uint64_t start         = 0;
+		uint64_t end           = 0;
+		BufferId id            = {};
+		bool     active        = false;
+		bool     refused       = false; // cannot be imported / holds images: the range stays on the tracked path
+		bool     auto_promoted = false; // KYTY_PERF_DIRECT_AUTO: never grow past max_buf_bytes
+		bool     slot_free     = false; // KYTY_PERF_DIRECT_AUTO v2.1: retired auto slot reusable in-place
+		uint64_t last_use_tick = 0;     // KYTY_PERF_DIRECT_AUTO v2.1: last m_gc_tick with access/write
+		uint64_t refused_tick  = 0;     // KYTY_PERF_DIRECT_AUTO v2.1: m_gc_tick when refused (cooldown)
+		bool     refused_grow  = false; // KYTY_PERF_DIRECT_AUTO v2.2: permanent until UnmapDirect
+		bool     from_oversize = false; // KYTY_PERF_DIRECT_AUTO v2.2: promoted from >2 MiB buffer subrange
+		uint8_t  grow_count    = 0;     // KYTY_PERF_DIRECT_AUTO v2.2: cap Finish() grow churn
+	};
+	struct AutoDirectCandidate {
+		uint64_t start               = 0;
+		uint64_t end                 = 0;
+		uint64_t last_gc_tick        = 0;
+		uint64_t uploaded_bytes      = 0;
+		uint64_t last_gpu_write_tick = 0;
+		uint32_t hot_frames          = 0;
+		uint32_t gpu_write_frames    = 0;
+		bool     from_oversize       = false;
 	};
 	struct DirectGpuWrite {
 		uint64_t start = 0;
@@ -748,11 +801,20 @@ private:
 		int64_t                 noted_us = 0; // KYTY_TRACE_PERF: steady-clock microseconds when the write was recorded
 	};
 	std::vector<DirectRange>    m_direct_ranges;
+	std::array<AutoDirectCandidate, 32> m_auto_direct_candidates {};
+	YoteiDirectMiss::Watch m_direct_watch {};
+	uint32_t                    m_auto_direct_count = 0;
+	uint64_t                    m_auto_direct_bytes = 0;
 	std::vector<DirectGpuWrite> m_direct_gpu_writes;
 	// Per direct range: the span of its listed GPU writes (a superset after removals; rebuilt with them), so a read outside
 	// every span needs no scan of the list (WaitDirectGpuWrites, ~1 M calls per second).
 	std::vector<std::pair<uint64_t, uint64_t>> m_direct_write_spans;
 	bool                                     m_direct_write_unspanned = false; // a listed write in no range: scan
+	uint64_t                                 m_direct_min_start       = UINT64_MAX;
+	uint64_t                                 m_direct_max_end         = 0;
+	std::array<uint64_t, 64>                 m_direct_write_bloom {}; // KYTY_PERF_FAST_READ_CHECKS: 4096-bit 64 KiB filter
+	void                                     MarkDirectWriteBloom(uint64_t start, uint64_t end) noexcept;
+	[[nodiscard]] bool                       DirectWriteBloomMayHit(uint64_t vaddr, uint64_t size) const noexcept;
 	void                                     RebuildDirectWriteSpans();
 	[[nodiscard]] bool                       DirectWritesMayOverlap(uint64_t vaddr, uint64_t size) const;
 	// The pending command-processor writes the last WaitDirectGpuWrites left to the reader.
@@ -773,6 +835,15 @@ private:
 		DirectChange& operator=(const DirectChange&) = delete;
 	};
 	[[nodiscard]] uint32_t DirectMode();
+	[[nodiscard]] bool     DirectAutoEnabled() const noexcept;
+	void                   SyncAutoDirectAccounting() noexcept;
+	void                   ClearAutoDirectSlot(DirectRange& range) noexcept;
+	void                   TouchAutoDirectUseById(BufferId id) noexcept;
+	[[nodiscard]] bool     EvictIdleAutoDirectFor(uint64_t needed_bytes, uint32_t& evictions_this_tick);
+	void                   NoteDirectAutoUpload(const Buffer& buffer, std::span<const vk::BufferCopy> copies);
+	void                   NoteDirectAutoGpuWrite(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool     ShouldRejectAutoDirectPreSync(uint64_t start, uint64_t end);
+	void                   RunDirectAutoPromotion();
 	// The active direct buffer holding [vaddr, vaddr + size) (activating or growing its range), else a null id.
 	[[nodiscard]] BufferId DirectBufferFor(uint64_t vaddr, uint64_t size);
 	void                   ActivateDirect(DirectRange& range);
@@ -835,13 +906,19 @@ private:
 	void MapTimeInstall();                            // GPU thread (ApplyFallbackMaps)
 	void MapTimeRequestGranule(size_t granule, uint64_t vaddr); // GPU thread: a download or a read as 0 wants it
 	void MapTimeSize(uint64_t total);                           // under m_maptime.mutex: the tables' first sizing
+	void MapTimePrepareLocked(uint64_t total);
 	void MapTimeUpfrontEnqueueLocked(uint64_t total);           // under m_maptime.mutex: queue upfront spans
 	void MapTimeWorker();
+	static constexpr size_t MapTimeAheadItem = size_t {1} << 60u;
+	void AcTryAhead();
+	uint64_t m_ac_page=0, m_ac_offset=0, m_ac_tick=0;
+	bool m_ac_wait=false;
+	bool m_ab_scanned = false; // только поток GPU
 	struct MapTimeState {
 		std::mutex                                           mutex;
 		std::condition_variable                              wake;
 		std::vector<uint64_t>                                granule_vaddr; // where a page of the granule was mapped last
-		std::vector<uint8_t>                                 requested; // per piece: 1 asked or imported, 2 refused
+		std::vector<uint8_t>                                 requested; // per piece: 1 asked or imported, 2 refused, 3 partial
 		std::vector<uint8_t>                                 granule_requested; // single granules (outside the pool)
 		std::deque<size_t>                                   queue;
 		std::vector<vk::DeviceMemory>                        memories; // the imported pieces (freed at the end)
@@ -857,6 +934,8 @@ private:
 	bool                                              m_fallback_sized = false;
 	std::mutex                                        m_fallback_pending_mutex;
 	std::vector<std::pair<uint64_t, uint64_t>>        m_fallback_pending;
+	std::atomic<bool>                                 m_fallback_pending_any {false};
+	std::atomic<bool>                                 m_maptime_ready_any {false};
 	std::unordered_set<uint64_t>                      m_fallback_pages; // 16 KiB guest pages with a fallback entry
 	std::unordered_map<uint64_t, uint32_t>            m_fallback_replaced; // page -> frame a buffer replaced its entry
 	uint32_t m_fallback_replaced_pruned = ~0u; // present count of the last pruning of m_fallback_replaced
@@ -945,7 +1024,7 @@ private:
 	std::vector<ReleasingBytes> m_releasing;
 	uint64_t                    m_alloc_retired = 0, m_alloc_retired_bytes = 0;
 	uint64_t                    m_make_room_dry_tick = ~uint64_t {0};
-	void                        MakeRoomForBuffer(uint64_t vaddr, uint64_t size);
+	bool                        MakeRoomForBuffer(uint64_t vaddr, uint64_t size);
 	void                        NoteRetiredBytes(uint64_t bytes);
 	[[nodiscard]] uint64_t      RecentlyRetiredBytes();
 	std::vector<HotRead>       m_hot_reads;
@@ -957,12 +1036,106 @@ private:
 	void                   NoteWriteTick(uint64_t start, uint64_t end, uint64_t tick);
 	void                   NoteWriteFrame(uint64_t start, uint64_t end); // data ring only: the recorded work's game frame
 	[[nodiscard]] uint64_t QueryWriteTick(uint64_t start, uint64_t end) const; // 0: part of it unknown
+	[[nodiscard]] uint64_t QueryWriteFrame(uint64_t start, uint64_t end) const;
 	struct WriteTick {
 		uint64_t end;
 		uint64_t tick;
 	};
+	struct TickInterval {
+		uint64_t start;
+		uint64_t end;
+		uint64_t tick;
+	};
+	struct FlatIntervalMap {
+		std::vector<TickInterval> intervals;
+		size_t                    last_idx = ~size_t {0};
+
+		FlatIntervalMap() { intervals.reserve(256); }
+
+		void InsertJoined(uint64_t start, uint64_t end, uint64_t tick) {
+			if (start >= end) return;
+			if (last_idx < intervals.size()) {
+				const auto& h = intervals[last_idx];
+				if (h.start <= start && h.end >= end && h.tick == tick) return;
+			}
+			auto it = std::lower_bound(intervals.begin(), intervals.end(), start,
+			                           [](const TickInterval& iv, uint64_t s) { return iv.end <= s; });
+			if (it != intervals.end() && it->start <= start && it->end >= end && it->tick == tick) {
+				last_idx = static_cast<size_t>(it - intervals.begin());
+				return;
+			}
+			if (it != intervals.end() && it->start < start) {
+				if (it->end > end) {
+					const uint64_t old_end  = it->end;
+					const uint64_t old_tick = it->tick;
+					it->end                 = start;
+					const size_t idx        = static_cast<size_t>(it - intervals.begin());
+					const TickInterval pair[2] {{start, end, tick}, {end, old_end, old_tick}};
+					intervals.insert(intervals.begin() + static_cast<ptrdiff_t>(idx + 1u), std::begin(pair), std::end(pair));
+					last_idx = idx + 1u;
+					return;
+				}
+				it->end = start;
+				++it;
+			}
+			auto del_first = it;
+			auto del_last  = it;
+			while (del_last != intervals.end() && del_last->start < end) {
+				if (del_last->end > end) {
+					del_last->start = end;
+					break;
+				}
+				++del_last;
+			}
+			const bool merge_left  = del_first != intervals.begin() && std::prev(del_first)->end == start &&
+			                         std::prev(del_first)->tick == tick;
+			const bool merge_right = del_last != intervals.end() && del_last->start == end && del_last->tick == tick;
+			if (merge_left && merge_right) {
+				auto left = std::prev(del_first);
+				left->end = del_last->end;
+				const size_t idx = static_cast<size_t>(left - intervals.begin());
+				intervals.erase(del_first, std::next(del_last));
+				last_idx = idx;
+			} else if (merge_left) {
+				auto left = std::prev(del_first);
+				left->end = end;
+				const size_t idx = static_cast<size_t>(left - intervals.begin());
+				if (del_first != del_last) intervals.erase(del_first, del_last);
+				last_idx = idx;
+			} else if (merge_right) {
+				del_last->start = start;
+				const size_t idx = static_cast<size_t>(del_first - intervals.begin());
+				if (del_first != del_last) intervals.erase(del_first, del_last);
+				last_idx = idx;
+			} else if (del_first != del_last) {
+				*del_first = TickInterval {start, end, tick};
+				const size_t idx = static_cast<size_t>(del_first - intervals.begin());
+				if (std::next(del_first) != del_last) intervals.erase(std::next(del_first), del_last);
+				last_idx = idx;
+			} else {
+				auto pos = intervals.insert(del_first, TickInterval {start, end, tick});
+				last_idx = static_cast<size_t>(pos - intervals.begin());
+			}
+		}
+
+		[[nodiscard]] uint64_t Query(uint64_t start, uint64_t end) const {
+			if (start >= end) return 0;
+			auto     it      = std::lower_bound(intervals.begin(), intervals.end(), start,
+			                                    [](const TickInterval& iv, uint64_t s) { return iv.end <= s; });
+			uint64_t covered = start;
+			uint64_t newest  = 0;
+			for (; it != intervals.end() && it->start < end && covered < end; ++it) {
+				if (it->start > covered) return 0;
+				if (it->tick > newest) newest = it->tick;
+				if (it->end > covered) covered = it->end;
+			}
+			return covered >= end ? newest : 0;
+		}
+	};
 	std::map<uint64_t, WriteTick> m_write_ticks;
 	std::map<uint64_t, WriteTick> m_write_frames; // data ring: game frame + 1 of the newest GPU write of each byte range
+	FlatIntervalMap               m_write_ticks_flat;
+	FlatIntervalMap               m_write_frames_flat;
 	static void InsertTickRange(std::map<uint64_t, WriteTick>& ticks, uint64_t start, uint64_t end, uint64_t tick);
 	// The same answers with fewer entries (an insert already held is skipped, equal-tick neighbours are joined).
 	static void InsertTickRangeJoined(std::map<uint64_t, WriteTick>& ticks, uint64_t start, uint64_t end, uint64_t tick);
@@ -1002,6 +1175,9 @@ private:
 	[[nodiscard]] static uint64_t BarMaxBytes() noexcept;
 	// Writable ranges obtained since the last recorded draw/dispatch (write tick not final yet).
 	std::vector<std::pair<uint64_t, uint64_t>> m_bar_pending_writes;
+	uint64_t                                   m_bar_pending_tick = 0;
+	uint64_t                                   m_append_min_base  = UINT64_MAX;
+	uint64_t                                   m_append_max_end   = 0;
 	static constexpr uint64_t WriteTickKey(uint64_t address) noexcept { return address >> 16u; }
 	// The granule write ticks in two levels - 2^16 blocks
 	// of 4096 granules (256 MiB of guest addresses each, 32 KiB), a block allocated at its first write, consecutive
@@ -1076,6 +1252,9 @@ struct PlanBuffer {
 	// P1.2: the resolve record's source (its buffer id and the epochs BufferSourceHolds checks)
 	BufferId    source_id {};
 	uint64_t    source_epoch = 0, ranges_generation = 0;
+	uint64_t    source_region = 0;
+	uint32_t    source_regions = 0;
+	uint32_t    source_buf_epochs[2] {};
 };
 
 } // namespace Libs::Graphics

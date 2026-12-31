@@ -30,8 +30,10 @@ struct ImageTestAccess;
 using ImageId = Common::SlotId;
 
 struct CachedImageView {
-	ImageViewInfo info;
-	vk::ImageView view = nullptr;
+	ImageViewInfo                        info;
+	vk::ImageView                        view = nullptr;
+	GraphicContext::RecycledImageViewKey recycle_key {};
+	bool                                 has_recycle_key = false;
 };
 
 struct ImageUsage {
@@ -71,7 +73,8 @@ struct ImageBinding {
 
 class Image final {
 public:
-	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info);
+	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info,
+	      const ImageUploadGrowth* growth = nullptr);
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 

@@ -377,6 +377,63 @@ uint32_t ImageInfo::DataAlignment() const {
 	return tile_mode == Prospero::TileMode::kLinear ? 256u : tiling.block.block_size;
 }
 
+
+// В отличие от ViewLayersAlone, здесь остаются все уровни слоя 0, включая общий хвост.
+// Адрес базы не меняется. Перенос другого слоя потребовал бы отдельно доказать swizzle.
+bool ImageInfo::ViewFirstMipChain() {
+	if (sampled_slice || type != Prospero::ImageType::kColor2D || extent.depth != 1 || samples != 1 ||
+	    !IsTiled() || IsDepth() || IsBlock() || HasStencil() || HasMetadata() ||
+	    metadata.compression != VideoOutCompression::Uncompressed || !data.Valid() ||
+	    resources.layers < 2 || resources.levels == 0 || resources.levels > mip_layout.size() ||
+	    data.size % resources.layers || tiled_slice_stride != data.size / resources.layers) return false;
+	// При одном уровне проверяем, что он занимает весь массив с нулевого смещения.
+	if (resources.levels == 1 && (mip_layout[0].offset != 0 || mip_layout[0].size != data.size)) return false;
+
+	ImageInfo sub = *this;
+	sub.resources.layers = 1;
+	sub.data.size = 0;
+	sub.UpdateSize();
+	if (!sub.data.size || sub.data.size != tiled_slice_stride || sub.tiled_slice_stride != tiled_slice_stride ||
+	    sub.first_tail_level != first_tail_level || sub.pitch != pitch || sub.bytes_per_block != bytes_per_block ||
+	    sub.DataAlignment() == 0 || data.address % sub.DataAlignment()) return false;
+	for (uint32_t level = 0; level < resources.levels; ++level) {
+		auto expected = mip_layout[level];
+		if (!expected.size || expected.size % resources.layers) return false;
+		expected.size /= resources.layers;
+		// Временный линейный буфер упакован по уровням, его смещения должны пересчитаться.
+		expected.linear_offset = sub.mip_layout[level].linear_offset;
+		if (expected != sub.mip_layout[level] || expected.offset >= sub.data.size ||
+		    expected.size > sub.data.size - expected.offset) return false;
+	}
+	sub.sampled_slice = true;
+	*this = std::move(sub);
+	return true;
+}
+
+// Допускаем повтор того же чтения или прежнюю одноуровневую раскладку по той же базе.
+// Остальные пересечения оставляем штатному поиску с полным описанием.
+bool ImageInfo::AcceptsSlicePeer(const ImageInfo& peer) const {
+	if (!sampled_slice || peer.data.address != data.address || peer.type != type ||
+	    peer.extent.width != extent.width || peer.extent.height != extent.height || peer.extent.depth != 1 ||
+	    peer.guest_format != guest_format || !IsCompatible(peer) || peer.tile_mode != tile_mode ||
+	    peer.pitch != pitch || peer.HasMetadata() || peer.HasStencil() ||
+	    peer.metadata.compression != VideoOutCompression::Uncompressed) return false;
+	if (peer.sampled_slice)
+		return peer.resources == resources && peer.data.size == data.size && peer.mip_layout == mip_layout;
+	if (resources.levels == 1) {
+		// Сверяем всю раскладку нулевого слоя. Исходный владелец остаётся прежним.
+		if (peer.resources.levels != 1 || !peer.resources.layers || peer.data.size % peer.resources.layers ||
+		    peer.mip_layout[0].size != peer.data.size || peer.tiled_slice_stride != data.size) return false;
+		auto first = peer.mip_layout[0];
+		first.size /= peer.resources.layers;
+		return first == mip_layout[0];
+	}
+	return peer.resources.levels == 1 && peer.mip_layout[0].offset == 0 &&
+	       peer.tiled_slice_stride == mip_layout[0].size && peer.data.size >= data.size &&
+	       peer.resources.layers && peer.data.size % peer.resources.layers == 0 &&
+	       peer.data.size / peer.resources.layers == peer.tiled_slice_stride;
+}
+
 // descriptors.cpp (DescribeTexture): an array view that starts past layer 0 (Ghost of Yotei's grass samples layer 257 of
 // a 258-layer 2048x2048 array: 8 MiB of 2 GiB) gets an image of its layers alone.
 bool ImageInfo::ViewLayersAlone(uint32_t base_layer, uint32_t layer_count) {

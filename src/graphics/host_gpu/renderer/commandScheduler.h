@@ -21,13 +21,16 @@ namespace Libs::Graphics {
 
 class CommandScheduler {
 public:
-	CommandScheduler(RenderContext& context, GraphicContext& graphics);
+	CommandScheduler(RenderContext& context, GraphicContext& graphics, bool use_present_queue = false);
 	~CommandScheduler();
 	KYTY_CLASS_NO_COPY(CommandScheduler);
 
 	// D4b step 1 (BufferCache::AppendCloseWindows): called at the start of every Submit, on the submitting thread,
 	// while the command buffer can still take commands.
 	void SetPreSubmitHook(std::function<void()> hook) { m_pre_submit_hook = std::move(hook); }
+	void AddPreSubmitHook(std::function<void()> hook) { m_extra_pre_submit_hooks.push_back(std::move(hook)); }
+	// Variant D: hard-sync flush hook (skipped on periodic 128-command batch submits).
+	void SetPfHardFlushHook(std::function<void()> hook) { m_pf_hard_flush_hook = std::move(hook); }
 
 	void           Begin(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders);
 	void           BeginRendering(const RenderState& state);
@@ -77,8 +80,10 @@ public:
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
 
 private:
-	std::function<void()> m_pre_submit_hook;
-	bool                  m_in_pre_submit_hook = false;
+	std::function<void()>              m_pre_submit_hook;
+	std::vector<std::function<void()>> m_extra_pre_submit_hooks;
+	std::function<void()>              m_pf_hard_flush_hook;
+	bool                               m_in_pre_submit_hook = false;
 	uint32_t m_commands_since_submit = 0;
 
 	// Why the next Submit happens (FlushFor), for the PERF submit line and the batching's idle arming.
@@ -144,17 +149,21 @@ private:
 	void BeginNext();
 	void PriorityOperationsThread(std::stop_token stop);
 	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
+	void PopPendingOperationsImpl(bool force_lock);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
 
 	MasterSemaphore              m_master;
 	RenderContext&               m_context;
 	GraphicContext&              m_graphics;
+	bool                         m_use_present_queue = false;
 	CommandPool                  m_command_pool;
 	CommandBuffer                m_command;
 	DynamicState                 m_dynamic_state;
 	std::queue<PendingOperation> m_pending_operations;
 	std::queue<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;
+	std::atomic<uint32_t>        m_pending_count {0};
+	std::atomic<uint64_t>        m_pending_head_tick {UINT64_MAX};
 	std::condition_variable      m_operation_available;
 	std::jthread                 m_priority_thread;
 	bool                         m_priority_active      = false;

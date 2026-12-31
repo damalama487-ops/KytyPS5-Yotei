@@ -1,3 +1,5 @@
+#include <cstring>
+#include "common/barProbe.h"
 #include "graphics/host_gpu/renderer/memoryAudit.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/gpuCheckpoints.h"
@@ -8,6 +10,7 @@
 #include "common/liveAb.h"
 #include "common/onceValue.h"
 #include "common/profiler.h"
+#include "common/vramAnomalyLog.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/perfCounters.h"
@@ -29,6 +32,15 @@ namespace {
 
 constexpr size_t WATCHES_INITIAL_RESERVE = 0x4000;
 constexpr size_t WATCHES_RESERVE_CHUNK   = 0x1000;
+
+// Opt-in experiment: off by default (=0) because over-budget DEVICE_LOCAL allocations can evict unknown driver pages.
+bool VramDeviceLocalStrictEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_VRAM_DEVICE_LOCAL_STRICT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
 
 [[nodiscard]] VmaAllocationCreateFlags AllocationFlags(MemoryUsage usage) {
 	switch (usage) {
@@ -109,52 +121,127 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	// that fight 6.6 -> 13.2 fps, the 2.002 gate 14.3 -> 15.0 fps, same image.
 	constexpr uint64_t BigBufferBytes = 256ull << 20u;
 	if (usage == MemoryUsage::DeviceLocal && cpu_address != 0 && size < BigBufferBytes) {
-		// Device-local and host-visible (resizable BAR), persistently mapped; falls back to plain
-		// device-local memory when none is left.
-		auto bar           = allocation_info;
-		bar.flags         |= VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
-		bar.requiredFlags  = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-		result             = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator,
-		                                                             static_cast<const VkBufferCreateInfo*>(buffer_info), &bar,
-		                                                             &native_buffer, &m_allocation, &allocation_result));
+		if (graphics.bar_buffer_pool != nullptr && bda_flag == 0 && size <= small_bda_suballoc) {
+			BarProbe::Scope bar_request;
+			VmaAllocationCreateInfo bar_pool_alloc {};
+			bar_pool_alloc.flags    = allocation_info.flags | VMA_ALLOCATION_CREATE_MAPPED_BIT |
+			                          VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+			bar_pool_alloc.pool     = graphics.bar_buffer_pool;
+			bar_pool_alloc.priority = graphics.memory_priority_ext_enabled ? 1.0f : 0.0f;
+			result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator,
+			                                                 static_cast<const VkBufferCreateInfo*>(buffer_info),
+			                                                 &bar_pool_alloc, &native_buffer, &m_allocation, &allocation_result));
+		}
+		if (result != vk::Result::eSuccess) {
+			// Device-local and host-visible (resizable BAR), persistently mapped; falls back to plain
+			// device-local memory when none is left.
+			auto bar           = allocation_info;
+			bar.flags         |= VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+			bar.requiredFlags  = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+			result             = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator,
+			                                                             static_cast<const VkBufferCreateInfo*>(buffer_info), &bar,
+			                                                             &native_buffer, &m_allocation, &allocation_result));
+		}
 		static std::atomic_uint fallbacks {0};
 		if (result != vk::Result::eSuccess && fallbacks.fetch_add(1) < 8u) {
 			std::fprintf(stderr, "DIAG_BAR_READS allocation of 0x%llx bytes fell back to device-local (%d)\n",
 			             static_cast<unsigned long long>(size), static_cast<int>(result));
 		}
 	}
-	if (result != vk::Result::eSuccess) {
-		result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
-		                                                 &allocation_info, &native_buffer, &m_allocation, &allocation_result));
+	if (graphics.memory_priority_ext_enabled && usage == MemoryUsage::DeviceLocal) {
+		allocation_info.priority = 1.0f;
 	}
-	if (result != vk::Result::eSuccess && host_stream) {
-		// No host memory left within the budget: the old placement of the stream buffers.
-		std::fprintf(stderr, "DIAG_STREAM_HOST allocation of 0x%llx bytes fell back to device memory (%d)\n",
-		             static_cast<unsigned long long>(size), static_cast<int>(result));
-		allocation_info.usage = AllocationUsage(usage);
+	if (result != vk::Result::eSuccess && usage == MemoryUsage::DeviceLocal && bda_flag == 0 &&
+	    graphics.device_buffer_pool != nullptr) {
+		VmaAllocationCreateInfo pool_alloc {};
+		pool_alloc.flags    = allocation_info.flags;
+		pool_alloc.pool     = graphics.device_buffer_pool;
+		pool_alloc.priority = allocation_info.priority;
 		result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
-		                                                 &allocation_info, &native_buffer, &m_allocation, &allocation_result));
+		                                                 &pool_alloc, &native_buffer, &m_allocation, &allocation_result));
 	}
-	// KYTY_VRAM_BUDGET / KYTY_VRAM_GC_FIX: past the driver's budget a buffer the caches need (or the temporary buffer
-	// an eviction downloads into) is allocated anyway (the driver pages it) instead of ending the session; the
-	// collectors bring the usage back down.
-	if (result != vk::Result::eSuccess && (VramBudgetEnabled() || VramGcFixEnabled())) {
-		auto over = allocation_info;
-		over.flags &= ~static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
-		result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
-		                                                 &over, &native_buffer, &m_allocation, &allocation_result));
-		static std::atomic_uint logged {0};
-		if (logged.fetch_add(1) < 8u) {
-			std::fprintf(stderr, "VRAM_BUDGET allocation of 0x%llx bytes made past the driver budget (%d)\n",
+	if (result != vk::Result::eSuccess && usage == MemoryUsage::DeviceLocal && VramDeviceLocalStrictEnabled()) {
+		// Opt-in (=1): keep DeviceLocal buffers in VRAM instead of letting AUTO_PREFER_DEVICE + WITHIN_BUDGET
+		// silently allocate in host RAM. If over-budget DEVICE_LOCAL fails, falls back to host RAM (logged by Patch 1).
+		auto dev_strict = allocation_info;
+		dev_strict.requiredFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator,
+		                                                 static_cast<const VkBufferCreateInfo*>(buffer_info),
+		                                                 &dev_strict, &native_buffer, &m_allocation,
+		                                                 &allocation_result));
+		if (result != vk::Result::eSuccess && (VramBudgetEnabled() || VramGcFixEnabled())) {
+			auto dev_over = dev_strict;
+			dev_over.flags &= ~static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
+			result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator,
+			                                                 static_cast<const VkBufferCreateInfo*>(buffer_info),
+			                                                 &dev_over, &native_buffer, &m_allocation,
+			                                                 &allocation_result));
+			if (result == vk::Result::eSuccess) {
+				static std::atomic_uint logged {0};
+				if (logged.fetch_add(1) < 16u) {
+					std::fprintf(stderr,
+					             "VRAM_BUDGET device-local allocation of 0x%llx bytes made past the driver budget\n",
+					             static_cast<unsigned long long>(size));
+				}
+			}
+		}
+		if (result != vk::Result::eSuccess) {
+			auto host_fallback = allocation_info;
+			host_fallback.flags &= ~static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
+			result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator,
+			                                                 static_cast<const VkBufferCreateInfo*>(buffer_info),
+			                                                 &host_fallback, &native_buffer, &m_allocation,
+			                                                 &allocation_result));
+		}
+	} else {
+		if (result != vk::Result::eSuccess) {
+			result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator,
+			                                                 static_cast<const VkBufferCreateInfo*>(buffer_info),
+			                                                 &allocation_info, &native_buffer, &m_allocation,
+			                                                 &allocation_result));
+		}
+		if (result != vk::Result::eSuccess && host_stream) {
+			// No host memory left within the budget: the old placement of the stream buffers.
+			std::fprintf(stderr, "DIAG_STREAM_HOST allocation of 0x%llx bytes fell back to device memory (%d)\n",
 			             static_cast<unsigned long long>(size), static_cast<int>(result));
+			allocation_info.usage = AllocationUsage(usage);
+			result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator,
+			                                                 static_cast<const VkBufferCreateInfo*>(buffer_info),
+			                                                 &allocation_info, &native_buffer, &m_allocation,
+			                                                 &allocation_result));
+		}
+		// KYTY_VRAM_BUDGET / KYTY_VRAM_GC_FIX: past the driver's budget a buffer the caches need (or the temporary buffer
+		// an eviction downloads into) is allocated anyway (the driver pages it) instead of ending the session; the
+		// collectors bring the usage back down.
+		if (result != vk::Result::eSuccess && (VramBudgetEnabled() || VramGcFixEnabled())) {
+			auto over = allocation_info;
+			over.flags &= ~static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
+			result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator,
+			                                                 static_cast<const VkBufferCreateInfo*>(buffer_info),
+			                                                 &over, &native_buffer, &m_allocation,
+			                                                 &allocation_result));
+			static std::atomic_uint logged {0};
+			if (logged.fetch_add(1) < 8u) {
+				std::fprintf(stderr, "VRAM_BUDGET allocation of 0x%llx bytes made past the driver budget (%d)\n",
+				             static_cast<unsigned long long>(size), static_cast<int>(result));
+			}
 		}
 	}
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
+		if (Common::VramAnomaly::Enabled() &&
+		    (result == vk::Result::eErrorOutOfDeviceMemory || result == vk::Result::eErrorDeviceLost)) [[unlikely]] {
+			Common::VramAnomaly::RecordAllocOrDeviceError(
+			    result == vk::Result::eErrorDeviceLost ? "VK_DEVICE_LOST" : "VMA_ALLOC_FAIL",
+			    "streamBuffer.cpp vmaCreateBuffer failed", static_cast<int>(result), size);
+		}
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
 	m_buffer = native_buffer;
+    if (Common::VramAnomaly::InAllocation())
+        Common::VramAnomaly::Trace("vma_buffer",allocation_result.size,allocation_result.memoryType,
+                                    cpu_address,static_cast<uint32_t>(usage));
 	MemoryAudit::RememberBuffer(graphics, m_buffer, cpu_address, size, allocation_result.size,
 	                            allocation_result.memoryType, static_cast<uint32_t>(usage));
 	if (with_bda) {
@@ -166,6 +253,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 
 	VkMemoryPropertyFlags properties = 0;
 	vmaGetAllocationMemoryProperties(graphics.allocator, m_allocation, &properties);
+	if (usage == MemoryUsage::DeviceLocal && (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
+		Common::VramAnomaly::RegisterHostSpill(
+		    reinterpret_cast<uint64_t>(static_cast<VkBuffer>(m_buffer)), cpu_address, size,
+		    allocation_result.memoryType, DebugPresentCount().load(std::memory_order_relaxed));
+	}
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 	if (allocation_result.pMappedData != nullptr) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
@@ -176,6 +268,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 // ---- KYTY_PERF_DIRECT_RANGES (A1 stage 2) ---------------------------------------------
 namespace {
 
+template<class Query>
+uint32_t AcHostBits(uint64_t address, uint64_t size, bool available, Query query) {
+	if (!size || (address&0xfffu) || (size&0xfffu) || !available) return 0;
+	return query(address);
+}
 uint32_t HostPointerTypeBits(GraphicContext& graphics, uint64_t cpu_address) {
 	vk::MemoryHostPointerPropertiesEXT properties {};
 	const auto result = graphics.device.getMemoryHostPointerPropertiesEXT(
@@ -185,14 +282,17 @@ uint32_t HostPointerTypeBits(GraphicContext& graphics, uint64_t cpu_address) {
 } // namespace
 
 bool Buffer::CanImportGuestMemory(GraphicContext& graphics, uint64_t cpu_address, uint64_t size) {
-	// The host pointer and the size must be multiples of minImportedHostPointerAlignment (4 KiB on the test GPU).
-	if (size == 0 || (cpu_address & 0xfffu) != 0 || (size & 0xfffu) != 0) return false;
-	if (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetMemoryHostPointerPropertiesEXT == nullptr) return false;
-	return HostPointerTypeBits(graphics, cpu_address) != 0;
+	return AcHostBits(cpu_address,size,VULKAN_HPP_DEFAULT_DISPATCHER.vkGetMemoryHostPointerPropertiesEXT!=nullptr,
+	                  [&](uint64_t addr){return HostPointerTypeBits(graphics,addr);})!=0;
 }
 
 vk::DeviceMemory Buffer::ImportGuestMemory(GraphicContext& graphics, uint64_t cpu_address, uint64_t size) {
-	if (!CanImportGuestMemory(graphics, cpu_address, size)) return nullptr;
+	// Локальная маска живёт только в рамках текущего вызова. Смена устройства,
+	// адреса или повторное отображение памяти не наследуют старый результат.
+	const bool once=BarProbe::AcMode()!=0;
+	const uint32_t bits=AcHostBits(cpu_address,size,VULKAN_HPP_DEFAULT_DISPATCHER.vkGetMemoryHostPointerPropertiesEXT!=nullptr,
+	                               [&](uint64_t addr){return HostPointerTypeBits(graphics,addr);});
+	if (!bits) return nullptr;
 	// The memory type: one a buffer with the import's usage accepts (as the GuestDirectTag constructor picks it).
 	vk::ExternalMemoryBufferCreateInfo external {};
 	external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
@@ -205,7 +305,7 @@ vk::DeviceMemory Buffer::ImportGuestMemory(GraphicContext& graphics, uint64_t cp
 	vk::MemoryRequirements requirements {};
 	graphics.device.getBufferMemoryRequirements(probe, &requirements);
 	graphics.device.destroyBuffer(probe, nullptr);
-	const uint32_t types = HostPointerTypeBits(graphics, cpu_address) & requirements.memoryTypeBits;
+	const uint32_t types = (once ? bits : HostPointerTypeBits(graphics, cpu_address)) & requirements.memoryTypeBits;
 	if (types == 0) return nullptr;
 	vk::ImportMemoryHostPointerInfoEXT import {};
 	import.handleType   = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
@@ -218,7 +318,8 @@ vk::DeviceMemory Buffer::ImportGuestMemory(GraphicContext& graphics, uint64_t cp
 	allocate.allocationSize  = size;
 	allocate.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(types));
 	vk::DeviceMemory memory  = nullptr;
-	if (graphics.device.allocateMemory(&allocate, nullptr, &memory) != vk::Result::eSuccess) return nullptr;
+	const auto imported = graphics.device.allocateMemory(&allocate, nullptr, &memory);
+	if (imported != vk::Result::eSuccess) return nullptr;
 	MemoryAudit::RememberImport(memory, allocate.memoryTypeIndex);
 	return memory;
 }
@@ -294,6 +395,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, GuestDirec
 }
 
 Buffer::~Buffer() {
+	if (m_buffer != nullptr && Common::VramAnomaly::HasHostSpills()) {
+		Common::VramAnomaly::NoteHostSpillDelete(
+		    reinterpret_cast<uint64_t>(static_cast<VkBuffer>(m_buffer)),
+		    DebugPresentCount().load(std::memory_order_relaxed));
+	}
 	MemoryAudit::ForgetBuffer(m_buffer);
 	if (m_direct_memory != nullptr) {
 		CommandRecorder::DrainBeforeDestroy(); // (as below)

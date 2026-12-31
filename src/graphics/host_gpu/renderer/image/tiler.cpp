@@ -401,6 +401,14 @@ void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> r
 	Record(linear.buffer, 0, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling, false);
 }
 
+uint64_t TileManager::DetileGrowth(const ImageInfo& info) const {
+	// Источник загрузки из BufferCache не совпадает с m_scratch[0].
+	if (!info.IsTiled() && info.GetColorTransform() == ColorTransform::None) return 0;
+	const uint64_t bytes = Common::AlignUp(info.IsTiled() ? info.LinearSize() : info.data.size, 4);
+	// Старый буфер освобождается отложенно, новый нужен целиком.
+	return m_scratch[0] && m_scratch[0]->Size() >= bytes ? 0 : bytes;
+}
+
 TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer input) {
 	EXIT_IF(size == 0);
 	size = Common::AlignUp(size, 4);
