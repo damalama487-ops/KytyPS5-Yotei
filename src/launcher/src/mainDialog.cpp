@@ -831,10 +831,15 @@ static void WriteDefaultMods(const QString& title_id, const QString& game_versio
 			seeded_defaults.append(default_key(mod));
 		}
 		if (mods.isEmpty()) return;
+		QJsonObject ui_state;
+		if (seeded_defaults.contains(QStringLiteral("scaling_direct1440v2"))) {
+			ui_state.insert(QStringLiteral("scaling_direct1440v2_wanted"), true);
+		}
 		(void)Cheats::SaveDocument(path,
 		                           QJsonDocument(QJsonObject {{QStringLiteral("id"), title_id.trimmed().toUpper()},
 		                                                      {QStringLiteral("version"), game_version},
 		                                                      {QStringLiteral("process"), QStringLiteral("eboot.bin")},
+		                                                      {QStringLiteral("ui_state"), ui_state},
 		                                                      {QStringLiteral("seeded_defaults"), seeded_defaults},
 		                                                      {QStringLiteral("mods"), mods}}),
 		                           QByteArray());
@@ -903,7 +908,9 @@ static void WriteDefaultMods(const QString& title_id, const QString& game_versio
 				seeded_keys.insert(key);
 				changed = true;
 			}
-		} else if (cat_mod.value(QStringLiteral("default")).toBool(false) && !seeded_keys.contains(key)) {
+		} else if (cat_mod.value(QStringLiteral("default")).toBool(false) && !seeded_keys.contains(key) &&
+		           !cat_mod.value(QStringLiteral("new_profile_only")).toBool(false)) {
+			// Existing plans may omit an option the player disabled, or select a different limit.
 			migrated_mods.append(MakeCatalogPlanEntry(cat_mod, true));
 			seeded_defaults.append(key);
 			seeded_keys.insert(key);
@@ -3597,16 +3604,54 @@ int MainDialog::VerifyExperimentalDryRun(const QString& report_path, const QStri
 	                clean_env.value(QStringLiteral("KYTY_PERF_GFX_LEAD_LIMIT")),
 	                clean_env.value(QStringLiteral("KYTY_PERF_PLAN_MARGIN")),
 	                clean_env.contains(QStringLiteral("KYTY_PERF_GFX_LEAD_SOFT_LIMIT")) ? QStringLiteral("1") : QStringLiteral("0")));
-	record(QStringLiteral("clean_new_defaults_off"),
-	       widget.ControlValueForTest(QStringLiteral("cut_economy")) == QLatin1String("false") &&
+	record(QStringLiteral("clean_release_defaults"),
+	       widget.ControlValueForTest(QStringLiteral("cut_economy")) == QLatin1String("true") &&
+	           widget.ControlValueForTest(QStringLiteral("terrain_closeup_keep_gameplay")) == QLatin1String("true") &&
+	           widget.ControlValueForTest(QStringLiteral("scaling_direct1440v2")) == QLatin1String("true") &&
+	           widget.ControlValueForTest(QStringLiteral("skip_2_cutscene_surface_emitters")) == QLatin1String("true") &&
+	           widget.ControlValueForTest(QStringLiteral("cloth_simulation")) == QLatin1String("npc") &&
+	           widget.ControlValueForTest(QStringLiteral("cloth_cut_lite")) == QLatin1String("true") &&
+	           clean_env.value(QStringLiteral("KYTY_CLOTH_CUT_LITE")) == QLatin1String("1") &&
+	           clean_env.value(QStringLiteral("KYTY_PARTICLE_LIMIT_DIV")) == QLatin1String("8") &&
+	           clean_env.value(QStringLiteral("KYTY_DIAG_SKIP_CS_HASHES")).split(QLatin1Char(',')).size() == 9 &&
 	           widget.ControlValueForTest(QStringLiteral("shadow_watch")) == QLatin1String("false") &&
 	           widget.ControlValueForTest(QStringLiteral("cloth_disable_all_collisions")) == QLatin1String("false") &&
 	           widget.ControlValueForTest(QStringLiteral("particle_density")) == QLatin1String("stock") &&
-	           widget.ControlValueForTest(QStringLiteral("particle_limit")) == QLatin1String("stock") &&
+	           widget.ControlValueForTest(QStringLiteral("particle_limit")) == QLatin1String("8") &&
 	           clean_env.value(QStringLiteral("KYTY_BDA_AC")) == QLatin1String("4") &&
 	           clean_env.value(QStringLiteral("KYTY_BAR_MIN_BLOCKS")) == QLatin1String("6") &&
 	           clean_env.value(QStringLiteral("KYTY_PF28_VILLAGE")) == QLatin1String("1") &&
 	           clean_env.value(QStringLiteral("KYTY_DIAG_VRAM_ANOMALY")) == QLatin1String("1"));
+
+	auto plan_has_direct = [&]() {
+		QFile plan(clean_plan);
+		if (!plan.open(QIODevice::ReadOnly)) return -1;
+		int count = 0;
+		for (const auto& entry: QJsonDocument::fromJson(plan.readAll()).object().value(QStringLiteral("mods")).toArray()) {
+			if (entry.toObject().value(QStringLiteral("key")).toString() == QLatin1String("scaling_direct1440v2")) ++count;
+		}
+		return count;
+	};
+	const bool active1440 = plan_has_direct() == 1;
+	BuildGameEnvironmentCore(yotei_item->GetInfo(), QSize(3840, 2160), base_env);
+	widget.Refresh(yotei_item.get(), QSize(3840, 2160));
+	const bool paused4k = plan_has_direct() == 0;
+	BuildGameEnvironmentCore(yotei_item->GetInfo(), QSize(2560, 1440), base_env);
+	widget.Refresh(yotei_item.get(), QSize(2560, 1440));
+	record(QStringLiteral("direct_output_resume"), active1440 && paused4k && plan_has_direct() == 1);
+	const bool switched = widget.SetToggleForTest(QStringLiteral("cloth_cut_lite"), false) &&
+	                      widget.SelectControlOptionForTest(QStringLiteral("particle_limit"), QStringLiteral("4"));
+	const auto custom_env = BuildGameEnvironmentCore(yotei_item->GetInfo(), QSize(2560, 1440), base_env);
+	widget.Refresh(yotei_item.get(), QSize(2560, 1440));
+	record(QStringLiteral("saved_effect_choices"), switched &&
+	       widget.ControlValueForTest(QStringLiteral("cloth_cut_lite")) == QLatin1String("false") &&
+	       custom_env.value(QStringLiteral("KYTY_CLOTH_CUT_LITE")) != QLatin1String("1") &&
+	       custom_env.value(QStringLiteral("KYTY_PARTICLE_LIMIT_DIV")) == QLatin1String("4"),
+	       QStringLiteral("changed=%1 cloth=%2 limit=%3").arg(int(switched))
+	           .arg(widget.ControlValueForTest(QStringLiteral("cloth_cut_lite")),
+	                custom_env.value(QStringLiteral("KYTY_PARTICLE_LIMIT_DIV"))));
+	widget.SetToggleForTest(QStringLiteral("cloth_cut_lite"), true);
+	widget.SelectControlOptionForTest(QStringLiteral("particle_limit"), QStringLiteral("8"));
 
 	// 2. Transitions D -> A -> 0 + persistence across WriteDefaultMods
 	const bool d_ok = widget.SelectControlOptionForTest(QStringLiteral("gfx_lead_queue"), QStringLiteral("d"));
