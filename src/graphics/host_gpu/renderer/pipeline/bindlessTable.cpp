@@ -3,6 +3,9 @@
 #include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/host_gpu/renderer/recordPackets.h"
 
+#include "common/adoptEventGuard.h"
+#include "common/cutsceneProfile.h"
+#include "graphics/host_gpu/renderer/debugSample.h"
 #include "common/assert.h"
 #include "common/liveAb.h"
 #include "common/logging/log.h"
@@ -62,7 +65,7 @@ static uint32_t RegionCapacity(uint32_t entries) {
 // 1 Mi entries for heap regions.
 // The large tables are in the arena (2 x 326,312 entries at the peak of a 34-minute session over its 1.23 million); heap
 // regions keep 1 Mi entries below it (the tables' empty uses).
-static constexpr uint32_t TableArenaEntries = ShaderRecompiler::IR::WatchdogReportBase - (1u << 20u);
+static constexpr uint32_t TableArenaEntries = ShaderRecompiler::IR::WatchdogReportBase - (2u << 20u);
 
 namespace {
 
@@ -1083,7 +1086,7 @@ void BindlessTable::RemoveImageReference(ImageId id, const Heap& heap, uint32_t 
 	if (found->second.empty()) m_image_refs.erase(found);
 }
 
-void BindlessTable::OnImageUnregistered(ImageId id, const char* reason) {
+void BindlessTable::OnImageUnregistered(ImageId id, const char* reason, uint64_t a, uint64_t bytes) {
 	// Table slots of the image.
 	if (!m_table_image_slots.empty()) DropTableImage(id);
 	size_t slot_count = 0;
@@ -1099,6 +1102,12 @@ void BindlessTable::OnImageUnregistered(ImageId id, const char* reason) {
 	const size_t keys  = found != m_image_refs.end() ? found->second.size() : 0u;
 	const auto   count = ++m_unregistered_images;
 	m_unregistered_keys += keys;
+	const auto& eg = Common::AdoptEventGuard::GetConfig();
+	if (eg.registry) {
+		const bool safe = !keys && !slot_count && GameplayStartNs().load(std::memory_order_acquire) != 0 &&
+		                  !CutsceneProfile::IsActive();
+		Common::AdoptEventGuard::Global().RegistryRange(eg,true,a,bytes,safe);
+	} else Common::AdoptEventGuard::OnBindlessUnregistered();
 	if (count <= 64u || count % 1024u == 0u) {
 		std::fprintf(stderr,
 		             "BINDLESS_UNREGISTERED frame=%llu image=%u:%u reason=%s keys=%zu descriptors=%zu count=%llu\n",
@@ -1188,7 +1197,10 @@ void BindlessTable::RemapTableSlot(uint32_t binding, uint32_t slot, ImageId imag
 	m_table_image_slots[ImageKey(image)].emplace_back(binding, slot);
 	m_table_stats.remapped++;
 	m_table_slot_epoch++; // every table that holds the slot lists its images again
-	for (auto* owner: info.owners) owner->images_dirty = true; // the slot journal: only those
+	for (auto* owner: info.owners) {
+		owner->images_dirty    = true;
+		owner->images_remapped = true;
+	} // the slot journal: only those
 }
 
 void BindlessTable::DropTableSlot(uint32_t binding, uint32_t slot) {
@@ -1480,6 +1492,33 @@ void BindlessTable::UpdateTableOwners(Table& table, std::span<const std::pair<ui
 		if (std::find(info.owners.begin(), info.owners.end(), &table) == info.owners.end()) info.owners.push_back(&table);
 	}
 	table.images_dirty = true;
+}
+
+void BindlessTable::AttachTableSlot(Table& table, uint32_t slot, uint32_t generation) {
+	if (!m_slot_owners_on) return;
+	auto& infos = m_table_slot_info[table.view.binding];
+	if (slot >= infos.size()) return;
+	auto& info = infos[slot];
+	if (!info.live || info.generation != generation) return;
+	if (std::find(info.owners.begin(), info.owners.end(), &table) == info.owners.end()) {
+		info.owners.push_back(&table);
+		const bool needs_fast =
+		    info.journal_named || !(info.event_valid && !info.gpu_written && info.memo_generation == info.generation);
+		if (needs_fast && table.fast_list) {
+			table.fast_slots.emplace_back(slot, info.generation);
+			m_table_stats.fast_listed++;
+		}
+	}
+}
+
+void BindlessTable::DetachTableSlot(Table& table, uint32_t slot, uint32_t generation) {
+	if (!m_slot_owners_on) return;
+	auto& infos = m_table_slot_info[table.view.binding];
+	if (slot >= infos.size()) return;
+	auto& info = infos[slot];
+	if (!info.live || info.generation != generation) return;
+	std::erase(info.owners, &table);
+	LeaveFastSlot(table, info);
 }
 
 void BindlessTable::DetachTable(Table& table) {

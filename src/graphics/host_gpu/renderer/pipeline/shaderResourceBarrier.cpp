@@ -183,6 +183,8 @@ void NoteComputeHazardBarrier() {
 }
 
 void FlushComputeAccess(vk::CommandBuffer vk_buffer) {
+	extern void NotifyComputeBindStateBroken() noexcept;
+	NotifyComputeBindStateBroken();
 	g_compute_hazard_covered = false; // called at every draw and rendering start
 	if (!g_compute_access_pending) return;
 	g_compute_access_pending = false;

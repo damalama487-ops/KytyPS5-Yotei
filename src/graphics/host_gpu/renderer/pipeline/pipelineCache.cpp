@@ -1,4 +1,6 @@
+// Modified 2026-12-20: S1-SAVE reliable publication/dirty-return + M15 Block B/D (GPL-2.0-only).
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
+#include "common/r3Diagnostics.h"
 #include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/guest_gpu/chunkCensus.h"
 #include "graphics/guest_gpu/chunkLead.h"
@@ -6,6 +8,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCacheTrace.h"
 #include "graphics/host_gpu/translatorGuard.h"
 
+#include "common/adoptEventGuard.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -18,6 +21,8 @@
 #include "common/profiler.h"
 #include "common/startupTrace.h"
 #include "common/threads.h"
+#include "common/timer.h"
+#include "common/cutsceneVisualFlags.h"
 #include "common/shaderEnv.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -29,6 +34,7 @@
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/shader/shader.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/stageFLookup.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -135,8 +141,9 @@ struct ResolvedStages {
 	std::array<ResolvedStage, 4>  stages;
 	uint32_t                      count      = 0;
 	uint32_t                      push_start = 0; // the push data cursor before the first stage
-	bool                          adoptable  = false; // the execution thread may take the selection as a whole
-	Reads                         reads      = Reads::Unchecked;
+	bool                          adoptable          = false; // the execution thread may take the selection as a whole
+	Reads                         reads              = Reads::Unchecked;
+	bool                          reads_fast_assumed = false; // true when Reads::Hold came from EventGuard FAST bypass
 	ShaderRecompiler::IR::ReadLog log; // everything the operation's stages read, each read once
 	// Project 15 N4.1 (KYTY_CHECK_PEEK=2): PeekAdopt when the chunk opened (PipelineCache::PeekAdoptAhead).
 	bool                                                           ahead_valid = false, ahead_predicted = false, ahead_share = false;
@@ -150,9 +157,30 @@ struct ResolvedStages {
 		ahead_programs_ok = false;
 		count       = 0;
 		push_start  = 0;
-		adoptable   = false;
-		reads       = Reads::Unchecked;
+		adoptable          = false;
+		reads              = Reads::Unchecked;
+		reads_fast_assumed = false;
 		log.Clear();
+		log.checked_epoch = 0;
+		log.checked_count = 0;
+	}
+
+	// До передачи между потоками проверяем весь окончательный список.
+	// Любая более поздняя мутация меняет эпоху. На приёме её проверяем снова.
+	void CheckVmAhead() {
+		static const bool enabled = [] {
+			const auto* flag = std::getenv("KYTY_TEST_VM_AHEAD");
+			const bool on = flag && std::strcmp(flag, "1") == 0;
+			if (on) std::fprintf(stderr, "VM_AHEAD enabled=1\n");
+			return on;
+		}();
+		if (!enabled || !log.guard_epoch) return;
+		auto& g = Common::AdoptEventGuard::Global();
+		const auto hot = g.HotState();
+		if (g.CanFastAdopt(hot, log.guard_epoch) && g.OutsideVm(hot, log.entries)) {
+			log.checked_epoch = log.guard_epoch;
+			log.checked_count = log.entries.size();
+		}
 	}
 };
 
@@ -262,6 +290,17 @@ namespace {
 // guest's own threads write guest memory after those reads. Asked once per operation, each read once.
 bool ResolvedReadsHold(ResolvedStages& results) {
 	using Reads = ResolvedStages::Reads;
+	if (results.reads == Reads::Hold && results.reads_fast_assumed) {
+		const auto& eg_cfg = Common::AdoptEventGuard::GetConfig();
+		if (eg_cfg.enabled) {
+			const uint64_t hot = Common::AdoptEventGuard::Global().HotState();
+			if (!Common::AdoptEventGuard::EventGuard::CanFastAdopt(hot, results.log.guard_epoch)) {
+				results.reads              = Reads::Unchecked;
+				results.reads_fast_assumed = false;
+				results.log.guard_epoch    = 0u;
+			}
+		}
+	}
 	if (results.reads == Reads::Unchecked) {
 		const DispatchSubTimer reads_timer(DispatchSub::AdoptReads); // KYTY_TRACE_DISPATCH_CENSUS
 		const ShaderRecompiler::IR::SrtRuntime runtime {.read_specialization_memory = ReadShaderGuestMemory};
@@ -273,9 +312,30 @@ bool ResolvedReadsHold(ResolvedStages& results) {
 			static const bool slow_adopt = std::getenv("KYTY_TRACE_SLOW_ADOPT") != nullptr;
 			ShaderRecompiler::IR::FastAdoptStats stats;
 			const auto t0 = slow_adopt ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-			results.reads = ShaderRecompiler::IR::ReadsUnchangedFast(results.log, runtime, slow_adopt ? &stats : nullptr)
-			                    ? Reads::Hold
-			                    : Reads::Changed;
+			const bool causes = Common::AdoptEventGuard::GetConfig().causes;
+			const auto begin = causes ? Common::AdoptEventGuard::NowQpc() : 0;
+			const bool hold = ShaderRecompiler::IR::ReadsUnchangedFast(results.log, runtime, &stats);
+			if (causes && stats.motion_mode) {
+				const auto end = Common::AdoptEventGuard::NowQpc();
+				struct Totals { uint32_t f=0, mask=0; uint64_t n[5]{}, ticks[5]{}, changes[5]{}; };
+				static thread_local Totals t;
+				if (stats.motion_frame != t.f || stats.motion_mask != t.mask) {
+					if (t.f && (t.n[1] || t.n[2] || t.n[3] || t.n[4])) {
+						const auto u = [](uint64_t x){return static_cast<unsigned long long>(x);};
+						std::fprintf(stderr,"MOTION_COST qpc=%llu f=%u mask=%u fast=%llu/%llu/%llu full=%llu/%llu/%llu page=%llu/%llu/%llu epoch=%llu/%llu/%llu\n",
+						             u(begin),t.f,t.mask,u(t.n[1]),u(t.ticks[1]),u(t.changes[1]),u(t.n[2]),u(t.ticks[2]),u(t.changes[2]),
+						             u(t.n[3]),u(t.ticks[3]),u(t.changes[3]),u(t.n[4]),u(t.ticks[4]),u(t.changes[4]));
+					}
+					t = {};
+					t.f = stats.motion_frame;
+					t.mask = stats.motion_mask;
+				}
+				++t.n[stats.motion_mode];
+				t.ticks[stats.motion_mode] += end-begin;
+				t.changes[stats.motion_mode] += !hold;
+			}
+			results.reads              = hold ? Reads::Hold : Reads::Changed;
+			results.reads_fast_assumed = hold && stats.event_guard_fast_assumed;
 			if (slow_adopt) {
 				const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 				const auto us = ns / 1000;
@@ -441,6 +501,11 @@ vk::PolygonMode ResolvePolygonMode(const HW::ModeControl& mode, bool cull_front,
 	}
 }
 
+bool PipelineCacheAnyRevision() {
+	const char* any_revision = Common::ShaderEnv::Read("KYTY_PIPELINE_CACHE_ANY_REVISION");
+	return any_revision != nullptr && any_revision[0] == '1';
+}
+
 std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties) {
 	constexpr char hex[] = "0123456789abcdef";
 	std::string    uuid(VK_UUID_SIZE * 2, '0');
@@ -452,8 +517,7 @@ std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties)
 	// The driver validates each entry against the pipeline it is asked for, so entries from
 	// another build are only unused, never misapplied.
 	// Default from Common::EnvDefaults; =0 turns it off.
-	const char* any_revision = Common::ShaderEnv::Read("KYTY_PIPELINE_CACHE_ANY_REVISION");
-	const bool  any          = any_revision != nullptr && any_revision[0] == '1';
+	const bool any = PipelineCacheAnyRevision();
 	return fmt::format("KytyPC1:{}:{:08x}:{:08x}:{:08x}:{}\n", any ? "any" : KYTY_SHADER_REVISION,
 	                   properties.vendorID, properties.deviceID, properties.driverVersion, uuid);
 }
@@ -767,7 +831,9 @@ struct PipelineCache::ProgramCache {
 		}
 		if (std::FILE* f = Common::EnvRead::ShaderStagesFile()) { std::fprintf(f, "STAGE emitted 0x%016llx%s\n", static_cast<unsigned long long>(options.shader_hash), fmt::format(" words={}", result.spirv.size()).c_str()); std::fclose(f); }
 		PipelineTrace::DumpModule(stage_name, options.shader_hash, result.spirv);
-		PipelineTrace::ReplaceSpirv(options.shader_hash, result.spirv);
+        PipelineTrace::ReplaceSpirv(options.shader_hash, result.spirv);
+        last_cs_reused = reused && options.stage==ShaderType::Compute && precompiler && precompiler->CsTransfer() &&
+                         last_spirv_hash == XXH3_64bits(result.spirv.data(),result.spirv.size()*sizeof(uint32_t));
 		if (std::getenv("KYTY_MEMORY_CALLS") != nullptr)
 			program.audit_module_hash = XXH3_64bits(result.spirv.data(), result.spirv.size() * sizeof(uint32_t));
 		if (!PipelineTrace::ValidateShaderSpirv(options.dump_label, options.shader_hash, result.spirv,
@@ -977,14 +1043,24 @@ struct PipelineCache::ProgramCache {
 		// A first use takes the resource plan of a stored translation of the program; the translation is then left
 		// until a permutation is not stored.
 		std::optional<ShaderRecompiler::IR::ResourcePlan> reused_plan;
-		if (reuse && first_use) {
-			precompiler->TakeReusedPlan(reuse_identity, reused_plan);
+        ReuseDisk::Decoded decoded;
+        auto* transfer = reuse && first_use && stage == ShaderType::Compute && precompiler->CsTransfer() ? &decoded : nullptr;
+        if (reuse && first_use) {
+			precompiler->TakeReusedPlan(reuse_identity, reused_plan, transfer);
 		}
 		std::optional<ShaderRecompiler::TranslateResult> translated;
 		double                                           translate_ms = 0.0;
 		const auto translate = [&] {
 			const auto begin = std::chrono::steady_clock::now();
 			KYTY_PROFILER_BLOCK("PipelineCache::Translate");
+            if (reuse && precompiler->HasIr() && !source_changed && !options.dump_ir && !options.emit_debug_info) {
+                ShaderRecompiler::TranslateResult restored;
+                if (precompiler->RestoreIr(reuse_identity,restored)) {
+                    translated.emplace(std::move(restored));
+                    translate_ms+=MillisecondsSince(begin);
+                    return;
+                }
+            }
 			if (entry == programs.end()) source = ShaderRecompiler::PrepareShaderSource(params.code, options);
 			// A GPU-selected call target the host cannot resolve is not translated (Get stops the emulator below).
 			if (entry == programs.end() && source.unsupported_call_pc != UINT32_MAX) return;
@@ -1115,7 +1191,7 @@ struct PipelineCache::ProgramCache {
 		PrecompileReused reused;
 		const bool       use_reused = reuse && precompile_key != 0 &&
 		                        precompiler->TakeReusedCompile(precompile_key, reuse_identity, compile_push_start,
-		                                                       entry->second.specialization, queued_dropped, reused);
+		                                                       entry->second.specialization, queued_dropped, reused, transfer);
 		const bool skip_translation = use_reused && !translated.has_value();
 		if (!use_reused && !translated.has_value()) {
 			translate();
@@ -1218,7 +1294,7 @@ struct PipelineCache::ProgramCache {
 		record.revision        = ShaderPrecompiler::Revision();
 		precompiler->Record(record);
 		// Compute ones too: GetComputePipeline marks the key warm once the pipeline exists.
-		precompile_stages[permutation.handle.id] = {.key = key, .spirv_hash = last_spirv_hash};
+		precompile_stages[permutation.handle.id] = {.key = key, .spirv_hash = last_spirv_hash, .exact_cs = last_cs_reused};
 	}
 
 	// The record keys of a graphics pipeline's stages; false unless every stage was recorded.
@@ -1309,6 +1385,7 @@ struct PipelineCache::ProgramCache {
 			                                                       &refusal);
 		}
 		if (!r.ok) {
+			Common::AdoptEventGuard::Trip(Common::AdoptEventGuard::TripReason::AheadRefused);
 			g_resolve_stats.refused[static_cast<size_t>(refusal)].fetch_add(1, std::memory_order_relaxed);
 			results.adoptable = false;
 			return;
@@ -1345,7 +1422,9 @@ struct PipelineCache::ProgramCache {
 		for (uint32_t i = 0; i < results.count; i++) {
 			auto& r     = results.stages[i];
 			auto& entry = *static_cast<SourceEntry*>(r.entry);
-			ShaderRecompiler::IR::ApplyNullFormattedShare(*r.plan, r.null_share_kinds, r.specialization);
+			if (!r.null_share_kinds.empty()) {
+				ShaderRecompiler::IR::ApplyNullFormattedShare(*r.plan, r.null_share_kinds, r.specialization);
+			}
 			auto*      permutation = static_cast<Permutation*>(r.permutation);
 			const bool shared      = std::ranges::find(r.null_share_kinds, uint8_t {1}) != r.null_share_kinds.end();
 			if (permutation == nullptr || shared || !permutation->program.bindings.PushStartMatches(cursor)) {
@@ -1431,15 +1510,17 @@ struct PipelineCache::ProgramCache {
 	double last_compile_ms  = 0.0;
 	double last_module_ms   = 0.0;
 	size_t last_spirv_words = 0;
-	uint64_t last_spirv_hash = 0; // XXH3 of the module, recorded for KYTY_SHADER_PRECOMPILE
+    bool last_cs_reused = false;
+    uint64_t last_spirv_hash = 0; // XXH3 of the module, recorded for KYTY_SHADER_PRECOMPILE
 	ShaderPrecompiler* precompiler = nullptr; // KYTY_SHADER_PRECOMPILE (owned by PipelineCache)
 	// KYTY_SHADER_PRECOMPILE: the record of each permutation this thread compiled and recorded, by program id (GPU
 	// thread only).
 	struct PrecompileStage {
 		uint64_t key        = 0;
-		uint64_t spirv_hash = 0;
-	};
-	std::unordered_map<uint64_t, PrecompileStage> precompile_stages;
+        uint64_t spirv_hash = 0;
+        bool exact_cs = false;
+    };
+    std::unordered_map<uint64_t, PrecompileStage> precompile_stages;
 	// Inserts into `programs` and appends to a program's permutations take it exclusively (execution thread), the resolve
 	// thread's finds and permutation searches shared. The execution thread's own reads are unlocked: it is the only writer.
 	std::shared_mutex                                           programs_mutex;
@@ -1463,8 +1544,9 @@ struct PipelineCache::TableCompileJob {
 	PrecompileGraphicsRecord               precompile;
 	bool                                   precompile_record = false;
 	std::unique_ptr<Pipeline>              pipeline = std::make_unique<Pipeline>();
-	bool                                   failed   = false; // the driver refused it (nothing of it is left)
+	std::atomic<bool>                      failed {false}; // the driver refused it (release before done=true)
 	bool                                   failed_counted = false; // (the cache's thread: PERF table_async)
+	bool                                   cache_hit      = false;
 	double                                 ms       = 0.0;   // the worker's time on it
 	std::atomic<bool>                      done {false};
 };
@@ -1477,7 +1559,7 @@ public:
 	explicit TableCompileWorkers(uint32_t count) {
 		for (uint32_t i = 0; i < count; i++) {
 			m_threads.emplace_back([this, i] {
-				EnterBackgroundCompileThread(fmt::format("Thread_TableCompile{}", i).c_str());
+				EnterBackgroundCompileThread(fmt::format("Thread_TableCompile{}", i).c_str(), true);
 				Run();
 			});
 		}
@@ -1534,12 +1616,68 @@ private:
 namespace {
 PipelineCache* g_quick_exit_pipeline_cache = nullptr;
 std::once_flag g_quick_exit_pipeline_cache_once;
+
+// ASTRA-63 Block B (owner decision 2026-12-20): defer periodic SaveIfDue by default
+// (KYTY_DEFER_PERIODIC_PCACHE_SAVE=0|1, default 1; set =0 to restore 2/6-min periodic saves).
+bool DeferPeriodicPcacheSaveEnabled() {
+	static const bool enabled = []() {
+		const char* v = std::getenv("KYTY_DEFER_PERIODIC_PCACHE_SAVE");
+		if (v == nullptr || v[0] == '\0') {
+			return true;
+		}
+		if ((v[0] == '0' && v[1] == '\0') || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0 ||
+		    std::strcmp(v, "OFF") == 0) {
+			return false;
+		}
+		return true;
+	}();
+	return enabled;
+}
+
+// Optional deferral window in seconds from PipelineCache creation (default 0 = until exit/FlushForQuickExit).
+uint64_t DeferPcacheSaveWindowSec() {
+	static const uint64_t sec = []() -> uint64_t {
+		const char* v = std::getenv("KYTY_DEFER_PCACHE_SAVE_SEC");
+		if (v == nullptr || v[0] == '\0') {
+			return 0;
+		}
+		char*              end = nullptr;
+		unsigned long long val = std::strtoull(v, &end, 10);
+		if (end == v || (end != nullptr && *end != '\0')) {
+			return 0;
+		}
+		return static_cast<uint64_t>(val);
+	}();
+	return sec;
+}
+
+// ASTRA-63 Block D: M15 VA region log for Save buffer (KYTY_DIAG_M15_MEM=0|1, default 0).
+bool DiagM15PcacheEnabled() {
+	static const bool enabled = []() {
+		const char* v = std::getenv("KYTY_DIAG_M15_MEM");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return enabled;
+}
+
+uint64_t PcacheNowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+uint64_t PcacheNowQpc() {
+	return Common::Timer::QueryPerformanceCounter();
+}
 } // namespace
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap)
     : m_graphics(graphics), m_program_cache(std::make_unique<ProgramCache>(graphics, image_heap)) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	m_defer_origin        = std::chrono::steady_clock::now();
+	m_defer_periodic_save = DeferPeriodicPcacheSaveEnabled();
+	m_defer_window_sec    = DeferPcacheSaveWindowSec();
 	InitializeDriverCache();
 	if (m_driver_cache != nullptr && ShaderPrecompiler::Enabled()) {
 		// KYTY_PERF_BINDLESS_CLASSES changes how many image resources a shader has (a resource per table field): a
@@ -1589,35 +1727,42 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 }
 
 // The renderer is complete once the GPU thread asks for a pipeline (the bindless table is built after this cache).
+// Called once from GuestGpu::ExecutionThread before taking renderer.GetMutex(), so VideoOut keeps rendering the
+// animated loading screen at 60 Hz during warmup. Subsequent calls from PipelineHousekeeping return immediately.
 void PipelineCache::StartBackgroundCompiles() {
 	if (m_precompiler == nullptr) return;
+	if (m_precompile_waited.exchange(true, std::memory_order_acq_rel)) return;
 	m_precompiler->Start();
-	// KYTY_SHADER_PRECOMPILE_WAIT (default 1, 11.11): the first time, the game waits here until the precompile of the
-	// recorded shaders is done (the window title shows its percent), so gameplay never starts while the workers still
-	// translate in the background (a cold start after a translator change took ~30 s of CPU and shader misses from the
-	// first minute of play; warm, the wait is a few seconds). At most 180 s.
-	static bool waited = false;
-	if (waited) return;
-	waited                  = true;
-	static const bool wait  = [] {
+	static const bool wait = [] {
 		const char* value = std::getenv("KYTY_SHADER_PRECOMPILE_WAIT");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (!wait) return;
 	const auto begin = std::chrono::steady_clock::now();
-	while (m_precompiler->Busy() && std::chrono::steady_clock::now() - begin < std::chrono::seconds(180)) {
+	while (!m_precompile_cancel.load(std::memory_order_acquire) && m_precompiler->Busy() &&
+	       std::chrono::steady_clock::now() - begin < std::chrono::seconds(180)) {
 		const auto progress = GetPrecompileProgress();
-		const int  percent  = progress.queued != 0 ? static_cast<int>(std::min<uint64_t>(99u, uint64_t {progress.finished} * 100u / progress.queued)) : 0;
+		const int  percent  = progress.queued != 0
+		                          ? static_cast<int>(std::min<uint64_t>(99u, uint64_t {progress.finished} * 100u / progress.queued))
+		                          : 0;
 		g_precompile_wait_percent.store(percent, std::memory_order_relaxed);
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
 	}
 	g_precompile_wait_percent.store(-1, std::memory_order_relaxed);
-	std::fprintf(stderr, "SHADER_PRECOMPILE_WAIT ms=%lld busy=%d\n",
-	             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()),
-	             m_precompiler->Busy() ? 1 : 0);
+	std::fprintf(stderr, "SHADER_PRECOMPILE_WAIT ms=%lld busy=%d cancelled=%d\n",
+	             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	                                        std::chrono::steady_clock::now() - begin)
+	                                        .count()),
+	             m_precompiler->Busy() ? 1 : 0, m_precompile_cancel.load(std::memory_order_acquire) ? 1 : 0);
+	std::fflush(stderr);
+}
+
+void PipelineCache::CancelPrecompileWait() {
+	m_precompile_cancel.store(true, std::memory_order_release);
 }
 
 void PipelineCache::StopBackgroundCompiles() {
+	CancelPrecompileWait();
 	// KYTY_PERF_TABLE_ASYNC: its workers first (one may wait for a precompiler job: ShaderPrecompiler::BeforeCompile);
 	// nothing is queued after this.
 	if (m_table_workers != nullptr) m_table_workers->Stop();
@@ -1708,7 +1853,7 @@ int PipelineCache::RunPrecompileOnly(uint32_t threads, const std::atomic<bool>& 
 		if (!stopping && now - last_save >= save_interval) {
 			last_save = now;
 			Common::LockGuard lock(save_mutex);
-			Save(true);
+			Save(true, "precompile_periodic");
 			PrecompileOnlyLine(fmt::format("PRECOMPILE_SAVE kind=periodic elapsed_s={}", static_cast<uint64_t>(elapsed())));
 		}
 	}
@@ -1719,11 +1864,14 @@ int PipelineCache::RunPrecompileOnly(uint32_t threads, const std::atomic<bool>& 
 	const bool complete = !stopping && progress.finished >= progress.queued;
 	PrecompileOnlyLine(PrecompileOnlyProgressLine("save", progress, elapsed()));
 	bool saved = true;
-	if (progress.queued != 0) {
+	if (progress.queued != 0 || HasPendingDirtyUnlocked()) {
 		// The driver cache, then the warm list with every pipeline created since the last save.
 		Common::LockGuard lock(save_mutex);
-		saved = Save(false);
+		saved = Save(false, "precompile_final");
+		PrecompileOnlyLine(fmt::format("PRECOMPILE_SAVE kind=final status={} elapsed_s={}", saved ? "ok" : "fail",
+		                               static_cast<uint64_t>(elapsed())));
 	}
+	if (complete && saved && !stop.load()) m_precompiler->FinishIrPack(stop);
 	PrecompileOnlyLine(fmt::format("PRECOMPILE_DONE status={} done={} total={} compiled={} elapsed_s={} saved={}",
 	                               complete ? "complete" : "stopped", std::min(progress.finished, progress.queued),
 	                               progress.queued, progress.compiled, static_cast<uint64_t>(elapsed()), saved ? 1 : 0));
@@ -1742,13 +1890,166 @@ PipelineCache::HostCensus PipelineCache::TakeHostCensus() const {
 	return census;
 }
 
+bool PipelineCache::HasPendingDirtyUnlocked() const {
+	return m_pipelines_since_save.load(std::memory_order_acquire) > 0 ||
+	       m_precompiled_since_save.load(std::memory_order_acquire) > 0 ||
+	       (m_warm != nullptr && m_warm->HasPendingMarked());
+}
+
+namespace {
+int PsoSyncCacheHitMode() {
+	static const int mode = [] {
+		const char* v = std::getenv("KYTY_PSO_SYNC_CACHE_HIT");
+		if (v == nullptr || v[0] == '\0') return 0;
+		if (v[0] == '1') return 1;
+		if (v[0] == '2') return 2;
+		return 0;
+	}();
+	return mode;
+}
+
+bool PsoAheadPrewarmEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PSO_AHEAD_PREWARM");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+
+uint32_t PsoAheadQueueLimit() {
+	static const uint32_t limit = [] {
+		const char* value = std::getenv("KYTY_PSO_AHEAD_QUEUE_LIMIT");
+		if (value == nullptr || value[0] == '\0') return 16u;
+		return static_cast<uint32_t>(std::clamp(std::atoi(value), 1, 256));
+	}();
+	return limit;
+}
+
+struct PsoSyncCacheHitStats {
+	uint64_t          hits             = 0;
+	uint64_t          misses           = 0;
+	uint64_t          errs             = 0;
+	uint64_t          cache_hit_true   = 0;
+	uint64_t          dirty_suppressed = 0;
+	double            total_ms         = 0.0;
+	double            total_emu_ms     = 0.0;
+	double            total_vk_ms      = 0.0;
+	double            total_fb_ms      = 0.0;
+	double            max_ms           = 0.0;
+	double            max_vk_ms        = 0.0;
+	std::atomic<uint64_t> ahead_enqueued     {0};
+	std::atomic<uint64_t> ahead_skipped_busy {0};
+	std::atomic<uint64_t> ahead_already      {0};
+	std::atomic<uint64_t> lead_total         {0};
+	std::atomic<uint64_t> lead_unknown       {0};
+	std::atomic<uint64_t> lead_b0_1          {0};
+	std::atomic<uint64_t> lead_b1_10         {0};
+	std::atomic<uint64_t> lead_b10_100       {0};
+	std::atomic<uint64_t> lead_b100_1000     {0};
+	std::atomic<uint64_t> lead_b1000p        {0};
+	std::mutex            lead_mutex;
+	double                lead_sum_ms = 0.0;
+	double                lead_max_ms = 0.0;
+	std::atomic<bool> dumped {false};
+} g_pso_sync_stats;
+
+void RecordShaderLead(uint64_t vs_hash, bool ps_active, uint64_t ps_hash) {
+	const double vs_ago = ShaderCreatedMsAgo(vs_hash);
+	const double ps_ago = ps_active ? ShaderCreatedMsAgo(ps_hash) : vs_ago;
+	const double ago    = (vs_ago >= 0.0 && ps_ago >= 0.0) ? std::min(vs_ago, ps_ago) : -1.0;
+	g_pso_sync_stats.lead_total.fetch_add(1, std::memory_order_relaxed);
+	if (ago < 0.0) {
+		g_pso_sync_stats.lead_unknown.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	if (ago < 1.0) g_pso_sync_stats.lead_b0_1.fetch_add(1, std::memory_order_relaxed);
+	else if (ago < 10.0) g_pso_sync_stats.lead_b1_10.fetch_add(1, std::memory_order_relaxed);
+	else if (ago < 100.0) g_pso_sync_stats.lead_b10_100.fetch_add(1, std::memory_order_relaxed);
+	else if (ago < 1000.0) g_pso_sync_stats.lead_b100_1000.fetch_add(1, std::memory_order_relaxed);
+	else g_pso_sync_stats.lead_b1000p.fetch_add(1, std::memory_order_relaxed);
+	std::lock_guard lock(g_pso_sync_stats.lead_mutex);
+	g_pso_sync_stats.lead_sum_ms += ago;
+	if (ago > g_pso_sync_stats.lead_max_ms) g_pso_sync_stats.lead_max_ms = ago;
+}
+
+void DumpPsoSyncCacheHitSummary(bool supported) {
+	if (g_pso_sync_stats.dumped.exchange(true, std::memory_order_acq_rel)) {
+		return;
+	}
+	std::fprintf(stderr,
+	             "PSO_SYNC_CACHE_HIT_SUMMARY mode=%d supported=%d hits=%llu misses=%llu errs=%llu "
+	             "cache_hit_true=%llu dirty_suppressed=%llu total_ms=%.2f emu_ms=%.2f vk_ms=%.2f "
+	             "fb_ms=%.2f max_ms=%.2f max_vk_ms=%.2f\n",
+	             PsoSyncCacheHitMode(), supported ? 1 : 0,
+	             static_cast<unsigned long long>(g_pso_sync_stats.hits),
+	             static_cast<unsigned long long>(g_pso_sync_stats.misses),
+	             static_cast<unsigned long long>(g_pso_sync_stats.errs),
+	             static_cast<unsigned long long>(g_pso_sync_stats.cache_hit_true),
+	             static_cast<unsigned long long>(g_pso_sync_stats.dirty_suppressed),
+	             g_pso_sync_stats.total_ms, g_pso_sync_stats.total_emu_ms,
+	             g_pso_sync_stats.total_vk_ms, g_pso_sync_stats.total_fb_ms,
+	             g_pso_sync_stats.max_ms, g_pso_sync_stats.max_vk_ms);
+	std::fprintf(stderr,
+	             "PSO_AHEAD_PREWARM_SUMMARY enabled=%d enqueued=%llu skipped_busy=%llu already=%llu limit=%u\n",
+	             PsoAheadPrewarmEnabled() ? 1 : 0,
+	             static_cast<unsigned long long>(g_pso_sync_stats.ahead_enqueued.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(g_pso_sync_stats.ahead_skipped_busy.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(g_pso_sync_stats.ahead_already.load(std::memory_order_relaxed)),
+	             PsoAheadQueueLimit());
+	const uint64_t ltot = g_pso_sync_stats.lead_total.load(std::memory_order_relaxed);
+	const uint64_t lunk = g_pso_sync_stats.lead_unknown.load(std::memory_order_relaxed);
+	const uint64_t lknown = ltot > lunk ? (ltot - lunk) : 0u;
+	double lmean = 0.0, lmax = 0.0;
+	{
+		std::lock_guard lock(g_pso_sync_stats.lead_mutex);
+		lmean = lknown > 0 ? (g_pso_sync_stats.lead_sum_ms / static_cast<double>(lknown)) : 0.0;
+		lmax  = g_pso_sync_stats.lead_max_ms;
+	}
+	std::fprintf(stderr,
+	             "SHADER_LEAD_SUMMARY total=%llu unknown=%llu b0_1=%llu b1_10=%llu b10_100=%llu b100_1000=%llu b1000p=%llu mean_ms=%.1f max_ms=%.1f\n",
+	             static_cast<unsigned long long>(ltot), static_cast<unsigned long long>(lunk),
+	             static_cast<unsigned long long>(g_pso_sync_stats.lead_b0_1.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(g_pso_sync_stats.lead_b1_10.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(g_pso_sync_stats.lead_b10_100.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(g_pso_sync_stats.lead_b100_1000.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(g_pso_sync_stats.lead_b1000p.load(std::memory_order_relaxed)),
+	             lmean, lmax);
+	std::fflush(stderr);
+}
+} // namespace
+
 void PipelineCache::FlushForQuickExit() {
+	DumpPsoSyncCacheHitSummary(m_graphics.pipeline_creation_cache_control_enabled);
+	// Flush any preloaded graphics pipelines that were prepared for scene preload before exit.
 	if (m_precompiler != nullptr) {
+		m_precompiler->LogScenePreloadSummary();
 		m_precompiler->FlushForQuickExit();
 	}
-	if (m_pipelines_since_save > 0 || m_precompiled_since_save.load(std::memory_order_relaxed) > 0) {
-		(void)Save(false);
+	if (m_driver_cache != nullptr) {
+		std::unique_lock save_lock(m_save_mutex);
+		// Always join an active background save first so any failed background save restores its dirty debt
+		// before we decide whether quick_exit is clean.
+		if (m_save_thread.joinable()) {
+			if (m_defer_periodic_save || DiagM15PcacheEnabled()) {
+				std::fprintf(stderr, "PCACHE_DEFER event=join background=0 cause=quick_exit\n");
+				std::fflush(stderr);
+			}
+			m_save_thread.join();
+		}
+		// S1-SAVE: re-check pending debt after join (covers failed background save, failed .warm sidecar,
+		// and any late Mark() recorded while the background writer was still active).
+		if (HasPendingDirtyUnlocked()) {
+			const bool ok = SaveLocked(save_lock, false, "quick_exit");
+			if (ok && HasPendingDirtyUnlocked()) {
+				(void)SaveLocked(save_lock, false, "quick_exit_late_mark");
+			}
+		} else {
+			std::fprintf(stderr, "PCACHE_SAVE skipped cause=quick_exit published_gen=%llu dirty=0 warm=0\n",
+			             static_cast<unsigned long long>(m_published_generation.load(std::memory_order_acquire)));
+			std::fflush(stderr);
+		}
 	}
+	Common::R3Diag::Store::Instance().FlushAll();
 }
 
 PipelineCache::~PipelineCache() {
@@ -1757,6 +2058,10 @@ PipelineCache::~PipelineCache() {
 	}
 	// KYTY_PERF_TABLE_ASYNC: its workers first (they use the precompiler, the driver cache and the programs' modules);
 	// the pipelines they made that no draw took yet are destroyed with the others.
+	{
+		const std::unique_lock pipelines_lock(m_pipelines_mutex);
+		m_table_workers_stopped = true;
+	}
 	m_table_workers.reset();
 	const std::unique_lock pipelines_lock(m_pipelines_mutex);
 	for (auto& [key, job]: m_table_pending) {
@@ -1768,7 +2073,19 @@ PipelineCache::~PipelineCache() {
 	// Background compiles first: they use the driver cache the save below writes out.
 	m_program_cache->precompiler = nullptr;
 	m_precompiler.reset();
-	Save();
+	{
+		std::unique_lock save_lock(m_save_mutex);
+		if (m_save_thread.joinable()) {
+			if (m_defer_periodic_save || DiagM15PcacheEnabled()) {
+				std::fprintf(stderr, "PCACHE_DEFER event=join background=0 cause=destructor\n");
+				std::fflush(stderr);
+			}
+			m_save_thread.join();
+		}
+		if (m_driver_cache != nullptr && HasPendingDirtyUnlocked()) {
+			(void)SaveLocked(save_lock, false, "destructor");
+		}
+	}
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& [key, pipeline]: pipelines) {
 			(void)key;
@@ -1776,39 +2093,51 @@ PipelineCache::~PipelineCache() {
 			if (pipeline->push_template != nullptr) {
 				m_graphics.device.destroyDescriptorUpdateTemplate(pipeline->push_template, nullptr);
 			}
-			m_graphics.device.destroyPipelineLayout(pipeline->pipeline_layout, nullptr);
-			m_graphics.device.destroyDescriptorSetLayout(pipeline->descriptor_set_layout, nullptr);
 		}
 	};
-	if (m_save_thread.joinable()) {
-		m_save_thread.join();
+	Common::R3Diag::Store::Instance().FlushAll();
+	DumpPsoSyncCacheHitSummary(m_graphics.pipeline_creation_cache_control_enabled);
+	if (m_precompiler != nullptr) {
+		m_precompiler->LogScenePreloadSummary();
 	}
 	destroy(m_graphics_pipelines);
 	destroy(m_compute_pipelines);
+	DestroyCachedPipelineLayouts(m_graphics.device);
 	if (m_driver_cache != nullptr) {
 		m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
 	}
 }
 
 void PipelineCache::InitializeDriverCache() {
+	const bool any_rev = PipelineCacheAnyRevision();
+	const auto log_init = [&](const char* status, const char* reason, const std::string& p) {
+		std::fprintf(stderr, "PIPELINE_CACHE_INIT status=%s reason=%s rev=%s any_rev=%d path=%s\n",
+		             status, reason, KYTY_GIT_HASH, any_rev ? 1 : 0, p.empty() ? "-" : p.c_str());
+		std::fflush(stderr);
+	};
+
 	const auto title_id = PipelineCacheTitleId();
 	if (title_id.empty()) {
+		log_init("disabled", "empty_title_id", "");
 		return;
 	}
 	if (KYTY_BUILD != KYTY_BUILD_RELEASE) {
 		PipelineCacheLog("Vulkan pipeline cache: disabled (non-Release build)");
+		log_init("disabled", "non_release_build", "");
 		return;
 	}
 	// (Upstream d58aefde4 drops these checks with its build-independent KytyPC2 signature; ours keeps the revision in
 	// the signature unless KYTY_PIPELINE_CACHE_ANY_REVISION, see DriverCacheSignature.)
 	const std::string_view git_hash     = KYTY_GIT_HASH;
 	const std::string_view git_revision = KYTY_GIT_REVISION;
-	if (git_hash == "unknown" || git_revision == "unknown") {
+	if (!any_rev && (git_hash == "unknown" || git_revision == "unknown")) {
 		PipelineCacheLog("Vulkan pipeline cache: disabled (unknown git revision)");
+		log_init("disabled", "unknown_git_revision", "");
 		return;
 	}
-	if (git_hash.ends_with("-dirty")) {
+	if (!any_rev && git_hash.ends_with("-dirty")) {
 		PipelineCacheLog("Vulkan pipeline cache: disabled (dirty build)");
+		log_init("disabled", "dirty_build", "");
 		return;
 	}
 
@@ -1882,6 +2211,7 @@ void PipelineCache::InitializeDriverCache() {
 	if (result != vk::Result::eSuccess) {
 		PipelineCacheLog("Vulkan pipeline cache: disabled ({})", vk::to_string(result));
 		m_driver_cache = nullptr;
+		log_init("disabled", "create_failed", path);
 		return;
 	}
 	if (!initial_data.empty()) {
@@ -1889,8 +2219,10 @@ void PipelineCache::InitializeDriverCache() {
 		PipelineCacheLog("Vulkan pipeline cache: loaded {} bytes from {}", initial_data.size(),
 		                 path);
 		m_cache_loaded_bytes = initial_data.size();
+		log_init("ok", "loaded", path);
 	} else {
 		PipelineCacheLog("Vulkan pipeline cache: initialized empty");
+		log_init("ok", "initialized_empty", path);
 	}
 }
 
@@ -1912,38 +2244,120 @@ void PipelineCache::SaveIfDue() {
 	// six minutes instead of two. It still runs: a session whose background compiles never pause (a new area, the first
 	// cutscenes) would otherwise save nothing until a normal shutdown, and an abnormal end would lose every pipeline
 	// compiled in it.
-	if (m_precompiler != nullptr && m_precompiler->Busy()) {
+	const bool precompiler_busy = (m_precompiler != nullptr && m_precompiler->Busy());
+	if (precompiler_busy) {
 		if (now - m_last_save < std::chrono::minutes(6)) {
 			return;
 		}
+	}
+	// ASTRA-63 Block B: defer periodic SaveIfDue BEFORE touching m_last_save, exchange(0), counters or TakeMarked.
+	if (m_defer_periodic_save) {
+		if (m_defer_origin.time_since_epoch().count() == 0) {
+			m_defer_origin = now;
+		}
+		const uint64_t elapsed_s = static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::seconds>(now - m_defer_origin).count());
+		const bool defer_active =
+		    (m_defer_window_sec == 0) ||
+		    (now - m_defer_origin < std::chrono::seconds(m_defer_window_sec));
+		const uint64_t pipes_peek       = m_pipelines_since_save.load(std::memory_order_acquire);
+		const uint32_t precompiled_peek = m_precompiled_since_save.load(std::memory_order_acquire);
+		const bool     warm_pending     = (m_warm != nullptr && m_warm->HasPendingMarked());
+		if (defer_active) {
+			if (!m_defer_logged_due) {
+				m_defer_logged_due = true;
+				std::fprintf(stderr,
+				             "PCACHE_DEFER event=due pipelines=%" PRIu64 " precompiled=%u"
+				             " warm_pending=%d busy=%d window_sec=%" PRIu64 " elapsed_s=%" PRIu64 "\n",
+				             pipes_peek, precompiled_peek, warm_pending ? 1 : 0, precompiler_busy ? 1 : 0,
+				             m_defer_window_sec, elapsed_s);
+				std::fflush(stderr);
+			}
+			if (!m_defer_logged_deferred && (pipes_peek > 0 || precompiled_peek > 0 || warm_pending)) {
+				m_defer_logged_deferred = true;
+				std::fprintf(stderr,
+				             "PCACHE_DEFER event=deferred pipelines=%" PRIu64 " precompiled=%u"
+				             " warm_pending=%d window_sec=%" PRIu64 " elapsed_s=%" PRIu64 "\n",
+				             pipes_peek, precompiled_peek, warm_pending ? 1 : 0, m_defer_window_sec, elapsed_s);
+				std::fflush(stderr);
+			}
+			return;
+		}
+		if (m_defer_logged_deferred && !m_defer_window_expired_logged) {
+			m_defer_window_expired_logged = true;
+			std::fprintf(stderr,
+			             "PCACHE_DEFER event=due reason=window_expired pipelines=%" PRIu64
+			             " precompiled=%u warm_pending=%d window_sec=%" PRIu64 " elapsed_s=%" PRIu64 "\n",
+			             pipes_peek, precompiled_peek, warm_pending ? 1 : 0, m_defer_window_sec, elapsed_s);
+			std::fflush(stderr);
+		}
+	}
+	if (precompiler_busy) {
 		std::fprintf(stderr, "PIPELINE_CACHE saving while the precompiler is busy\n");
 	}
 	m_last_save = now;
 	// Nothing new to keep: the periodic save rewrote ~1.5 GB on the GPU thread (a 1.5 s hitch).
-	const auto precompiled = m_precompiled_since_save.exchange(0);
-	if (m_pipelines_since_save == 0 && precompiled == 0) {
+	if (!HasPendingDirtyUnlocked()) {
 		return;
 	}
-	Save(true);
+	Save(true, "periodic");
 }
 
-bool PipelineCache::Save(bool background) {
+bool PipelineCache::Save(bool background, const char* cause) {
 	if (m_driver_cache == nullptr) {
 		return false;
 	}
+	std::unique_lock save_lock(m_save_mutex);
+	return SaveLocked(save_lock, background, cause);
+}
+
+bool PipelineCache::SaveLocked(std::unique_lock<std::mutex>& /*save_lock*/, bool background, const char* cause) {
+	if (m_driver_cache == nullptr) {
+		return false;
+	}
+	const bool log_defer = m_defer_periodic_save || DiagM15PcacheEnabled();
 	if (m_save_thread.joinable()) {
+		if (log_defer) {
+			std::fprintf(stderr, "PCACHE_DEFER event=join background=%d\n", background ? 1 : 0);
+			std::fflush(stderr);
+		}
 		m_save_thread.join();
 	}
-	m_pipelines_since_save = 0;
+	const uint64_t dirty_pipes = m_pipelines_since_save.exchange(0, std::memory_order_acq_rel);
+	const uint32_t dirty_pre   = m_precompiled_since_save.exchange(0, std::memory_order_acq_rel);
+	const uint64_t dirty_total = dirty_pipes + dirty_pre;
 
 	// Fetch, hash, write and rename on a background thread for periodic saves (vkGetPipelineCacheData
 	// may run while other threads create pipelines with the cache; serializing ~1.7 GB took ~1.5 s).
 	// The warm list: the pipelines created before this point are in the data fetched below.
 	std::vector<uint64_t> warm_entries;
 	if (m_warm != nullptr) warm_entries = m_warm->TakeMarked();
-	auto write = [device = m_graphics.device, cache = m_driver_cache, path = m_driver_cache_path,
+	const size_t warm_count = warm_entries.size();
+
+	// S1-SAVE (ASTRA-63): skip clean saves even at published_gen == 0 when neither counters nor warm have debt.
+	if (dirty_total == 0 && warm_count == 0) {
+		const uint64_t pub_gen = m_published_generation.load(std::memory_order_acquire);
+		std::fprintf(stderr, "PCACHE_SAVE skipped cause=%s published_gen=%llu dirty=0 warm=0\n",
+		             cause != nullptr ? cause : "unspecified", static_cast<unsigned long long>(pub_gen));
+		std::fflush(stderr);
+		return true;
+	}
+
+	const uint64_t attempt_gen = m_attempt_generation.fetch_add(1, std::memory_order_acq_rel) + 1u;
+	if (background) {
+		m_inflight_generation.store(attempt_gen, std::memory_order_release);
+	}
+	if (log_defer) {
+		std::fprintf(stderr,
+		             "PCACHE_DEFER event=start background=%d pipelines=%" PRIu64 " precompiled=%u warm=%zu attempt_gen=%" PRIu64 "\n",
+		             background ? 1 : 0, dirty_pipes, dirty_pre, warm_count, attempt_gen);
+		std::fflush(stderr);
+	}
+	auto write = [this, device = m_graphics.device, cache = m_driver_cache, path = m_driver_cache_path,
 	              signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()), warm = m_warm,
-	              warm_entries = std::move(warm_entries), cache_saved_bytes = m_cache_saved_bytes]() mutable {
+	              warm_entries = std::move(warm_entries), cache_saved_bytes = m_cache_saved_bytes,
+	              background, cause = std::string(cause != nullptr ? cause : "unspecified"), attempt_gen,
+	              dirty_pipes, dirty_pre, dirty_total, log_defer, diag_va = DiagM15PcacheEnabled()]() mutable {
 		uint64_t   saved_bytes = 0;
 		const auto save_begin  = std::chrono::steady_clock::now(); // KYTY_TRACE_STARTUP
 		double     fetch_ms    = 0.0;
@@ -1951,6 +2365,22 @@ bool PipelineCache::Save(bool background) {
 			size_t               size = 0;
 			vk::Result           result;
 			std::vector<uint8_t> payload;
+			uint64_t             buf_birth_ns = 0;
+			uint64_t             buf_vaddr    = 0;
+			uint64_t             buf_cap      = 0;
+			auto                 log_buf_free = [&]() {
+                if (diag_va && buf_vaddr != 0) {
+                    const uint64_t now_ns  = PcacheNowNs();
+                    const uint64_t life_ns = (now_ns >= buf_birth_ns ? now_ns - buf_birth_ns : 0);
+                    std::fprintf(stderr,
+                                 "DIAG_M15_VA qpc=%" PRIu64
+                                 " tag=save_buffer op=free vaddr=0x%016" PRIx64 " size=%" PRIu64
+                                 " offset=0x0 life_ns=%" PRIu64 "\n",
+                                 PcacheNowQpc(), buf_vaddr, buf_cap, life_ns);
+                    buf_vaddr = 0;
+                    buf_cap   = 0;
+                }
+            };
 			for (uint32_t attempt = 0; attempt < 3; attempt++) {
 				size   = 0;
 				result = device.getPipelineCacheData(cache, &size, nullptr);
@@ -1958,7 +2388,26 @@ bool PipelineCache::Save(bool background) {
 					break;
 				}
 				// Headroom: other threads (background compiles, the GPU thread) may add entries in between.
+				const uint64_t old_vaddr = buf_vaddr;
+				const uint64_t old_cap   = buf_cap;
 				payload.resize(size + (size_t {128} << 20u));
+				if (diag_va) {
+					const uint64_t new_vaddr = reinterpret_cast<uint64_t>(payload.data());
+					const uint64_t new_cap   = payload.capacity();
+					if (old_vaddr != 0 && (new_vaddr != old_vaddr || new_cap != old_cap)) {
+						log_buf_free();
+					}
+					if (buf_vaddr == 0) {
+						buf_birth_ns = PcacheNowNs();
+						buf_vaddr    = new_vaddr;
+						buf_cap      = new_cap;
+						std::fprintf(stderr,
+						             "DIAG_M15_VA qpc=%" PRIu64
+						             " tag=save_buffer op=alloc vaddr=0x%016" PRIx64 " size=%" PRIu64
+						             " offset=0x0 life_ns=0\n",
+						             PcacheNowQpc(), buf_vaddr, buf_cap);
+					}
+				}
 				size   = payload.size();
 				result = device.getPipelineCacheData(cache, &size, payload.data());
 				if (result != vk::Result::eIncomplete) {
@@ -1968,6 +2417,7 @@ bool PipelineCache::Save(bool background) {
 			if (result != vk::Result::eSuccess || size == 0) {
 				PipelineCacheLog("Vulkan pipeline cache: save failed ({}, {} bytes)",
 				                 vk::to_string(result), size);
+				log_buf_free();
 				return false;
 			}
 			payload.resize(size);
@@ -1977,6 +2427,7 @@ bool PipelineCache::Save(bool background) {
 			prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
 			if (!Common::File::CreateDirectories(path.parent_path())) {
 				PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
+				log_buf_free();
 				return false;
 			}
 			auto temp_path = path;
@@ -1994,21 +2445,81 @@ bool PipelineCache::Save(bool background) {
 			    !Common::AtomicReplaceFile(temp_path, path)) {
 				PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
 				                 Common::PathToString(path));
+				log_buf_free();
 				return false;
 			}
 			PipelineCacheLog("Vulkan pipeline cache: saved {} bytes to {}", payload.size(),
 			                 Common::PathToString(path));
+			const double total_save_ms = MillisecondsSince(save_begin);
+			std::fprintf(stderr,
+			             "PCACHE_SAVE bytes=%zu fetch_ms=%.0f total_ms=%.0f background=%d cause=%s attempt_gen=%llu "
+			             "published_gen=%llu dirty=%llu warm=%zu\n",
+			             payload.size(), fetch_ms, total_save_ms, background ? 1 : 0, cause.c_str(),
+			             static_cast<unsigned long long>(attempt_gen),
+			             static_cast<unsigned long long>(attempt_gen),
+			             static_cast<unsigned long long>(dirty_total), warm_entries.size());
+			std::fflush(stderr);
 			if (Common::StartupTrace::Enabled()) {
 				std::fprintf(stderr, "STARTUP_PCACHE_SAVE bytes=%zu fetch_ms=%.0f total_ms=%.0f\n", payload.size(),
-				             fetch_ms, MillisecondsSince(save_begin));
+				             fetch_ms, total_save_ms);
 				std::fflush(stderr);
 			}
 			saved_bytes = payload.size();
 			cache_saved_bytes->store(payload.size(), std::memory_order_relaxed);
+			log_buf_free();
 			return true;
 		}();
-		if (warm != nullptr) warm->Commit(std::move(warm_entries), written, saved_bytes);
-		return written;
+
+		// S1-SAVE: publish generation ONLY after successful write+replace; on failure restore dirty counters
+		// atomically without clobbering newly arrived pipelines/precompiles.
+		if (written) {
+			m_published_generation.store(attempt_gen, std::memory_order_release);
+			m_last_save_ok.store(true, std::memory_order_release);
+		} else {
+			if (dirty_pipes > 0) {
+				m_pipelines_since_save.fetch_add(dirty_pipes, std::memory_order_acq_rel);
+			}
+			if (dirty_pre > 0) {
+				m_precompiled_since_save.fetch_add(dirty_pre, std::memory_order_acq_rel);
+			}
+			m_last_save_ok.store(false, std::memory_order_release);
+			const uint64_t pub_gen = m_published_generation.load(std::memory_order_acquire);
+			std::fprintf(stderr,
+			             "PCACHE_SAVE failed cause=%s attempt_gen=%llu published_gen=%llu restored_pipes=%llu "
+			             "restored_pre=%u restored_warm=%zu background=%d\n",
+			             cause.c_str(), static_cast<unsigned long long>(attempt_gen),
+			             static_cast<unsigned long long>(pub_gen),
+			             static_cast<unsigned long long>(dirty_pipes), dirty_pre, warm_entries.size(),
+			             background ? 1 : 0);
+			std::fflush(stderr);
+		}
+
+		if (log_defer) {
+			const double total_ms = MillisecondsSince(save_begin);
+			std::fprintf(stderr,
+			             "PCACHE_DEFER event=end bytes=%" PRIu64 " outcome=%s fetch_ms=%.0f"
+			             " total_ms=%.0f background=%d\n",
+			             saved_bytes, written ? "ok" : "fail", fetch_ms, total_ms,
+			             background ? 1 : 0);
+			std::fflush(stderr);
+		}
+		const size_t committed_entries = warm_entries.size();
+		bool         warm_ok           = true;
+		if (warm != nullptr) {
+			warm_ok = warm->Commit(std::move(warm_entries), written, saved_bytes);
+			if (log_defer) {
+				std::fprintf(stderr,
+				             "PCACHE_DEFER event=warm_commit entries=%zu written=%d warm_ok=%d bytes=%" PRIu64 "\n",
+				             committed_entries, written ? 1 : 0, warm_ok ? 1 : 0, saved_bytes);
+				std::fflush(stderr);
+			}
+		}
+		const bool overall_ok = written && warm_ok;
+		m_last_save_ok.store(overall_ok, std::memory_order_release);
+		if (background) {
+			m_inflight_generation.store(0, std::memory_order_release);
+		}
+		return overall_ok;
 	};
 	if (background) {
 		m_save_thread = std::thread(std::move(write));
@@ -2336,6 +2847,7 @@ void PipelineCache::ResolveDispatchPrograms(RenderContext& renderer, const HW::C
                                             ResolvedStages& results) {
 	constexpr uint32_t DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS = 1u << 5u;
 	results.Reset();
+	results.log.guard_epoch = Common::AdoptEventGuard::BeginResolveEpoch();
 	// The real call returns before materializing for empty dispatches and null shaders, and PrepareProgram exits when the
 	// shader is not mapped or has more user SGPRs than exist.
 	if ((!indirect && (groups_x == 0 || groups_y == 0 || groups_z == 0)) || regs.cs_regs.data_addr == 0 ||
@@ -2366,6 +2878,7 @@ void PipelineCache::ResolveDispatchPrograms(RenderContext& renderer, const HW::C
 	results.adoptable          = !indirect;
 	uint32_t push_data_cursor  = 0;
 	m_program_cache->Resolve(renderer, params, input_info, push_data_cursor, results, program);
+	results.CheckVmAhead();
 	ReportResolveStats(results.count);
 }
 
@@ -2383,7 +2896,8 @@ void PipelineCache::ResolveGraphicsPrograms(RenderContext& renderer, const HW::V
                                             ShaderPixelInputInfo& pixel_info, const ShaderIndirectDrawInfo& indirect_draw,
                                             GraphicsPrograms& programs, ResolvedStages& results) {
 	results.Reset();
-	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
+	results.log.guard_epoch = Common::AdoptEventGuard::BeginResolveEpoch();
+	const bool tess_active  = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	const auto mapped      = [](uint64_t base) { return base == 0 || ShaderLookupMapped(base, nullptr, nullptr); };
 	// PrepareProgram stops the emulator at a shader that is not mapped: the execution thread's call decides (a draw that
 	// never gets there may leave one in the registers).
@@ -2414,6 +2928,7 @@ void PipelineCache::ResolveGraphicsPrograms(RenderContext& renderer, const HW::V
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
 		m_program_cache->Resolve(renderer, vertex_params[i], vertex_info[i], push_data_cursor, results, programs.vertex[i]);
 	}
+	results.CheckVmAhead();
 	ReportResolveStats(results.count);
 }
 
@@ -2424,6 +2939,11 @@ bool PipelineCache::AdoptResolvedPrograms(ResolvedStages& results) {
 		return false;
 	}
 	const bool adopted = m_program_cache->Adopt(results);
+	if (!adopted && results.reads_fast_assumed) {
+		results.log.guard_epoch    = 0u;
+		results.reads              = ResolvedStages::Reads::Unchecked;
+		results.reads_fast_assumed = false;
+	}
 	(adopted ? g_resolve_stats.adopted : g_resolve_stats.not_adopted).fetch_add(1, std::memory_order_relaxed);
 	return adopted;
 }
@@ -2526,6 +3046,11 @@ bool PipelineCache::AdoptResolvedProgramsChecked(ResolvedStages& results) {
 	const bool     fault    = predicted && PeekAdoptFaultEvery() != 0 && (st.keep + st.refind) % PeekAdoptFaultEvery() == 0;
 	const uint32_t refinds0 = t_adopt_refinds;
 	const bool     adopted  = m_program_cache->Adopt(results);
+	if (!adopted && results.reads_fast_assumed) {
+		results.log.guard_epoch    = 0u;
+		results.reads              = ResolvedStages::Reads::Unchecked;
+		results.reads_fast_assumed = false;
+	}
 	if (adopted && predicted) t_op_programs = true; // the operation's plan (translatorGuard.h)
 	if (adopted != predicted) {
 		st.bad++; // a compile predicted where Adopt found one, or the other way
@@ -2862,6 +3387,28 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 		return found;
 	}
 
+	if (m_precompiler != nullptr &&
+	    (ShaderPrecompiler::ScenePreloadEnabled() || ShaderPrecompiler::HotPreloadLimit() > 0u)) {
+		PrecompileGraphicsRecord pre_rec;
+		if (m_program_cache->PrecompileStageKeys(programs, ps_active, pre_rec)) {
+			pre_rec.rendering     = rendering;
+			pre_rec.vertex_input  = key.vertex_input;
+			pre_rec.static_params = static_params;
+			pre_rec.revision      = ShaderPrecompiler::Revision();
+			const uint64_t rkey   = pre_rec.Key();
+			m_precompiler->NoteRuntimeGraphicsUse(rkey);
+			auto adopted = std::make_unique<Pipeline>();
+			if (m_precompiler->TakePreloadedGraphics(rkey, *adopted)) {
+				adopted->last_used = static_cast<uint32_t>(DebugPresentCount().load());
+				std::unique_lock pipelines_lock(m_pipelines_mutex);
+				auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(adopted));
+				pipelines_lock.unlock();
+				EXIT_IF(!inserted);
+				return *iter->second;
+			}
+		}
+	}
+
 	if (graphics_debug_dump_enabled()) {
 		ShaderDbgDumpInputInfo(vs_input_info);
 		if (ps_active) {
@@ -2885,6 +3432,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 		precompile.revision      = ShaderPrecompiler::Revision();
 		m_precompiler->BeforeCompile(precompile.Key());
 	}
+	PipelineCreateResult create_res {};
 	LogPipelineTrace("CreatePipelineInternal begin", vs_id, ps_id);
 	{
 		ChunkCensus::t_pipelines++; // KYTY_TRACE_CHUNK_CENSUS (hole)
@@ -2892,14 +3440,19 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		CreatePipelineInternal(m_graphics, *cached, rendering, key.vertex_input, vertex_info,
-		                       ps_input_info, programs, static_params, m_driver_cache);
+		                       ps_input_info, programs, static_params, m_driver_cache, false, &create_res);
 	}
-	m_pipelines_since_save++;
+	if (!create_res.cache_hit) {
+		m_pipelines_since_save++;
+	} else {
+		g_pso_sync_stats.dirty_suppressed++;
+	}
 	LogPipelineTrace("CreatePipelineInternal done", vs_id, ps_id);
 
 	EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr);
 	EXIT_NOT_IMPLEMENTED(cached->pipeline_layout == nullptr);
-	if (precompile_record) {
+	if (precompile_record &&
+	    (!create_res.cache_hit || m_warm == nullptr || !m_warm->Contains(precompile.Key(), true))) {
 		m_precompiler->RecordPipeline(precompile);
 		if (m_warm != nullptr) m_warm->Mark(precompile.Key(), true);
 	}
@@ -2927,7 +3480,7 @@ struct TableAsyncStats {
 uint32_t TableAsyncThreads() {
 	static const uint32_t threads = [] {
 		const char* value = std::getenv("KYTY_PERF_TABLE_ASYNC_THREADS");
-		return value == nullptr ? 4u : static_cast<uint32_t>(std::clamp(std::atoi(value), 1, 16));
+		return value == nullptr ? 8u : static_cast<uint32_t>(std::clamp(std::atoi(value), 1, 16));
 	}();
 	return threads;
 }
@@ -2981,43 +3534,188 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 		stats.draws++;
 		return &found;
 	}
-	if (auto pending = m_table_pending.find(key); pending != m_table_pending.end()) {
-		auto& job = *pending->second;
-		if (!job.done.load(std::memory_order_acquire) || job.failed) {
-			if (job.failed && !job.failed_counted) {
+	auto note_no_skip_wait = []() {
+		static std::atomic<uint64_t> waited {0};
+		const uint64_t n = waited.fetch_add(1, std::memory_order_relaxed) + 1u;
+		if ((n & (n - 1u)) == 0u) {
+			std::fprintf(stderr, "NO_SKIP_DRAW_PSO waited=%llu\n", static_cast<unsigned long long>(n));
+			std::fflush(stderr);
+		}
+	};
+	std::shared_ptr<TableCompileJob> pending_job;
+	bool                             workers_stopped = false;
+	{
+		std::shared_lock pipelines_lock(m_pipelines_mutex);
+		workers_stopped = m_table_workers_stopped;
+		if (auto pending = m_table_pending.find(key); pending != m_table_pending.end()) {
+			pending_job = pending->second;
+		}
+	}
+	if (pending_job != nullptr) {
+		auto& job     = *pending_job;
+		bool  is_done = job.done.load(std::memory_order_acquire);
+		if (!is_done && !workers_stopped && Common::CutsceneVisual::FixNoSkipDrawPso()) {
+			note_no_skip_wait();
+			job.done.wait(false, std::memory_order_acquire);
+			is_done = true;
+		} else if (!is_done && !workers_stopped && PsoSyncCacheHitMode() == 2 &&
+		           job.precompile_record && m_warm != nullptr &&
+		           m_warm->Contains(job.precompile.Key(), true)) {
+			job.done.wait(false, std::memory_order_acquire);
+			is_done = true;
+		}
+		if (!is_done) {
+			if (failed != nullptr) *failed = false;
+			stats.fallback++;
+			return nullptr;
+		}
+		if (job.failed.load(std::memory_order_acquire)) {
+			if (!job.failed_counted) {
 				job.failed_counted = true;
 				stats.failed++;
 			}
-			if (failed != nullptr) *failed = job.failed;
+			if (failed != nullptr) *failed = true;
 			stats.fallback++;
 			return nullptr;
 		}
 		// Finished: taken as GetGraphicsPipeline keeps the pipeline it creates (recorded by its worker already).
-		m_pipelines_since_save++;
+		if (!job.cache_hit) {
+			m_pipelines_since_save++;
+		} else {
+			g_pso_sync_stats.dirty_suppressed++;
+		}
 		stats.ready++;
 		stats.worker_ms += job.ms;
 		auto finished       = std::move(job.pipeline);
 		finished->last_used = static_cast<uint32_t>(DebugPresentCount().load());
 		std::unique_lock pipelines_lock(m_pipelines_mutex);
-		m_table_pending.erase(pending);
+		m_table_pending.erase(key);
 		auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(finished));
 		pipelines_lock.unlock();
 		EXIT_IF(!inserted);
 		stats.draws++;
 		return iter->second.get();
 	}
-	stats.fallback++;
-	if (m_table_workers_stopped) return nullptr; // (shutting down: nothing more is queued)
-	if (m_table_workers == nullptr) {
-		m_table_workers = std::make_unique<TableCompileWorkers>(TableAsyncThreads());
-		std::fprintf(stderr, "PERF_TABLE_ASYNC workers=%u\n", TableAsyncThreads());
+	// Scene preload + hot core (KYTY_PSO_SCENE_PRELOAD=1 / KYTY_PSO_HOT_PRELOAD=<N>):
+	// adopt an already-built VkPipeline in ~1 us with zero skipped draws and zero dirty save marks.
+	if (m_precompiler != nullptr &&
+	    (ShaderPrecompiler::ScenePreloadEnabled() || ShaderPrecompiler::HotPreloadLimit() > 0u)) {
+		PrecompileGraphicsRecord pre_rec;
+		if (m_program_cache->PrecompileStageKeys(programs, ps_input_info != nullptr, pre_rec)) {
+			pre_rec.rendering     = key.rendering;
+			pre_rec.vertex_input  = key.vertex_input;
+			pre_rec.static_params = key.static_params;
+			pre_rec.revision      = ShaderPrecompiler::Revision();
+			const uint64_t rkey   = pre_rec.Key();
+			m_precompiler->NoteRuntimeGraphicsUse(rkey);
+			auto adopted = std::make_unique<Pipeline>();
+			if (m_precompiler->TakePreloadedGraphics(rkey, *adopted)) {
+				g_pso_sync_stats.dirty_suppressed++;
+				adopted->last_used = static_cast<uint32_t>(DebugPresentCount().load());
+				std::unique_lock pipelines_lock(m_pipelines_mutex);
+				auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(adopted));
+				pipelines_lock.unlock();
+				EXIT_IF(!inserted);
+				stats.draws++;
+				return iter->second.get();
+			}
+		}
 	}
+	// KYTY_PSO_SYNC_CACHE_HIT:
+	//   0 = off (legacy async)
+	//   1 = sync attempt with VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT (default)
+	//   2 = sync ONLY when recipe is already in m_warm, WITHOUT eFailOnPipelineCompileRequired
+	const int pso_sync_mode = PsoSyncCacheHitMode();
+	if (pso_sync_mode != 0 && m_driver_cache != nullptr) {
+		bool                     try_sync               = false;
+		bool                     use_fail_flag          = false;
+		bool                     precompile_record_sync = false;
+		PrecompileGraphicsRecord precompile_sync;
+		const bool               ps_active_sync = ps_input_info != nullptr;
+		if (pso_sync_mode == 1) {
+			try_sync      = m_graphics.pipeline_creation_cache_control_enabled;
+			use_fail_flag = true;
+		} else if (pso_sync_mode == 2) {
+			precompile_record_sync =
+			    m_precompiler != nullptr && ShaderPrecompiler::GraphicsEnabled() &&
+			    m_program_cache->PrecompileStageKeys(programs, ps_active_sync, precompile_sync);
+			if (precompile_record_sync) {
+				precompile_sync.rendering     = key.rendering;
+				precompile_sync.vertex_input  = key.vertex_input;
+				precompile_sync.static_params = key.static_params;
+				precompile_sync.revision      = ShaderPrecompiler::Revision();
+				try_sync = (m_warm != nullptr && m_warm->Contains(precompile_sync.Key(), true));
+			}
+			use_fail_flag = false;
+		}
+		if (try_sync) {
+			auto                 sync_pipe = std::make_unique<Pipeline>();
+			PipelineCreateResult create_res {};
+			const auto           sync_t0 = std::chrono::steady_clock::now();
+			CreatePipelineInternal(m_graphics, *sync_pipe, key.rendering, key.vertex_input, vertex_info,
+			                       ps_input_info, programs, key.static_params, m_driver_cache, use_fail_flag,
+			                       &create_res);
+			const double sync_ms =
+			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sync_t0).count();
+			if (sync_pipe->pipeline != nullptr && sync_pipe->pipeline_layout != nullptr) {
+				g_pso_sync_stats.hits++;
+				g_pso_sync_stats.total_ms += sync_ms;
+				g_pso_sync_stats.total_emu_ms += create_res.emu_ms;
+				g_pso_sync_stats.total_vk_ms += create_res.vk_ms;
+				g_pso_sync_stats.total_fb_ms += create_res.fb_ms;
+				if (sync_ms > g_pso_sync_stats.max_ms) g_pso_sync_stats.max_ms = sync_ms;
+				if (create_res.vk_ms > g_pso_sync_stats.max_vk_ms) g_pso_sync_stats.max_vk_ms = create_res.vk_ms;
+				if (create_res.cache_hit) {
+					g_pso_sync_stats.cache_hit_true++;
+					g_pso_sync_stats.dirty_suppressed++;
+				} else {
+					m_pipelines_since_save++;
+				}
+				if (pso_sync_mode == 1) {
+					precompile_record_sync =
+					    m_precompiler != nullptr && ShaderPrecompiler::GraphicsEnabled() &&
+					    m_program_cache->PrecompileStageKeys(programs, ps_active_sync, precompile_sync);
+					if (precompile_record_sync) {
+						precompile_sync.rendering     = key.rendering;
+						precompile_sync.vertex_input  = key.vertex_input;
+						precompile_sync.static_params = key.static_params;
+						precompile_sync.revision      = ShaderPrecompiler::Revision();
+					}
+				}
+				if (precompile_record_sync &&
+				    (m_warm == nullptr || !m_warm->Contains(precompile_sync.Key(), true))) {
+					m_precompiler->RecordPipeline(precompile_sync);
+					if (m_warm != nullptr) m_warm->Mark(precompile_sync.Key(), true);
+				}
+				sync_pipe->last_used = static_cast<uint32_t>(DebugPresentCount().load());
+				std::unique_lock pipelines_lock(m_pipelines_mutex);
+				auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(sync_pipe));
+				pipelines_lock.unlock();
+				EXIT_IF(!inserted);
+				stats.draws++;
+				return iter->second.get();
+			}
+			if (create_res.compile_required) {
+				g_pso_sync_stats.misses++;
+			} else {
+				g_pso_sync_stats.errs++;
+			}
+		}
+	}
+	stats.fallback++;
 	const bool ps_active = ps_input_info != nullptr;
-	auto       job       = std::make_shared<TableCompileJob>();
-	job->rendering       = key.rendering;
-	job->vertex_input    = key.vertex_input;
-	job->static_params   = key.static_params;
-	job->vertex_count    = static_cast<uint32_t>(vertex_info.size());
+	if (!vertex_info.empty() && vertex_info[0].stage.program != nullptr) {
+		const uint64_t vs_h = vertex_info[0].stage.program->shader_hash;
+		const uint64_t ps_h = (ps_active && ps_input_info->stage.program != nullptr)
+		                          ? ps_input_info->stage.program->shader_hash
+		                          : 0ull;
+		RecordShaderLead(vs_h, ps_active && ps_h != 0ull, ps_h);
+	}
+	auto job          = std::make_shared<TableCompileJob>();
+	job->rendering    = key.rendering;
+	job->vertex_input = key.vertex_input;
+	job->static_params = key.static_params;
+	job->vertex_count  = static_cast<uint32_t>(vertex_info.size());
 	EXIT_IF(job->vertex_count == 0 || job->vertex_count > job->vertex_info.size());
 	for (uint32_t i = 0; i < job->vertex_count; i++) {
 		job->vertex_info[i]                     = vertex_info[i];
@@ -3040,43 +3738,203 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 		job->precompile.static_params = key.static_params;
 		job->precompile.revision      = ShaderPrecompiler::Revision();
 	}
+	GraphicsPipelineKey job_key = key;
 	{
 		const std::unique_lock pipelines_lock(m_pipelines_mutex);
-		m_table_pending.emplace(std::move(key), job);
-	}
-	stats.queued++;
-	m_table_workers->Push([this, job] {
-		if (job->precompile_record) (void)m_precompiler->BeforeCompile(job->precompile.Key());
-		const auto begin = std::chrono::steady_clock::now();
-		CreatePipelineInternal(m_graphics, *job->pipeline, job->rendering, job->vertex_input,
-		                       std::span<const ShaderVertexInputInfo>(job->vertex_info.data(), job->vertex_count),
-		                       job->ps_active ? &job->ps_input_info : nullptr, job->programs, job->static_params,
-		                       m_driver_cache);
-		auto& made = *job->pipeline;
-		if (made.pipeline == nullptr || made.pipeline_layout == nullptr) {
-			// A background creation gives up where the GPU thread would exit (CreatePipelineInternal): what it left is
-			// destroyed, and the draws of this key stay on today's path.
-			if (made.pipeline != nullptr) m_graphics.device.destroyPipeline(made.pipeline, nullptr);
-			if (made.pipeline_layout != nullptr) m_graphics.device.destroyPipelineLayout(made.pipeline_layout, nullptr);
-			if (made.descriptor_set_layout != nullptr) {
-				m_graphics.device.destroyDescriptorSetLayout(made.descriptor_set_layout, nullptr);
-			}
-			made        = Pipeline {};
-			job->failed = true;
-			std::fprintf(stderr, "PERF_TABLE_ASYNC refused: vs=0x%016llx ps=0x%016llx (its draws take today's path)\n",
-			             static_cast<unsigned long long>(job->vertex_info[0].stage.program->shader_hash),
-			             static_cast<unsigned long long>(job->ps_active ? job->ps_input_info.stage.program->shader_hash
-			                                                            : 0ull));
-		} else if (job->precompile_record) {
-			// Recorded when made, not when a draw takes it: a pipeline no later draw took (219 in a 40-minute session)
-			// left its recorded stages without a pipeline record, so the next start never compiled them.
-			m_precompiler->RecordPipeline(job->precompile);
-			if (m_warm != nullptr) m_warm->Mark(job->precompile.Key(), true);
+		if (m_table_workers_stopped) return nullptr; // (shutting down: nothing more is queued)
+		if (m_table_workers == nullptr) {
+			m_table_workers = std::make_unique<TableCompileWorkers>(TableAsyncThreads());
+			std::fprintf(stderr, "PERF_TABLE_ASYNC workers=%u priority=NORMAL\n", TableAsyncThreads());
 		}
-		job->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-		job->done.store(true, std::memory_order_release);
-	});
+		if (auto existing = m_table_pending.find(job_key); existing != m_table_pending.end()) {
+			job = existing->second;
+		} else {
+			m_table_pending.emplace(job_key, job);
+			stats.queued++;
+			m_table_workers->Push([this, job] {
+				if (job->precompile_record) (void)m_precompiler->BeforeCompile(job->precompile.Key());
+				const auto begin = std::chrono::steady_clock::now();
+				PipelineCreateResult create_res {};
+				CreatePipelineInternal(m_graphics, *job->pipeline, job->rendering, job->vertex_input,
+				                       std::span<const ShaderVertexInputInfo>(job->vertex_info.data(), job->vertex_count),
+				                       job->ps_active ? &job->ps_input_info : nullptr, job->programs, job->static_params,
+				                       m_driver_cache, false, &create_res);
+				job->cache_hit = create_res.cache_hit;
+				auto& made = *job->pipeline;
+				if (made.pipeline == nullptr || made.pipeline_layout == nullptr) {
+					if (made.pipeline != nullptr) m_graphics.device.destroyPipeline(made.pipeline, nullptr);
+					made = Pipeline {};
+					job->failed.store(true, std::memory_order_release);
+					std::fprintf(stderr, "PERF_TABLE_ASYNC refused: vs=0x%016llx ps=0x%016llx (its draws take today's path)\n",
+					             static_cast<unsigned long long>(job->vertex_info[0].stage.program->shader_hash),
+					             static_cast<unsigned long long>(job->ps_active ? job->ps_input_info.stage.program->shader_hash
+					                                                            : 0ull));
+				} else if (job->precompile_record &&
+				           (!create_res.cache_hit || m_warm == nullptr || !m_warm->Contains(job->precompile.Key(), true))) {
+					m_precompiler->RecordPipeline(job->precompile);
+					if (m_warm != nullptr) m_warm->Mark(job->precompile.Key(), true);
+				}
+				job->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+				job->done.store(true, std::memory_order_release);
+				job->done.notify_all();
+			});
+		}
+	}
+	if (Common::CutsceneVisual::FixNoSkipDrawPso()) {
+		static const bool trace_pso_first_use = [] {
+			const char* v = std::getenv("KYTY_TRACE_PSO_FIRST_USE");
+			return v != nullptr && v[0] == '1';
+		}();
+		const auto wait_begin = trace_pso_first_use ? std::chrono::steady_clock::now()
+		                                            : std::chrono::steady_clock::time_point {};
+		note_no_skip_wait();
+		job->done.wait(false, std::memory_order_acquire);
+		if (trace_pso_first_use) {
+			const double wait_ms = std::chrono::duration<double, std::milli>(
+			                           std::chrono::steady_clock::now() - wait_begin)
+			                           .count();
+			static uint64_t s_unique_idx     = 0;
+			static double   s_total_wait_ms  = 0.0;
+			static double   s_top256_wait_ms = 0.0;
+			static double   s_top512_wait_ms = 0.0;
+			++s_unique_idx;
+			s_total_wait_ms += wait_ms;
+			if (s_unique_idx <= 256u) s_top256_wait_ms += wait_ms;
+			if (s_unique_idx <= 512u) s_top512_wait_ms += wait_ms;
+			const uint64_t recipe_key = job->precompile_record ? job->precompile.Key() : 0ull;
+			const bool     in_warm    = (recipe_key != 0ull && m_warm != nullptr) && m_warm->Contains(recipe_key, true);
+			if (s_unique_idx <= 64u || wait_ms >= 2.0 || (s_unique_idx % 256u) == 0u) {
+				std::fprintf(stderr,
+				             "PSO_FIRST_USE idx=%llu frame=%u recipe=0x%016llx warm=%d wait_ms=%.2f create_ms=%.2f\n",
+				             static_cast<unsigned long long>(s_unique_idx),
+				             static_cast<unsigned>(DebugPresentCount().load(std::memory_order_relaxed)),
+				             static_cast<unsigned long long>(recipe_key), in_warm ? 1 : 0, wait_ms, job->ms);
+			}
+			if ((s_unique_idx % 256u) == 0u) {
+				std::fprintf(stderr,
+				             "PSO_FIRST_USE_SUMMARY unique=%llu total_wait_ms=%.1f top256_wait_ms=%.1f "
+				             "top512_wait_ms=%.1f\n",
+				             static_cast<unsigned long long>(s_unique_idx), s_total_wait_ms, s_top256_wait_ms,
+				             s_top512_wait_ms);
+				std::fflush(stderr);
+			}
+		}
+		if (job->failed.load(std::memory_order_acquire)) {
+			if (!job->failed_counted) {
+				job->failed_counted = true;
+				stats.failed++;
+			}
+			if (failed != nullptr) *failed = true;
+			return nullptr;
+		}
+		if (!job->cache_hit) {
+			m_pipelines_since_save++;
+		} else {
+			g_pso_sync_stats.dirty_suppressed++;
+		}
+		stats.ready++;
+		stats.worker_ms += job->ms;
+		auto                finished     = std::move(job->pipeline);
+		finished->last_used              = static_cast<uint32_t>(DebugPresentCount().load());
+		GraphicsPipelineKey finished_key = job_key;
+		std::unique_lock    pipelines_lock(m_pipelines_mutex);
+		m_table_pending.erase(job_key);
+		auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(finished_key), std::move(finished));
+		pipelines_lock.unlock();
+		EXIT_IF(!inserted);
+		stats.draws++;
+		return iter->second.get();
+	}
 	return nullptr;
+}
+
+void PipelineCache::TryEnqueueAheadGraphicsPipeline(const GraphicsPipelineKey&             key,
+                                                    std::span<const ShaderVertexInputInfo> vertex_info,
+                                                    const ShaderPixelInputInfo*            ps_input_info,
+                                                    const GraphicsPrograms&                programs) {
+	if (!PsoAheadPrewarmEnabled() || !TableAsyncEnabled()) return;
+	if (vertex_info.empty() || vertex_info.size() > 3u) return;
+	{
+		std::shared_lock pipelines_lock(m_pipelines_mutex);
+		if (m_table_workers_stopped) return;
+		if (m_graphics_pipelines.contains(key) || m_table_pending.contains(key)) {
+			g_pso_sync_stats.ahead_already.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (m_table_workers != nullptr && m_table_workers->Queued() >= PsoAheadQueueLimit()) {
+			g_pso_sync_stats.ahead_skipped_busy.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+	const bool ps_active = ps_input_info != nullptr;
+	auto       job       = std::make_shared<TableCompileJob>();
+	job->rendering       = key.rendering;
+	job->vertex_input    = key.vertex_input;
+	job->static_params   = key.static_params;
+	job->vertex_count    = static_cast<uint32_t>(vertex_info.size());
+	for (uint32_t i = 0; i < job->vertex_count; i++) {
+		job->vertex_info[i]                     = vertex_info[i];
+		job->vertex_info[i].stage.resources     = &job->no_resources;
+		job->vertex_info[i].stage.stagef_record = nullptr;
+	}
+	job->ps_active = ps_active;
+	if (ps_active) {
+		job->ps_input_info                     = *ps_input_info;
+		job->ps_input_info.stage.resources     = &job->no_resources;
+		job->ps_input_info.stage.stagef_record = nullptr;
+	}
+	job->programs = programs;
+	job->precompile_record = m_precompiler != nullptr && ShaderPrecompiler::GraphicsEnabled() &&
+	                         m_program_cache->PrecompileStageKeys(programs, ps_active, job->precompile);
+	if (job->precompile_record) {
+		job->precompile.rendering     = key.rendering;
+		job->precompile.vertex_input  = key.vertex_input;
+		job->precompile.static_params = key.static_params;
+		job->precompile.revision      = ShaderPrecompiler::Revision();
+	}
+	bool pushed = false;
+	{
+		const std::unique_lock pipelines_lock(m_pipelines_mutex);
+		if (m_table_workers_stopped) return;
+		if (m_graphics_pipelines.contains(key) || m_table_pending.contains(key)) {
+			g_pso_sync_stats.ahead_already.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (m_table_workers != nullptr && m_table_workers->Queued() >= PsoAheadQueueLimit()) {
+			g_pso_sync_stats.ahead_skipped_busy.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (m_table_workers == nullptr) {
+			m_table_workers = std::make_unique<TableCompileWorkers>(TableAsyncThreads());
+			std::fprintf(stderr, "PERF_TABLE_ASYNC workers=%u priority=NORMAL\n", TableAsyncThreads());
+		}
+		m_table_pending.emplace(key, job);
+		m_table_workers->Push([this, job] {
+			if (job->precompile_record) (void)m_precompiler->BeforeCompile(job->precompile.Key());
+			const auto begin = std::chrono::steady_clock::now();
+			PipelineCreateResult create_res {};
+			CreatePipelineInternal(m_graphics, *job->pipeline, job->rendering, job->vertex_input,
+			                       std::span<const ShaderVertexInputInfo>(job->vertex_info.data(), job->vertex_count),
+			                       job->ps_active ? &job->ps_input_info : nullptr, job->programs, job->static_params,
+			                       m_driver_cache, false, &create_res);
+			job->cache_hit = create_res.cache_hit;
+			auto& made = *job->pipeline;
+			if (made.pipeline == nullptr || made.pipeline_layout == nullptr) {
+				if (made.pipeline != nullptr) m_graphics.device.destroyPipeline(made.pipeline, nullptr);
+				made = Pipeline {};
+				job->failed.store(true, std::memory_order_release);
+			} else if (job->precompile_record &&
+			           (!create_res.cache_hit || m_warm == nullptr || !m_warm->Contains(job->precompile.Key(), true))) {
+				m_precompiler->RecordPipeline(job->precompile);
+				if (m_warm != nullptr) m_warm->Mark(job->precompile.Key(), true);
+			}
+			job->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+			job->done.store(true, std::memory_order_release);
+			job->done.notify_all();
+		});
+		pushed = true;
+	}
+	if (pushed) g_pso_sync_stats.ahead_enqueued.fetch_add(1, std::memory_order_relaxed);
 }
 
 PipelineCache::Pipeline&
@@ -3100,21 +3958,41 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	}
 
 	auto cached = std::make_unique<Pipeline>();
+    if (m_precompiler && m_precompiler->CsTransfer()) {
+        auto rec=m_program_cache->precompile_stages.find(compute_program.id);
+        if (rec!=m_program_cache->precompile_stages.end() && rec->second.exact_cs &&
+            m_precompiler->TakeCompute(rec->second.key,rec->second.spirv_hash,*cached)) {
+            static const bool detailLog = [] { const auto* v = std::getenv("KYTY_DETAIL_RESOURCES"); return v && *v == '1'; }();
+            if (detailLog) {
+	            std::fprintf(stderr,"VILLAGE_CS key=%016llx frame=%u\n",(unsigned long long)rec->second.key,static_cast<unsigned>(DebugPresentCount().load()));
+            }
+            cached->last_used=static_cast<uint32_t>(DebugPresentCount().load());
+            auto [inserted,ok]=m_compute_pipelines.emplace(compute_program.id,std::move(cached));
+            EXIT_IF(!ok);
+            return *inserted->second;
+        }
+    }
+    bool cs_cache_hit = false;
 	{
 		ChunkCensus::t_pipelines++; // KYTY_TRACE_CHUNK_CENSUS (hole)
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, *cached, input_info, compute_program.module, m_driver_cache);
+		CreatePipelineInternal(m_graphics, *cached, input_info, compute_program.module, m_driver_cache, &cs_cache_hit);
 	}
-	m_pipelines_since_save++;
+	if (!cs_cache_hit) {
+		m_pipelines_since_save++;
+	} else {
+		g_pso_sync_stats.dirty_suppressed++;
+	}
 
 	EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr);
 	EXIT_NOT_IMPLEMENTED(cached->pipeline_layout == nullptr);
 	// The warm list: a recorded permutation's pipeline is in the driver cache now.
 	if (m_warm != nullptr) {
 		if (const auto found = m_program_cache->precompile_stages.find(compute_program.id);
-		    found != m_program_cache->precompile_stages.end()) {
+		    found != m_program_cache->precompile_stages.end() &&
+		    (!cs_cache_hit || !m_warm->Contains(found->second.key, false))) {
 			m_warm->Mark(found->second.key, false);
 		}
 	}
@@ -3136,22 +4014,45 @@ void PipelineCache::RecreateComputePipeline(Pipeline& pipeline, const ShaderComp
 }
 
 namespace {
-// About 5 minutes at 30 fps: an area the player left. A pipeline created again costs a driver-cache lookup (~1-5 ms).
-// KYTY_TEST_PIPELINE_IDLE_FRAMES=<n> (test only): another idle span, to run the re-creation path often in a short run.
+// R5 (1b): disable 5-minute idle pipeline eviction by default so previously compiled Vulkan pipelines stay live
+// in memory instead of being destroyed and recreated upon returning to an area.
+// KYTY_TEST_PIPELINE_IDLE_FRAMES=<n> (0 = disabled [default], >0 = evict after N unused frames, e.g. 9000).
 uint32_t PipelineIdleFrames() {
 	static const uint32_t frames = [] {
 		const char* value = std::getenv("KYTY_TEST_PIPELINE_IDLE_FRAMES");
-		return value != nullptr ? static_cast<uint32_t>(std::max(1, std::atoi(value))) : 9000u;
+		if (value == nullptr || value[0] == '\0') {
+			return 0u;
+		}
+		const int parsed = std::atoi(value);
+		return parsed > 0 ? static_cast<uint32_t>(parsed) : 0u;
 	}();
 	return frames;
 }
+// KYTY_PSO_LIVE_BUDGET=<N> (0 = disabled [default], >0 = keep at most N live VkPipelines via LRU eviction
+// of entries unused for at least 600 frames (~10 s), tuned for 32 GiB RAM setups).
+uint32_t PipelineLiveBudget() {
+	static const uint32_t budget = [] {
+		const char* value = std::getenv("KYTY_PSO_LIVE_BUDGET");
+		if (value == nullptr || value[0] == '\0') {
+			return 0u;
+		}
+		const int parsed = std::atoi(value);
+		return parsed > 0 ? static_cast<uint32_t>(parsed) : 0u;
+	}();
+	return budget;
+}
 // The sweep walks both maps at most every this many frames (or the idle span, if shorter).
-constexpr uint32_t PipelineSweepFrames = 300;
+constexpr uint32_t PipelineSweepFrames     = 300;
+constexpr uint32_t PipelineBudgetMinIdle   = 600;
 } // namespace
 
 void PipelineCache::EvictIdlePipelines(CommandScheduler& scheduler) {
-	const auto now = static_cast<uint32_t>(DebugPresentCount().load());
-	if (now - m_last_eviction < std::min(PipelineSweepFrames, PipelineIdleFrames())) return;
+	const uint32_t idle_frames = PipelineIdleFrames();
+	const uint32_t live_budget = PipelineLiveBudget();
+	if (idle_frames == 0u && live_budget == 0u) return;
+	const auto     now   = static_cast<uint32_t>(DebugPresentCount().load());
+	const uint32_t every = idle_frames > 0u ? std::min(PipelineSweepFrames, idle_frames) : PipelineSweepFrames;
+	if (now - m_last_eviction < every) return;
 	m_last_eviction = now;
 	struct Retired {
 		vk::Pipeline                 pipeline;
@@ -3159,24 +4060,46 @@ void PipelineCache::EvictIdlePipelines(CommandScheduler& scheduler) {
 		vk::DescriptorSetLayout      set_layout;
 		vk::DescriptorUpdateTemplate push_template;
 	};
-	std::vector<Retired> retired;
-	size_t               live  = 0;
-	const auto           sweep = [&](auto& map) {
+	struct Candidate {
+		Pipeline* ptr;
+		uint32_t  last_used;
+	};
+	std::vector<Retired>   retired;
+	std::vector<Candidate> candidates;
+	size_t                 live  = 0;
+	const auto             sweep = [&](auto& map) {
         for (auto& [key, pointer]: map) {
             auto& p = *pointer;
             if (p.pipeline == nullptr) continue;
-            if (now - p.last_used < PipelineIdleFrames()) {
-                live++;
+            const uint32_t age = now - p.last_used;
+            if (idle_frames > 0u && age >= idle_frames) {
+                retired.push_back({p.pipeline, p.pipeline_layout, p.descriptor_set_layout, p.push_template});
+                const auto last_used = p.last_used;
+                p                    = Pipeline {};
+                p.last_used          = last_used;
                 continue;
             }
-            retired.push_back({p.pipeline, p.pipeline_layout, p.descriptor_set_layout, p.push_template});
-            const auto last_used = p.last_used;
-            p                    = Pipeline {};
-            p.last_used          = last_used;
+            live++;
+            if (live_budget > 0u && age >= PipelineBudgetMinIdle) {
+                candidates.push_back({&p, p.last_used});
+            }
         }
 	};
 	sweep(m_graphics_pipelines);
 	sweep(m_compute_pipelines);
+	if (live_budget > 0u && live > live_budget && !candidates.empty()) {
+		const size_t need = std::min(live - live_budget, candidates.size());
+		std::nth_element(candidates.begin(), candidates.begin() + need, candidates.end(),
+		                 [](const Candidate& a, const Candidate& b) { return a.last_used < b.last_used; });
+		for (size_t i = 0; i < need; i++) {
+			auto& p = *candidates[i].ptr;
+			retired.push_back({p.pipeline, p.pipeline_layout, p.descriptor_set_layout, p.push_template});
+			const auto last_used = p.last_used;
+			p                    = Pipeline {};
+			p.last_used          = last_used;
+		}
+		live -= need;
+	}
 	if (retired.empty()) return;
 	m_evicted += retired.size();
 	if (PerfEnabled()) {
@@ -3189,8 +4112,6 @@ void PipelineCache::EvictIdlePipelines(CommandScheduler& scheduler) {
 		for (const auto& r: retired) {
 			device.destroyPipeline(r.pipeline, nullptr);
 			if (r.push_template != nullptr) device.destroyDescriptorUpdateTemplate(r.push_template, nullptr);
-			if (r.layout != nullptr) device.destroyPipelineLayout(r.layout, nullptr);
-			if (r.set_layout != nullptr) device.destroyDescriptorSetLayout(r.set_layout, nullptr);
 		}
 	});
 }

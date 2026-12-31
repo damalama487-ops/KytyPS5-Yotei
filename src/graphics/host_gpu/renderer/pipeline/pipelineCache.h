@@ -1,3 +1,4 @@
+// Modified 2026-12-20: S1-SAVE generation split + M15 Block B deferral fields (GPL-2.0-only).
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINECACHE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINECACHE_H_
 
@@ -155,7 +156,7 @@ public:
 	~PipelineCache();
 	KYTY_CLASS_NO_COPY(PipelineCache);
 	// True when the driver cache was written; a background save returns true once its thread is started.
-	bool Save(bool background = false);
+	bool Save(bool background = false, const char* cause = "unspecified");
 	void FlushForQuickExit();
 	void SaveIfDue();
 	// --precompile-only (WindowPrecompileOnly): starts the background compiles of the journals at once on `threads`
@@ -330,6 +331,10 @@ public:
 	// entries are never removed); the other classes go in order (today's GetGraphicsPipeline[Async]).
 	enum class PipelineFind : uint8_t { Found, Evicted, PendingDone, Pending, Missing, Count };
 	[[nodiscard]] std::pair<Pipeline*, PipelineFind> FindGraphicsPipeline(const GraphicsPipelineKey& key, bool read_object = true) const;
+	void TryEnqueueAheadGraphicsPipeline(const GraphicsPipelineKey&             key,
+	                                     std::span<const ShaderVertexInputInfo> vertex_info,
+	                                     const ShaderPixelInputInfo*            ps_input_info,
+	                                     const GraphicsPrograms&                programs);
 	// (read_object false, N5.1: a resolve helper - the entry only, Found when it is in the map; the commit checks the object)
 	// N4.3: a plan's pipeline taken as GetGraphicsPipeline[Async] takes a found one (housekeeping, last_used); null when its
 	// objects were given back (today's lookup recreates them).
@@ -338,12 +343,28 @@ public:
 
 private:
 
+	[[nodiscard]] bool HasPendingDirtyUnlocked() const;
+	bool               SaveLocked(std::unique_lock<std::mutex>& save_lock, bool background, const char* cause);
+
 	GraphicContext&               m_graphics;
 	std::unique_ptr<ProgramCache> m_program_cache;
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::chrono::steady_clock::time_point m_last_save {};
-	uint64_t                      m_pipelines_since_save = 0; // created since the last driver-cache save
+	std::atomic<uint64_t>         m_pipelines_since_save {0}; // created since the last driver-cache save
+	// S1-SAVE (ASTRA-63): separate attempt, in-flight, and actually published generations.
+	std::atomic<uint64_t>         m_attempt_generation {0};
+	std::atomic<uint64_t>         m_inflight_generation {0};
+	std::atomic<uint64_t>         m_published_generation {0}; // advanced ONLY after AtomicReplaceFile succeeds
+	std::atomic<bool>             m_last_save_ok {true};      // outcome of the last finished save (sync or bg)
+	std::mutex                    m_save_mutex;               // serializes synchronous/quick-exit/periodic saves
 	std::thread                   m_save_thread;              // background write of a periodic save
+	// ASTRA-63 Block B: optional deferral of periodic SaveIfDue (KYTY_DEFER_PERIODIC_PCACHE_SAVE=0|1).
+	std::chrono::steady_clock::time_point m_defer_origin {};
+	bool                                  m_defer_periodic_save         = false;
+	uint64_t                              m_defer_window_sec            = 0;
+	bool                                  m_defer_logged_due            = false;
+	bool                                  m_defer_logged_deferred       = false;
+	bool                                  m_defer_window_expired_logged = false;
 	// KYTY_SHADER_PRECOMPILE: background compiles of recorded compute permutations and graphics pipelines
 	// (shaderPrecompile.h).
 	std::unique_ptr<ShaderPrecompiler> m_precompiler;
@@ -372,13 +393,19 @@ private:
 	// KYTY_TRACE_MEM_CENSUS: driver-cache bytes loaded at start, and written by the last save (its thread stores it).
 	uint64_t                               m_cache_loaded_bytes = 0;
 	std::shared_ptr<std::atomic<uint64_t>> m_cache_saved_bytes  = std::make_shared<std::atomic<uint64_t>>(0);
+	std::atomic<bool>                      m_precompile_waited {false};
+	std::atomic<bool>                      m_precompile_cancel {false};
 
 	void InitializeDriverCache();
-	void StartBackgroundCompiles();
 	// What every request of a pipeline does first: StartBackgroundCompiles and SaveIfDue.
 	void PipelineHousekeeping();
 
 public:
+	// Starts background precompile and waits for it (must be called once outside renderer.GetMutex(), e.g. at
+	// ExecutionThread startup, so VideoOut can keep presenting the animated loading screen during warmup).
+	void StartBackgroundCompiles();
+	// Signals any in-progress StartBackgroundCompiles() wait loop to exit immediately (called before joining GuestGpu).
+	void CancelPrecompileWait();
 	// KYTY_SHADER_PRECOMPILE: joins the background compiles; RenderContext calls it before it destroys the
 	// bindless table they may use.
 	void StopBackgroundCompiles();
@@ -414,6 +441,14 @@ void LogPipelineTrace(const char* phase, uint64_t vertex_program_id, uint64_t pi
 // KYTY_TRACE_PERF: one "PERF shader_reuse" line (totals since the start) while the shader reuse is on
 // (shaderPrecompile.h).
 void ReportShaderReusePerf();
+struct PipelineCreateResult {
+	bool   compile_required = false;
+	bool   cache_hit        = false;
+	double emu_ms           = 0.0;
+	double vk_ms            = 0.0;
+	double fb_ms            = 0.0;
+};
+void DestroyCachedPipelineLayouts(vk::Device device);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const PipelineRenderingState&          rendering,
                             const PipelineVertexInputState&        vertex_input,
@@ -421,10 +456,13 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderPixelInputInfo*            ps_input_info,
                             const PipelineCache::GraphicsPrograms& programs,
                             const PipelineStaticParameters&        static_params,
-                            vk::PipelineCache                      driver_cache);
+                            vk::PipelineCache                      driver_cache,
+                            bool                                   fail_on_compile_required = false,
+                            PipelineCreateResult*                  out_result               = nullptr);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderComputeInputInfo& input_info,
-                            vk::ShaderModule compute_module, vk::PipelineCache driver_cache);
+                            vk::ShaderModule compute_module, vk::PipelineCache driver_cache,
+                            bool* out_cache_hit = nullptr);
 // Why the graphics CreatePipelineInternal would exit on this pipeline on this device, or null: a device feature it
 // needs or a value its state helpers reject. The stages' programs must be set. The background compiles
 // (shaderPrecompile.h) skip such records: their journal may hold another build's records.

@@ -1,10 +1,15 @@
+// Modified 2026-12-20: S1-REUSE atomic header publication, safe rotation, ENOSPC handling (GPL-2.0-only).
 #include "graphics/host_gpu/renderer/pipeline/reuseDisk.h"
 
+#include "common/pipelineCacheDir.h"
 #include "graphics/shader/recompiler/ir/passes/SrtTape.h"
 
 #include <xxhash.h>
 #include <zstd.h>
 
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -838,13 +843,67 @@ ReuseDisk::ReuseDisk(std::filesystem::path path, uint64_t identity): m_path(std:
 	const uint64_t full    = XXH3_64bits(words, sizeof(words));
 	std::error_code ec;
 	std::filesystem::create_directories(m_path.parent_path(), ec);
-	m_file         = std::fopen(m_path.string().c_str(), "r+b");
-	bool     fresh = m_file == nullptr;
+	// Seamless migration from legacy un-scoped <title>.reuse: if the identity-scoped file does not exist yet
+	// and legacy <title>.reuse matches our exact header (magic, version, full identity), rename it in place.
+	if (!std::filesystem::exists(m_path, ec)) {
+		const auto fname = m_path.filename().string();
+		const auto dot_r = fname.rfind(".reuse");
+		if (dot_r != std::string::npos && dot_r > 9 && fname[dot_r - 9] == '.') {
+			auto legacy_path = m_path;
+			legacy_path.replace_filename(fname.substr(0, dot_r - 9) + ".reuse");
+			if (std::filesystem::exists(legacy_path, ec)) {
+				if (std::FILE* lf = std::fopen(legacy_path.string().c_str(), "rb")) {
+					uint32_t lm = 0, lv = 0;
+					uint64_t ls = 0;
+					const bool match = std::fread(&lm, 4, 1, lf) == 1 && std::fread(&lv, 4, 1, lf) == 1 &&
+					                   std::fread(&ls, 8, 1, lf) == 1 && lm == FileMagic && lv == FileVersion &&
+					                   ls == full;
+					std::fclose(lf);
+					if (match) {
+						std::filesystem::rename(legacy_path, m_path, ec);
+					}
+				}
+			}
+		}
+	}
+	// S1-REUSE-WARM (ASTRA-63): distinguish genuinely missing file from I/O/permission/busy failure.
+	// Never treat an existing unreadable/busy file as missing and overwrite it; fall back to read-only when possible.
+	std::error_code exist_ec;
+	const bool      existed_before = std::filesystem::exists(m_path, exist_ec);
+	errno                          = 0;
+	m_file                         = std::fopen(m_path.string().c_str(), "r+b");
+	const int open_errno           = errno;
+	bool      fresh                = false;
+	bool      open_io_blocked      = false;
+	if (m_file == nullptr) {
+		if (existed_before || exist_ec || (open_errno != 0 && open_errno != ENOENT)) {
+			// Existing or inaccessible file: try read-only so valid cached entries remain readable.
+			m_file = std::fopen(m_path.string().c_str(), "rb");
+			if (m_file != nullptr) {
+				m_read_only = true;
+			} else {
+				open_io_blocked = true;
+			}
+		} else {
+			fresh = true;
+		}
+	}
 	uint32_t magic = 0, version = 0;
 	uint64_t stored = 0;
-	if (!fresh) {
-		fresh = std::fread(&magic, 4, 1, m_file) != 1 || std::fread(&version, 4, 1, m_file) != 1 ||
-		        std::fread(&stored, 8, 1, m_file) != 1 || magic != FileMagic || version != FileVersion || stored != full;
+	if (!fresh && m_file != nullptr) {
+		const bool hdr_ok = std::fread(&magic, 4, 1, m_file) == 1 && std::fread(&version, 4, 1, m_file) == 1 &&
+		                    std::fread(&stored, 8, 1, m_file) == 1 && magic == FileMagic && version == FileVersion &&
+		                    stored == full;
+		if (!hdr_ok) {
+			if (m_read_only) {
+				// Cannot rewrite in read-only mode; close cleanly without overwriting the existing file.
+				std::fclose(m_file);
+				m_file          = nullptr;
+				open_io_blocked = true;
+			} else {
+				fresh = true;
+			}
+		}
 	}
 	size_t damaged = 0;
 	if (!fresh) {
@@ -875,21 +934,130 @@ ReuseDisk::ReuseDisk(std::filesystem::path path, uint64_t identity): m_path(std:
 		}
 		m_end = pos;
 	}
-	if (fresh) {
-		if (m_file != nullptr) std::fclose(m_file);
-		m_file = std::fopen(m_path.string().c_str(), "w+b");
+	bool init_failed = open_io_blocked;
+	if (fresh && !open_io_blocked) {
 		if (m_file != nullptr) {
-			std::fwrite(&FileMagic, 4, 1, m_file);
-			std::fwrite(&FileVersion, 4, 1, m_file);
-			std::fwrite(&full, 8, 1, m_file);
-			std::fflush(m_file);
+			std::fclose(m_file);
+			m_file = nullptr;
 		}
-		m_end = 16;
+		m_end = 0;
 		m_index.clear();
 		m_plans.clear();
+
+		// S1-REUSE (ASTRA-63): write and verify the 16-byte header in a temporary file first, then publish atomically
+		// so an ENOSPC/I/O error never truncates a previous working .reuse file or triggers sibling rotation.
+		auto       tmp_path = m_path;
+		tmp_path += ".tmp_init";
+		bool header_committed = false;
+		if (std::FILE* tf = std::fopen(tmp_path.string().c_str(), "w+b")) {
+			const bool wrote = std::fwrite(&FileMagic, 4, 1, tf) == 1 &&
+			                   std::fwrite(&FileVersion, 4, 1, tf) == 1 &&
+			                   std::fwrite(&full, 8, 1, tf) == 1 && std::fflush(tf) == 0 && std::ferror(tf) == 0;
+			uint32_t rm = 0, rv = 0;
+			uint64_t rs = 0;
+			const bool verified = wrote && std::fseek(tf, 0, SEEK_SET) == 0 && std::fread(&rm, 4, 1, tf) == 1 &&
+			                      std::fread(&rv, 4, 1, tf) == 1 && std::fread(&rs, 8, 1, tf) == 1 &&
+			                      rm == FileMagic && rv == FileVersion && rs == full;
+			const bool closed = std::fclose(tf) == 0;
+			if (verified && closed && Common::AtomicReplaceFile(tmp_path, m_path)) {
+				m_file = std::fopen(m_path.string().c_str(), "r+b");
+				if (m_file != nullptr) {
+					uint32_t om = 0, ov = 0;
+					uint64_t os = 0;
+					if (std::fread(&om, 4, 1, m_file) == 1 && std::fread(&ov, 4, 1, m_file) == 1 &&
+					    std::fread(&os, 8, 1, m_file) == 1 && om == FileMagic && ov == FileVersion && os == full) {
+						header_committed = true;
+						m_end            = 16;
+					} else {
+						std::fclose(m_file);
+						m_file = nullptr;
+					}
+				}
+			}
+		}
+		if (!header_committed) {
+			std::error_code rm_ec;
+			std::filesystem::remove(tmp_path, rm_ec);
+			init_failed = true;
+		}
+
+		// Prune oldest verified identity-scoped <title>.<8hex>.reuse siblings ONLY after a verified atomic header commit.
+		if (header_committed) {
+			const auto fname = m_path.filename().string();
+			const auto dot_r = fname.rfind(".reuse");
+			if (dot_r != std::string::npos && dot_r > 9 && fname[dot_r - 9] == '.') {
+				const auto prefix = fname.substr(0, dot_r - 8); // "<title>."
+				auto is_hex8 = [](std::string_view sv) {
+					if (sv.size() != 8) return false;
+					for (char c: sv) {
+						const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+						if (!ok) return false;
+					}
+					return true;
+				};
+				auto is_verified_reuse_sibling = [](const std::filesystem::path& p) {
+					std::error_code st_ec;
+					const auto      st = std::filesystem::symlink_status(p, st_ec);
+					if (st_ec || st.type() == std::filesystem::file_type::symlink ||
+					    !std::filesystem::is_regular_file(st)) {
+						return false;
+					}
+					const uint64_t fsz = std::filesystem::file_size(p, st_ec);
+					if (st_ec || fsz < 16u) return false;
+					std::FILE* f = std::fopen(p.string().c_str(), "rb");
+					if (!f) return false;
+					uint32_t m = 0, v = 0, fm = 0;
+					uint64_t s  = 0;
+					bool     ok = std::fread(&m, 4, 1, f) == 1 && std::fread(&v, 4, 1, f) == 1 &&
+					              std::fread(&s, 8, 1, f) == 1 && m == FileMagic && v == FileVersion && s != 0;
+					if (ok && fsz > 16u) {
+						ok = (fsz >= 16u + HeadBytes) && std::fread(&fm, 4, 1, f) == 1 && fm == FrameMagic;
+					}
+					std::fclose(f);
+					return ok;
+				};
+				std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> siblings;
+				std::error_code iter_ec;
+				for (std::filesystem::directory_iterator it(m_path.parent_path(), iter_ec);
+				     !iter_ec && it != std::filesystem::directory_iterator(); it.increment(iter_ec)) {
+					const auto& p = it->path();
+					if (p == m_path) continue;
+					const auto s = p.filename().string();
+					if (s.size() != prefix.size() + 8 + 6 || !s.starts_with(prefix) || !s.ends_with(".reuse") ||
+					    !is_hex8(std::string_view(s).substr(prefix.size(), 8))) {
+						continue;
+					}
+					if (!is_verified_reuse_sibling(p)) continue;
+					std::error_code mt_ec;
+					const auto      mt = std::filesystem::last_write_time(p, mt_ec);
+					if (mt_ec) continue; // skip entries with unreadable mtime rather than sorting garbage
+					siblings.emplace_back(mt, p);
+				}
+				if (siblings.size() > 2u) {
+					std::sort(siblings.begin(), siblings.end(),
+					          [](const auto& a, const auto& b) { return a.first > b.first; });
+					const auto now_ft = std::filesystem::file_time_type::clock::now();
+					for (size_t i = 2; i < siblings.size(); ++i) {
+						// S1-REUSE-WARM: skip recently touched (<60s) or busy/locked sibling files explicitly.
+						if (siblings[i].first + std::chrono::seconds(60) > now_ft) continue;
+#ifdef _WIN32
+						{
+							HANDLE probe = CreateFileW(siblings[i].second.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+							                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+							if (probe == INVALID_HANDLE_VALUE) continue;
+							CloseHandle(probe);
+						}
+#endif
+						std::error_code del_ec;
+						std::filesystem::remove(siblings[i].second, del_ec);
+					}
+				}
+			}
+		}
 	}
 	std::fprintf(stderr, "SHADER_REUSE_DISK file=%s %s entries=%zu plans=%zu bytes=%llu%s\n", m_path.string().c_str(),
-	             fresh ? "started" : "loaded", m_index.size(), m_plans.size(), static_cast<unsigned long long>(m_end),
+	             init_failed ? "failed_init" : (m_read_only ? "loaded_ro" : (fresh ? "started" : "loaded")),
+	             m_index.size(), m_plans.size(), static_cast<unsigned long long>(m_end),
 	             damaged != 0 ? " (torn tail dropped)" : "");
 	std::fflush(stderr);
 }
@@ -900,7 +1068,7 @@ ReuseDisk::~ReuseDisk() {
 
 void ReuseDisk::Flush() {
 	std::lock_guard lock(m_mutex);
-	if (m_file != nullptr) std::fflush(m_file);
+	if (m_file != nullptr && !m_read_only) std::fflush(m_file);
 }
 
 bool ReuseDisk::Contains(uint64_t key) const {
@@ -923,13 +1091,18 @@ size_t ReuseDisk::Plans() const {
 	return m_plans.size();
 }
 
-bool ReuseDisk::ReadPayload(const Frame& frame, std::vector<uint32_t>& payload) {
-	uint64_t             hash = 0;
-	std::vector<uint8_t> stored(frame.bytes);
+bool ReuseDisk::ReadStoredBytesLocked(const Frame& frame, uint64_t& hash_out, std::vector<uint8_t>& stored_out) {
+	stored_out.resize(frame.bytes);
 	if (m_file == nullptr || _fseeki64(m_file, static_cast<int64_t>(frame.offset - 8), SEEK_SET) != 0 ||
-	    std::fread(&hash, 8, 1, m_file) != 1 || std::fread(stored.data(), 1, stored.size(), m_file) != stored.size()) {
+	    std::fread(&hash_out, 8, 1, m_file) != 1 ||
+	    std::fread(stored_out.data(), 1, stored_out.size(), m_file) != stored_out.size()) {
 		return false;
 	}
+	return true;
+}
+
+bool ReuseDisk::DecompressPayload(const Frame& frame, uint64_t hash, std::span<const uint8_t> stored,
+                                  std::vector<uint32_t>& payload) {
 	if (XXH3_64bits(stored.data(), stored.size()) != hash) return false;
 	payload.resize(frame.words);
 	const size_t size = ZSTD_decompress(payload.data(), payload.size() * 4u, stored.data(), stored.size());
@@ -953,13 +1126,26 @@ bool ReuseDisk::SplitPayload(std::span<const uint32_t> payload, Payload& out) {
 }
 
 bool ReuseDisk::Load(uint64_t key, std::vector<uint32_t>& spirv, IR::CompiledShaderInfo& info, double& translate_ms,
-                     double& compile_ms) {
-	std::vector<uint32_t> payload;
+                     double& compile_ms, Decoded* decoded) {
+	bool shared = false;
+	Frame                frame {};
+	uint64_t             hash = 0;
+	std::vector<uint8_t> stored;
 	{
 		std::lock_guard lock(m_mutex);
 		const auto      found = m_index.find(key);
-		if (found == m_index.end() || !ReadPayload(found->second, payload)) return false;
+		if (found == m_index.end()) return false;
+		frame = found->second;
+		// Индекс добавляется в конец файла. Сравнение идёт с блоком, найденным по точному ключу.
+        shared = decoded && decoded->owner == this && frame.offset == decoded->offset &&
+                 frame.bytes == decoded->bytes && frame.words == decoded->words.size();
+        if (!shared && !ReadStoredBytesLocked(frame, hash, stored)) return false;
 	}
+	std::vector<uint32_t> payload;
+	if (shared) {
+        payload = std::move(decoded->words);
+        decoded->owner = nullptr;
+    } else if (!DecompressPayload(frame, hash, stored, payload)) return false;
 	Payload parts;
 	if (!SplitPayload(payload, parts) || parts.spirv.empty()) return false;
 	spirv.assign(parts.spirv.begin(), parts.spirv.end());
@@ -968,16 +1154,85 @@ bool ReuseDisk::Load(uint64_t key, std::vector<uint32_t>& spirv, IR::CompiledSha
 	return DeserializeCompiledInfo(parts.info, info);
 }
 
-bool ReuseDisk::LoadPlan(uint64_t program, IR::ResourcePlan& plan) {
-	std::vector<uint32_t> payload;
+bool ReuseDisk::LoadPlan(uint64_t program, IR::ResourcePlan& plan, Decoded* decoded) {
+    if (decoded) *decoded = {};
+	Frame                frame {};
+	uint64_t             hash = 0;
+	std::vector<uint8_t> stored;
 	{
 		std::lock_guard lock(m_mutex);
 		const auto      found = m_plans.find(program);
-		if (found == m_plans.end() || !ReadPayload(found->second, payload)) return false;
+		if (found == m_plans.end()) return false;
+		frame = found->second;
+		if (!ReadStoredBytesLocked(frame, hash, stored)) return false;
 	}
+	std::vector<uint32_t> payload;
+	if (!DecompressPayload(frame, hash, stored, payload)) return false;
 	Payload parts;
 	if (!SplitPayload(payload, parts) || parts.plan.empty()) return false;
-	return DeserializePlan(parts.plan, plan);
+    if (!DeserializePlan(parts.plan, plan)) return false;
+    if (decoded && !parts.spirv.empty()) {
+        decoded->owner = this;
+        decoded->offset = frame.offset;
+        decoded->bytes = frame.bytes;
+        decoded->words = std::move(payload);
+    }
+    return true;
+}
+
+bool ReuseDisk::LoadWithPlan(uint64_t key, uint64_t program, bool want_plan, std::vector<uint32_t>& spirv,
+                             IR::CompiledShaderInfo& info, double& translate_ms, double& compile_ms, bool& plan_loaded,
+                             IR::ResourcePlan& plan_out) {
+	plan_loaded = false;
+	Frame                frame {};
+	Frame                plan_frame {};
+	bool                 have_plan_frame = false;
+	bool                 same_frame      = false;
+	uint64_t             hash            = 0;
+	uint64_t             plan_hash       = 0;
+	std::vector<uint8_t> stored;
+	std::vector<uint8_t> plan_stored;
+	{
+		std::lock_guard lock(m_mutex);
+		const auto      found = m_index.find(key);
+		if (found == m_index.end()) return false;
+		frame = found->second;
+		if (!ReadStoredBytesLocked(frame, hash, stored)) return false;
+		if (want_plan) {
+			if (const auto pf = m_plans.find(program); pf != m_plans.end()) {
+				plan_frame      = pf->second;
+				have_plan_frame = true;
+				same_frame      = (plan_frame.offset == frame.offset && plan_frame.bytes == frame.bytes &&
+				                   plan_frame.words == frame.words);
+				if (!same_frame && !ReadStoredBytesLocked(plan_frame, plan_hash, plan_stored)) {
+					have_plan_frame = false;
+				}
+			}
+		}
+	}
+	std::vector<uint32_t> payload;
+	if (!DecompressPayload(frame, hash, stored, payload)) return false;
+	Payload parts;
+	if (!SplitPayload(payload, parts) || parts.spirv.empty()) return false;
+	if (!DeserializeCompiledInfo(parts.info, info)) return false;
+	spirv.assign(parts.spirv.begin(), parts.spirv.end());
+	translate_ms = static_cast<double>(parts.translate_us) / 1000.0;
+	compile_ms   = static_cast<double>(parts.compile_us) / 1000.0;
+	if (want_plan && have_plan_frame) {
+		if (same_frame) {
+			if (!parts.plan.empty()) {
+				plan_loaded = DeserializePlan(parts.plan, plan_out);
+			}
+		} else {
+			std::vector<uint32_t> plan_payload;
+			Payload               plan_parts;
+			if (DecompressPayload(plan_frame, plan_hash, plan_stored, plan_payload) &&
+			    SplitPayload(plan_payload, plan_parts) && !plan_parts.plan.empty()) {
+				plan_loaded = DeserializePlan(plan_parts.plan, plan_out);
+			}
+		}
+	}
+	return true;
 }
 
 void ReuseDisk::Store(uint64_t key, uint64_t program, std::span<const uint32_t> spirv, const IR::CompiledShaderInfo& info,
@@ -1005,7 +1260,7 @@ void ReuseDisk::Store(uint64_t key, uint64_t program, std::span<const uint32_t> 
 	                        static_cast<uint32_t>(program >> 32u), has_plan ? 1u : 0u,
 	                        static_cast<uint32_t>(payload.size())};
 	std::lock_guard lock(m_mutex);
-	if (m_file == nullptr) return;
+	if (m_file == nullptr || m_read_only) return;
 	if (m_index.contains(key)) {
 		// Only a plan the file lacks is added: under a key of its own (no permutation looks it up).
 		if (!has_plan || m_plans.contains(program)) return;
@@ -1016,13 +1271,19 @@ void ReuseDisk::Store(uint64_t key, uint64_t program, std::span<const uint32_t> 
 	}
 	if (_fseeki64(m_file, static_cast<int64_t>(m_end), SEEK_SET) != 0) return;
 	const bool ok = std::fwrite(head, 4, 8, m_file) == 8 && std::fwrite(&hash, 8, 1, m_file) == 1 &&
-	                std::fwrite(stored.data(), 1, stored.size(), m_file) == stored.size();
-	if (!ok) return;
+	                std::fwrite(stored.data(), 1, stored.size(), m_file) == stored.size() &&
+	                std::fflush(m_file) == 0 && std::ferror(m_file) == 0;
+	if (!ok) {
+		// Disable further writes on ENOSPC/I/O error without advancing m_end or losing read access to prior entries.
+		std::fclose(m_file);
+		m_file      = std::fopen(m_path.string().c_str(), "rb");
+		m_read_only = true;
+		return;
+	}
 	const Frame frame {m_end + HeadBytes, static_cast<uint32_t>(bytes), static_cast<uint32_t>(payload.size())};
 	m_index[key] = frame;
 	if (has_plan) m_plans.try_emplace(program, frame);
 	m_end += HeadBytes + stored.size();
-	std::fflush(m_file); // the normal quit (std::quick_exit) closes no file
 }
 
 } // namespace Libs::Graphics

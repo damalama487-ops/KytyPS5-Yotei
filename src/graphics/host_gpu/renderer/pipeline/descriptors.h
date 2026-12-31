@@ -1,3 +1,4 @@
+// Modified 2026-12-21: R6 PreparedBindings sampler_source cache tag (GPL-2.0-only).
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DESCRIPTORS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DESCRIPTORS_H_
 
@@ -58,9 +59,10 @@ struct PreparedBindings {
 	std::vector<vk::Sampler>              samplers;
 	// The table sets (descriptors.cpp): the stage set used by this call (hit) or to complete with its views (store);
 	// the image registry epoch after the hit proof.
-	void*                                 table_hit    = nullptr;
-	void*                                 table_store  = nullptr;
-	uint64_t                              table_epoch  = 0;
+	void*                                 table_hit      = nullptr;
+	void*                                 table_store    = nullptr;
+	uint64_t                              table_epoch    = 0;
+	uint64_t                              sampler_source = 0;
 	std::vector<uint64_t>                 image_source; // the table sets: per image slot, the set version it was filled from (0: none)
 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
 	vk::DescriptorBufferInfo              flattened_srt;

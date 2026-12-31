@@ -57,6 +57,7 @@ public:
 			}
 		}
 	}
+	[[nodiscard]] size_t Size() const { return m_count; }
 	[[nodiscard]] bool Contains(uint64_t key) const {
 		if (key == kEmpty) return m_has_empty;
 		if (m_slots.empty()) return false;
@@ -287,7 +288,7 @@ public:
 	// The texture cache dropped a resolved image (reason: the cache operation, for the log): point
 	// its slots back at the placeholder and make its keys pending again, so a draw that still
 	// needs it asks for it anew.
-	void OnImageUnregistered(ImageId id, const char* reason = "other");
+	void OnImageUnregistered(ImageId id, const char* reason, uint64_t a, uint64_t bytes);
 
 	// CommitBindings: the heaps prepared since the last commit are read by commands recorded at
 	// this tick.
@@ -462,8 +463,9 @@ public:
 		std::vector<ImageId>         unwatched; // listed fully but not yet seen by a layout walk (re-listed until watched)
 		// The slot journal: its slots dropped since `slots` was set, one of its slots changed image or died
 		// since `images` was listed.
-		uint32_t              dead_slots   = 0;
-		bool                  images_dirty = true;
+		uint32_t              dead_slots      = 0;
+		bool                  images_dirty    = true;
+		bool                  images_remapped = false;
 		// Tables over 1 MiB: the bytes of its last check that read guest memory; a check
 		// whose guest bytes equal them in place needs no copy and hash (their hash: check_hash).
 		std::vector<uint32_t> check_words;
@@ -487,6 +489,9 @@ public:
 		// differential tables step 2: the slots the last difference translation took, refreshed at the
 		// next refresh instead of a pass over every slot.
 		std::vector<std::pair<uint32_t, uint32_t>> diff_new_slots;
+		// P2B (KYTY_PERF_ZM_BINDLESS_DIFF): O(K) incremental slot/owner tracking.
+		std::vector<uint32_t> diff_slot_refs;
+		std::vector<uint32_t> diff_slot_pos;
 	};
 	// A slot of the table path, by slot number (per image array).
 	// The fields a table refresh reads for every slot it visits come first, in one cache line.
@@ -622,6 +627,8 @@ public:
 	// without the table).
 	void UpdateTableOwners(Table& table, std::span<const std::pair<uint32_t, uint32_t>> old_slots, uint32_t new_stamp,
 	                       bool skip_kept = false);
+	void AttachTableSlot(Table& table, uint32_t slot, uint32_t generation);
+	void DetachTableSlot(Table& table, uint32_t slot, uint32_t generation);
 	// The slot's image turned out to be GPU-written: its owners refresh it at every draw from now on.
 	void NoteTableSlotGpuWritten(uint32_t binding, uint32_t slot);
 	// The journal's entries since the last call, as the named mark of their slots.

@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+// Modified 2026-12-20: S1-SAVE PrecompileWarmList::HasPendingMarked() (GPL-2.0-only).
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
 
 #include "common/archive.h"
@@ -9,6 +10,7 @@
 #include "common/logging/log.h"
 #include "common/pipelineCacheDir.h"
 #include "common/shaderEnv.h"
+#include "common/r3Diagnostics.h"
 #include "common/startupTrace.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -22,6 +24,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <csetjmp>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -34,6 +37,7 @@
 #include <type_traits>
 #include <unordered_set>
 #include <xxhash.h>
+#include <zstd.h>
 
 namespace Libs::Graphics {
 
@@ -98,6 +102,9 @@ constexpr size_t   GraphicsHeaderBytes = sizeof(GraphicsJournalMagic) + sizeof(u
 
 thread_local bool  g_background_thread = false;
 ShaderPrecompiler* g_quick_exit_target = nullptr; // the live precompiler, for the at_quick_exit handler
+std::mutex         g_scene_preload_mutex;
+ShaderPrecompiler* g_scene_preload_target = nullptr; // guarded by g_scene_preload_mutex
+std::atomic<bool>  g_scene_preload_active {false};
 // GetPrecompileProgress's values (written by Start, the workers and the last worker).
 struct ProgressAtomics {
 	std::atomic<bool>     started {false};
@@ -997,6 +1004,12 @@ struct ReuseStats {
 	std::atomic<uint64_t> disk_load_failed {0};
 	std::atomic<uint64_t> disk_checks {0};
 	std::atomic<uint64_t> disk_mismatches {0};
+	// Lazy disk-backed reuse (KYTY_PERF_SHADER_REUSE_LAZY=1).
+	std::atomic<uint64_t> lazy_skipped_warm {0};
+	std::atomic<uint64_t> lazy_compile_hits {0};
+	std::atomic<uint64_t> lazy_plan_hits {0};
+	std::atomic<uint64_t> lazy_load_us {0};
+	std::atomic<uint64_t> lazy_disk_hash_mismatch {0};
 };
 ReuseStats g_reuse;
 
@@ -1103,17 +1116,21 @@ bool IsBackgroundCompileThread() {
 	return g_background_thread;
 }
 
-void EnterBackgroundCompileThread(const char* name) {
+void EnterBackgroundCompileThread(const char* name, bool normal_priority) {
 	g_background_thread = true;
 	Common::Thread::SetCurrentName(name);
-	LowerCurrentThreadPriority();
+	if (!normal_priority) {
+		LowerCurrentThreadPriority();
+	}
 }
 
 bool ShaderReuseEnabled() {
 	static const bool enabled = [] {
 		// --precompile-only: no GPU thread takes a stored result, and jobs whose pipelines the driver cache holds
 		// already (warm list) are left out at load instead of being translated for the store.
-		const bool on = ShaderPrecompiler::Enabled() && !Config::PrecompileOnly();
+		const char* ir = std::getenv("KYTY_PERF_IR_DISK");
+        const bool seed_ir = ir && (std::string_view(ir)=="2" || std::string_view(ir)=="4");
+        const bool on = ShaderPrecompiler::Enabled() && (!Config::PrecompileOnly() || seed_ir);
 		if (on) {
 			std::fprintf(stderr, "Shader reuse on (store up to %zu MiB, KYTY_PERF_SHADER_REUSE_MB)\n", ReuseBudgetBytes() >> 20u);
 			std::fflush(stderr);
@@ -1121,6 +1138,42 @@ bool ShaderReuseEnabled() {
 		return on;
 	}();
 	return enabled;
+}
+
+bool ShaderReuseLazyEnabled() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_PERF_SHADER_REUSE_LAZY");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return enabled;
+}
+
+bool PrecompileSynthDefaultSpecEnabled() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_PRECOMPILE_SYNTH_DEFAULT_SPEC");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return enabled;
+}
+
+bool PrecompileSoftFailEnabled() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_PRECOMPILE_SOFT_FAIL");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return enabled;
+}
+
+size_t PrecompileMaxSpirvWords() {
+	static const size_t limit = []() -> size_t {
+		const char* v = std::getenv("KYTY_PRECOMPILE_MAX_SPIRV_WORDS");
+		if (v == nullptr || v[0] == '\0') return 0u;
+		char* end = nullptr;
+		const unsigned long long parsed = std::strtoull(v, &end, 10);
+		if (end == v || (end != nullptr && *end != '\0')) return 0u;
+		return static_cast<size_t>(parsed);
+	}();
+	return limit;
 }
 
 void ShaderReuseNoteUsed(double saved_ms) {
@@ -1148,6 +1201,14 @@ void ReportShaderReusePerf() {
 	             n(g_reuse.full_start), n(g_reuse.full_us) / 1000u, n(g_reuse.full_big), n(g_reuse.dropped_by[0]),
 	             n(g_reuse.dropped_by[1]), n(g_reuse.dropped_by[2]), n(g_reuse.stage_only_compiled),
 	             n(g_reuse.stage_only_queued));
+	if (ShaderReuseLazyEnabled()) {
+		std::fprintf(stderr,
+		             "SHADER_REUSE_LAZY_SUMMARY skipped_warm=%llu compile_hits=%llu plan_hits=%llu "
+		             "load_ms=%.2f hash_mismatch=%llu held_mib=%llu\n",
+		             n(g_reuse.lazy_skipped_warm), n(g_reuse.lazy_compile_hits), n(g_reuse.lazy_plan_hits),
+		             static_cast<double>(n(g_reuse.lazy_load_us)) / 1000.0, n(g_reuse.lazy_disk_hash_mismatch),
+		             n(g_reuse.held_bytes) >> 20u);
+	}
 }
 
 uint64_t PrecompileKey(ShaderType stage, uint64_t shader_hash, uint32_t user_data_count, uint32_t code_words,
@@ -1780,6 +1841,16 @@ uint64_t ShaderPrecompiler::Revision() {
 	return revision;
 }
 
+#include "irStore.inc"
+
+void ShaderPrecompiler::FinishIrPack(const std::atomic<bool>& stop) {
+    if (m_ir && Config::PrecompileOnly()) m_ir->finishPack(stop);
+}
+
+bool ShaderPrecompiler::RestoreIr(const PrecompileReuseIdentity& identity, ShaderRecompiler::TranslateResult& out) {
+    return m_ir && m_ir->restore(identity,out,true);
+}
+
 ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache driver_cache,
                                      std::filesystem::path journal, std::filesystem::path graphics_journal,
                                      std::atomic<uint32_t>& created, PrecompileWarmList* warm)
@@ -1797,19 +1868,30 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 	std::vector<Job>  graphics_jobs;
 	std::vector<Job>  stage_jobs;
 	LoadCompute(skipped, compute_jobs);
+	m_compute_record_index.reserve(m_compute_records.size());
+	for (uint32_t i = 0; i < static_cast<uint32_t>(m_compute_records.size()); i++) {
+		m_compute_record_index.emplace(m_compute_records[i].Key(), i);
+	}
 	if (GraphicsEnabled()) {
 		LoadGraphics(skipped, graphics_jobs, stage_jobs);
 	}
 	if (ShaderReuseEnabled() && ShaderReuseDiskMode() != 0) {
-		auto path = m_journal_path;
-		auto name = path.filename().string();
-		if (const auto at = name.find(".classes"); at != std::string::npos) name.resize(at);
-		path.replace_filename(name + ".reuse");
 		const auto&    properties = m_graphics.GetPhysicalDeviceProperties();
 		// (11.11: no executable hash - any rebuild discarded every translation; Revision() is the translator's.)
 		const uint64_t identity[] = {Revision(), EnvironmentFingerprint(),
 		                             DeviceFingerprint(m_graphics), properties.driverVersion};
-		m_disk = std::make_unique<ReuseDisk>(path, XXH3_64bits(identity, sizeof(identity)));
+		const uint64_t id_hash    = XXH3_64bits(identity, sizeof(identity));
+		auto           path       = m_journal_path;
+		auto           name       = path.filename().string();
+		if (const auto at = name.find(".classes"); at != std::string::npos) name.resize(at);
+		// Isolate .reuse per identity so switching mod/env profiles never wipes another profile's 590 MB cache.
+		path.replace_filename(fmt::format("{}.{:08x}.reuse", name, static_cast<uint32_t>(id_hash)));
+		m_disk = std::make_unique<ReuseDisk>(path, id_hash);
+		if (LazyDiskActive()) {
+			std::fprintf(stderr, "SHADER_REUSE_LAZY enabled=1 disk_entries=%zu disk_plans=%zu\n",
+			             m_disk->Entries(), m_disk->Plans());
+			std::fflush(stderr);
+		}
 	}
 	// The null share journal: the records are fixed now (m_stages is node-based).
 	for (const auto& record: m_compute_records) {
@@ -1819,7 +1901,23 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 		const auto& record = m_stages.at(key).record;
 		m_program_records[ProgramKey(RecordIdentity(record))].push_back(&record);
 	}
-	// Both kinds in proportion, each in its journal's order (the order an earlier run first needed them in): the
+    if (const char* flag=std::getenv("KYTY_PERF_IR_DISK");
+        flag && (std::string_view(flag)=="1" || (std::string_view(flag)=="2" && Config::PrecompileOnly()) ||
+                 (std::string_view(flag)=="3" && !Config::PrecompileOnly()) || std::string_view(flag)=="4") &&
+        m_disk && ShaderReuseDiskMode()==1 &&
+        Config::GetShaderLogDirection()==Config::LogDirection::Silent && !Config::GraphicsDebugDumpEnabled()) {
+        const uint64_t stamp[]={Revision(), EnvironmentFingerprint(), DeviceFingerprint(m_graphics),
+            m_graphics.GetPhysicalDeviceProperties().driverVersion, SchemaFingerprint(), GraphicsSchemaFingerprint()};
+        const auto id=XXH3_64bits(stamp,sizeof(stamp));
+        auto dir=m_journal_path;
+        dir+="."+HexKey(id)+".ir1";
+        const bool all=!Config::PrecompileOnly() && (*flag=='3' || *flag=='4');
+        const size_t budget=Config::PrecompileOnly()?0u:(all?IrStore::AllBytes:(64u<<20));
+        m_ir=std::make_unique<IrStore>(m_program_records,dir,id,budget,*flag=='2' || (*flag=='4' && Config::PrecompileOnly()),all,*flag=='4');
+    }
+    PrimeGraphicsReuse();
+    IndexCompute(compute_jobs);
+    // Both kinds in proportion, each in its journal's order (the order an earlier run first needed them in): the
 	// job whose position in its own list is earlier goes first.
 	size_t compute = 0;
 	size_t graphics_job = 0;
@@ -1836,16 +1934,461 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 	m_jobs.insert(m_jobs.end(), stage_jobs.begin(), stage_jobs.end());
 	// std::quick_exit (the normal quit) runs no destructors: the handler marks the in-flight jobs as interrupted
 	// by a quit, not by a crash.
+	if (ScenePreloadEnabled() || HotPreloadLimit() > 0u) {
+		m_graphics_record_index.reserve(m_graphics_records.size());
+		for (uint32_t i = 0; i < static_cast<uint32_t>(m_graphics_records.size()); i++) {
+			m_graphics_record_index.emplace(m_graphics_records[i].Key(), i);
+		}
+		auto spath = m_journal_path;
+		auto sname = spath.filename().string();
+		if (const auto at = sname.find(".classes"); at != std::string::npos) sname.resize(at);
+		spath.replace_filename(sname + ".scenes.pso");
+		m_scene_table_path = std::move(spath);
+		LoadSceneTable();
+		std::lock_guard slock(g_scene_preload_mutex);
+		g_scene_preload_target = this;
+		g_scene_preload_active.store(ScenePreloadEnabled(), std::memory_order_release);
+	}
 	g_quick_exit_target = this;
 	std::call_once(g_quick_exit_registered, [] { std::at_quick_exit(OnQuickExit); });
 }
 
+bool ShaderPrecompiler::ScenePreloadEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PSO_SCENE_PRELOAD");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return on;
+}
+
+uint32_t ShaderPrecompiler::HotPreloadLimit() {
+	static const uint32_t limit = [] {
+		const char* v = std::getenv("KYTY_PSO_HOT_PRELOAD");
+		if (v == nullptr || v[0] == '\0') return 0u;
+		const int n = std::atoi(v);
+		return n > 0 ? static_cast<uint32_t>(std::clamp(n, 0, 16000)) : 0u;
+	}();
+	return limit;
+}
+
+uint32_t ShaderPrecompiler::PreloadPoolMax() {
+	static const uint32_t mx = [] {
+		const char* v = std::getenv("KYTY_PSO_PRELOAD_POOL_MAX");
+		if (v == nullptr || v[0] == '\0') return 6000u;
+		const int n = std::atoi(v);
+		return static_cast<uint32_t>(std::clamp(n, 256, 20000));
+	}();
+	return mx;
+}
+
+bool ScenePreloadActive() {
+	return g_scene_preload_active.load(std::memory_order_acquire);
+}
+
+void NotifyAprFileFirstRead(std::string_view basename) {
+	if (!ScenePreloadActive()) return;
+	std::lock_guard slock(g_scene_preload_mutex);
+	if (g_scene_preload_target != nullptr) {
+		g_scene_preload_target->OnAprFileFirstRead(basename);
+	}
+}
+
+void ShaderPrecompiler::LoadSceneTable() {
+	std::ifstream in(m_scene_table_path);
+	if (!in.is_open()) {
+		std::fprintf(stderr, "PSO_SCENE_PRELOAD table=%s (not found; starting empty)\n",
+		             m_scene_table_path.string().c_str());
+		std::fflush(stderr);
+		return;
+	}
+	std::string line;
+	size_t      scene_count = 0;
+	size_t      key_count   = 0;
+	auto parse_hex = [](std::string_view tok, uint64_t& out) -> bool {
+		if (tok.empty()) return false;
+		uint64_t v = 0;
+		for (char c: tok) {
+			uint64_t d = 0;
+			if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+			else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(c - 'a' + 10);
+			else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(c - 'A' + 10);
+			else return false;
+			v = (v << 4u) | d;
+		}
+		out = v;
+		return true;
+	};
+	while (std::getline(in, line)) {
+		if (line.empty() || line[0] == '#') continue;
+		size_t pos = 0;
+		auto next_tok = [&]() -> std::string_view {
+			while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\r')) pos++;
+			const size_t start = pos;
+			while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t' && line[pos] != '\r') pos++;
+			return std::string_view(line.data() + start, pos - start);
+		};
+		const auto tag = next_tok();
+		if (tag == "@HOT") {
+			for (auto tok = next_tok(); !tok.empty(); tok = next_tok()) {
+				uint64_t k = 0;
+				if (parse_hex(tok, k)) m_scene_hot_keys.push_back(k);
+			}
+		} else if (tag == "SCENE") {
+			const auto sname = next_tok();
+			if (sname.empty()) continue;
+			const uint64_t sname_hash = XXH3_64bits(sname.data(), sname.size());
+			auto& vec = m_scene_table[std::string(sname)];
+			for (auto tok = next_tok(); !tok.empty(); tok = next_tok()) {
+				uint64_t k = 0;
+				if (parse_hex(tok, k)) {
+					if (m_recorded_scene_pairs.insert(sname_hash ^ (k * 0x9e3779b97f4a7c15ull)).second) {
+						vec.push_back(k);
+						key_count++;
+					}
+				}
+			}
+			if (!vec.empty()) scene_count++;
+		}
+	}
+	std::fprintf(stderr, "PSO_SCENE_PRELOAD loaded table=%s hot=%zu scenes=%zu scene_keys=%zu\n",
+	             m_scene_table_path.string().c_str(), m_scene_hot_keys.size(), scene_count, key_count);
+	std::fflush(stderr);
+}
+
+void ShaderPrecompiler::SaveSceneTableIfDirty() const {
+	if (m_scene_table_path.empty()) return;
+	std::vector<std::pair<std::string, std::vector<uint64_t>>> snapshot;
+	{
+		std::lock_guard lock(m_scene_rec_mutex);
+		if (!m_scene_table_dirty) return;
+		snapshot.reserve(m_scene_table.size());
+		for (const auto& [name, keys]: m_scene_table) {
+			if (!keys.empty()) snapshot.emplace_back(name, keys);
+		}
+	}
+	std::sort(snapshot.begin(), snapshot.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+	auto tmp = m_scene_table_path;
+	tmp += ".tmp";
+	if (std::FILE* f = std::fopen(tmp.string().c_str(), "wb")) {
+		std::fprintf(f, "# KYTY_SCENE_PSO v1\n");
+		if (!m_scene_hot_keys.empty()) {
+			std::fprintf(f, "@HOT");
+			for (const auto k: m_scene_hot_keys) std::fprintf(f, " %016llx", static_cast<unsigned long long>(k));
+			std::fprintf(f, "\n");
+		}
+		for (const auto& [name, keys]: snapshot) {
+			std::fprintf(f, "SCENE %s", name.c_str());
+			for (const auto k: keys) std::fprintf(f, " %016llx", static_cast<unsigned long long>(k));
+			std::fprintf(f, "\n");
+		}
+		std::fflush(f);
+		std::fclose(f);
+		std::error_code ec;
+		std::filesystem::rename(tmp, m_scene_table_path, ec);
+		if (ec) {
+			std::filesystem::remove(m_scene_table_path, ec);
+			ec.clear();
+			std::filesystem::rename(tmp, m_scene_table_path, ec);
+		}
+	}
+}
+
+void ShaderPrecompiler::EnqueuePreloadKeys(std::span<const uint64_t> keys) {
+	if (keys.empty() || m_warm == nullptr) return;
+	std::vector<std::pair<uint64_t, uint32_t>> candidates;
+	candidates.reserve(keys.size());
+	{
+		std::lock_guard plock(m_preload_mutex);
+		for (const auto key: keys) {
+			if (m_adopted_keys.contains(key) || m_preloaded_gfx.contains(key)) continue;
+			const auto it = m_graphics_record_index.find(key);
+			if (it == m_graphics_record_index.end()) continue;
+			if (!m_warm->Contains(key, true)) continue;
+			candidates.emplace_back(key, it->second);
+		}
+	}
+	if (candidates.empty()) return;
+	size_t added = 0;
+	{
+		std::lock_guard lock(m_mutex);
+		if (m_stop || m_quitting) return;
+		for (const auto& [key, rec_idx]: candidates) {
+			if (!m_preload_queued.insert(key).second) continue;
+			ForEachStage(m_graphics_records[rec_idx], [&](uint64_t sk) { m_stages[sk].users++; });
+			m_preload_queue.push_back(rec_idx);
+			added++;
+		}
+	}
+	if (added > 0) m_done.notify_all();
+}
+
+void ShaderPrecompiler::PrimeGraphicsReuse() {
+    const char* flag=std::getenv("KYTY_PERF_GFX_REUSE_RAM");
+    if (!flag || std::string_view(flag)!="1" || Config::PrecompileOnly() ||
+        !GraphicsEnabled() || !LazyDiskActive()) return;
+    const auto start=std::chrono::steady_clock::now();
+    // По одной задаче на программу. До публикации объекта записи журнала неизменны.
+    struct Group { uint64_t program; const std::vector<const PrecompileStageRecord*>* records; };
+    std::vector<Group> groups;
+    groups.reserve(m_program_records.size());
+    size_t ambiguous=0;
+    for (const auto& [program,refs]: m_program_records) {
+        if (refs.empty() || refs.front()->stage==ShaderType::Compute) continue;
+        const auto id=RecordIdentity(*refs.front());
+        if (!std::ranges::all_of(refs,[&](const auto* rec){return SameProgram(*rec,id);})) {
+            ++ambiguous;
+            continue;
+        }
+        groups.push_back({program,&refs});
+    }
+    // Не отнимаем у compute более половины бюджета. При нехватке работает обычный Lazy.
+    const size_t limit=std::min<size_t>(ReuseBudgetBytes()/2,2048ull<<20);
+    const auto revision=Revision();
+    std::atomic<size_t> cursor{0}, reserved{0}, rejected{0}, capped{0}, candidates{0};
+    auto worker=[&] {
+        for (;;) {
+            auto n=cursor.fetch_add(1,std::memory_order_relaxed);
+            if (n>=groups.size()) return;
+            const auto [program,records]=groups[n];
+            bool want_plan=m_disk->ContainsPlan(program);
+            for (const auto* rec: *records) {
+                const auto key=rec->Key();
+                if (!m_disk->Contains(key)) continue;
+                ++candidates;
+                std::vector<uint32_t> spirv;
+                CompiledInfo info{};
+                ResourcePlan plan;
+                double tr=0, comp=0;
+                bool got=false;
+                // Здесь сохраняем данные на CPU. Таблица bindless создаётся позже, до работы GPU.
+                if (!m_disk->LoadWithPlan(key,program,want_plan,spirv,info,tr,comp,got,plan) ||
+                    spirv.empty() || info.stage!=rec->stage || info.shader_hash!=rec->shader_hash ||
+                    (got && (plan.stage!=rec->stage || plan.shader_hash!=rec->shader_hash)) ||
+                    (rec->revision==revision && rec->spirv_hash!=XXH3_64bits(spirv.data(),spirv.size()*sizeof(uint32_t)))) {
+                    ++rejected;
+                    continue;
+                }
+                std::optional<ResourcePlan> held;
+                if (got) held.emplace(std::move(plan));
+                const size_t need=spirv.size()*sizeof(uint32_t)+InfoBytes(info)+(held ? PlanBytes(*held) : 0u);
+                size_t used=reserved.load(std::memory_order_relaxed);
+                while (need<=limit-used && !reserved.compare_exchange_weak(used,used+need,std::memory_order_relaxed)) {}
+                if (need>limit-used) { ++capped; continue; }
+                StoreReuse(*rec,key,program,std::move(held),std::move(spirv),info,tr,comp);
+                if (got) want_plan=false;
+            }
+        }
+    };
+    if (!groups.empty()) {
+        std::vector<std::thread> pool;
+        pool.reserve(13);
+        for (unsigned i=1;i<14;++i) pool.emplace_back(worker);
+        worker();
+        for (auto& th:pool) th.join();
+    }
+    const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    std::fprintf(stderr,"GFX_PRIME candidates=%zu kept=%zu plans=%zu rejected=%zu capped=%zu ambiguous=%zu bytes=%zu ms=%.3f\n",
+                 candidates.load(),m_reuse.size(),m_reuse_programs.size(),rejected.load(),capped.load(),ambiguous,m_reuse_bytes,ms);
+}
+
+void ShaderPrecompiler::IndexCompute(const std::vector<Job>& jobs) {
+    const char* mode = std::getenv("KYTY_CS_PACKAGE_POOL");
+    if (Config::PrecompileOnly() || !mode || (std::string_view(mode)!="1" && std::string_view(mode)!="2")) return;
+    m_cs_transfer = true;
+    if (*mode != '2' || !ScenePreloadEnabled() || !LazyDiskActive() || ShaderReuseDiskMode()!=1) return;
+    std::ifstream in(m_journal_path.parent_path() / "compute.packages");
+    std::string tag, name;
+    if (!(in >> tag) || tag!="XPPS_CS_V1") return;
+    std::unordered_map<uint64_t,std::vector<std::string>> sources;
+    uint64_t footer = 0;
+    while (in >> std::hex >> footer >> name) {
+        if (sources.size() > 40000 || name.size() > 256 || sources[footer].size() >= 1024) return;
+        sources[footer].push_back(name);
+    }
+    if (!in.eof()) return;
+    unsigned eligible=0;
+    for (const auto& job: jobs) {
+        if (job.state!=JobState::Queued || !job.warm) continue;
+        const auto& rec = m_compute_records[job.record];
+        if (rec.code.size()<12 || !rec.back_code.empty()) continue;
+        const uint32_t* tail = rec.code.data()+rec.code.size()-12;
+        if (std::memcmp(tail,"barefoot",8)!=0) continue;
+        auto found = sources.find((uint64_t(tail[2])<<32) | tail[8]);
+        if (found==sources.end() || !m_disk->Contains(job.key)) continue;
+        for (const auto& package: found->second) m_cs_packages[package].push_back(job.record);
+        ++eligible;
+    }
+    m_cs_enabled=true;
+    std::fprintf(stderr,"CS_POOL_INDEX raw=%zu eligible=%u packages=%zu\n",sources.size(),eligible,m_cs_packages.size());
+    EnqueueCompute("*");
+}
+
+void ShaderPrecompiler::EnqueueCompute(std::string_view name) {
+    auto found = m_cs_packages.find(std::string(name));
+    if (found==m_cs_packages.end()) return;
+    unsigned added=0;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_stop || m_quitting) return;
+        for (auto i: found->second) {
+            // Отдельный ограниченный резерв для пакетов, прочитанных игрой после старта.
+            if (m_cs_seen.size() >= (name=="*" ? 4096u : 4608u)) break;
+            if (!m_cs_seen.insert(i).second) continue;
+            m_cs_queue.push_back(i);
+            ++added;
+        }
+    }
+    if (added) {
+        std::fprintf(stderr,"CS_POOL_QUEUE package=%s count=%u\n",found->first.c_str(),added);
+        m_done.notify_all();
+    }
+}
+
+void ShaderPrecompiler::PrepareCompute(uint32_t index) {
+    const auto& rec=m_compute_records[index];
+    const uint64_t key=rec.Key();
+    const uint64_t program=ProgramKey(RecordIdentity(rec));
+    if (!ReuseWanted(key)) { ++m_cs_skipped; return; }
+    std::vector<uint32_t> spirv;
+    ShaderRecompiler::IR::CompiledShaderInfo info;
+    ShaderRecompiler::IR::ResourcePlan plan;
+    bool got=false;
+    double tr=0, comp=0;
+    if (!m_disk->LoadWithPlan(key,program,ReusePlanWanted(program),spirv,info,tr,comp,got,plan) ||
+        spirv.empty() || info.stage!=ShaderType::Compute || info.shader_hash!=rec.shader_hash) {
+        ++m_cs_skipped; return;
+    }
+    const auto digest=XXH3_64bits(spirv.data(),spirv.size()*sizeof(uint32_t));
+    if ((rec.revision==Revision() && rec.spirv_hash!=digest) ||
+        (!m_graphics.bindless_layout && std::ranges::any_of(info.info.images,&ShaderRecompiler::IR::ImageResource::bindless))) {
+        ++m_cs_skipped; return;
+    }
+    auto module=TryCompileSPV(spirv,m_graphics.device);
+    if (!module) { ++m_cs_skipped; return; }
+    auto input=rec.compute;
+    const ShaderRecompiler::IR::ResourceSnapshot resources{};
+    input.stage={.program=&info,.resources=&resources};
+    PipelineCache::Pipeline pipe;
+    CreatePipelineInternal(m_graphics,pipe,input,module,m_driver_cache);
+    m_graphics.device.destroyShaderModule(module,nullptr);
+    if (!pipe.pipeline) { ++m_cs_skipped; return; }
+    std::optional<ShaderRecompiler::IR::ResourcePlan> held;
+    if (got) held.emplace(std::move(plan));
+    StoreReuse(rec,key,program,std::move(held),std::move(spirv),info,tr,comp);
+    {
+        std::lock_guard lock(m_preload_mutex);
+        if (!m_cs_consumed.contains(key) && m_cs_live.emplace(key,LiveCompute{pipe,digest}).second) {
+            ++m_cs_built;
+            return;
+        }
+    }
+    ++m_cs_skipped;
+    m_graphics.device.destroyPipeline(pipe.pipeline,nullptr);
+}
+
+bool ShaderPrecompiler::TakeCompute(uint64_t key,uint64_t digest,PipelineCache::Pipeline& out) {
+    if (!m_cs_enabled) return false;
+    std::lock_guard lock(m_preload_mutex);
+    m_cs_consumed.insert(key);
+    auto it=m_cs_live.find(key);
+    if (it==m_cs_live.end()) return false;
+    if (!digest || it->second.digest!=digest) { ++m_cs_differ; return false; }
+    out=it->second.pipeline;
+    m_cs_live.erase(it);
+    ++m_cs_adopted;
+    return true;
+}
+
+void ShaderPrecompiler::OnAprFileFirstRead(std::string_view basename) {
+    if (!ScenePreloadEnabled() || basename.empty()) return;
+    if (m_ir) m_ir->enqueue(basename);
+    if (m_cs_enabled) EnqueueCompute(basename);
+	std::vector<uint64_t> keys;
+	{
+		std::lock_guard lock(m_scene_rec_mutex);
+		const auto      now = std::chrono::steady_clock::now();
+		m_recent_scenes.push_back({std::string(basename), now});
+		while (m_recent_scenes.size() > 4u) m_recent_scenes.pop_front();
+		if (const auto it = m_scene_table.find(std::string(basename)); it != m_scene_table.end()) {
+			keys = it->second;
+		}
+	}
+	if (!keys.empty()) {
+		m_scene_triggers.fetch_add(1, std::memory_order_relaxed);
+		EnqueuePreloadKeys(keys);
+	}
+}
+
+bool ShaderPrecompiler::TakePreloadedGraphics(uint64_t recipe_key, PipelineCache::Pipeline& out) {
+	std::lock_guard plock(m_preload_mutex);
+	m_adopted_keys.insert(recipe_key);
+	const auto it = m_preloaded_gfx.find(recipe_key);
+	if (it == m_preloaded_gfx.end()) return false;
+	out = it->second.pipeline;
+	m_preloaded_gfx.erase(it);
+	m_preload_adopted.fetch_add(1, std::memory_order_relaxed);
+	return out.pipeline != nullptr;
+}
+
+void ShaderPrecompiler::NoteRuntimeGraphicsUse(uint64_t recipe_key) {
+	if (!ScenePreloadEnabled()) return;
+	std::lock_guard lock(m_scene_rec_mutex);
+	if (m_recent_scenes.empty()) return;
+	const auto now = std::chrono::steady_clock::now();
+	for (const auto& rs: m_recent_scenes) {
+		if (now - rs.at > std::chrono::seconds(45)) continue;
+		const uint64_t pair_key = XXH3_64bits(rs.name.data(), rs.name.size()) ^ (recipe_key * 0x9e3779b97f4a7c15ull);
+		if (!m_recorded_scene_pairs.insert(pair_key).second) continue;
+		m_scene_table[rs.name].push_back(recipe_key);
+		m_scene_table_dirty = true;
+		m_scene_recorded_pairs.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+void ShaderPrecompiler::LogScenePreloadSummary() const {
+    if (m_cs_transfer) {
+        std::fprintf(stderr,"CS_POOL_SUMMARY built=%u adopted=%u skipped=%u rejected=%u transfer=1\n",
+                     m_cs_built.load(),m_cs_adopted.load(),m_cs_skipped.load(),m_cs_differ.load());
+    }
+	if (!ScenePreloadEnabled() && HotPreloadLimit() == 0u) return;
+	size_t scenes_loaded = 0;
+	{
+		std::lock_guard lock(m_scene_rec_mutex);
+		scenes_loaded = m_scene_table.size();
+	}
+	std::fprintf(stderr,
+	             "PSO_SCENE_PRELOAD_SUMMARY enabled=%d hot_limit=%u pool_max=%u scenes_loaded=%zu "
+	             "scene_triggers=%llu preloaded=%llu adopted=%llu pool_evicted=%llu recorded_pairs=%llu\n",
+	             ScenePreloadEnabled() ? 1 : 0, HotPreloadLimit(), PreloadPoolMax(), scenes_loaded,
+	             static_cast<unsigned long long>(m_scene_triggers.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_preload_built.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_preload_adopted.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_preload_evicted.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_scene_recorded_pairs.load(std::memory_order_relaxed)));
+	std::fflush(stderr);
+}
+
 void ShaderPrecompiler::FlushForQuickExit() {
-	std::lock_guard lock(m_mutex);
-	m_quitting = true;
-	if (m_journal != nullptr) std::fflush(m_journal);
-	if (m_graphics_journal != nullptr) std::fflush(m_graphics_journal);
-	if (m_disk != nullptr) m_disk->Flush();
+	if (LazyDiskActive()) {
+		std::fprintf(stderr,
+		             "SHADER_REUSE_LAZY_SUMMARY skipped_warm=%llu compile_hits=%llu plan_hits=%llu "
+		             "load_ms=%.2f hash_mismatch=%llu held_mib=%llu\n",
+		             static_cast<unsigned long long>(g_reuse.lazy_skipped_warm.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(g_reuse.lazy_compile_hits.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(g_reuse.lazy_plan_hits.load(std::memory_order_relaxed)),
+		             static_cast<double>(g_reuse.lazy_load_us.load(std::memory_order_relaxed)) / 1000.0,
+		             static_cast<unsigned long long>(g_reuse.lazy_disk_hash_mismatch.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(g_reuse.held_bytes.load(std::memory_order_relaxed) >> 20u));
+		std::fflush(stderr);
+	}
+	{
+		std::lock_guard lock(m_mutex);
+		m_quitting = true;
+		if (m_journal != nullptr) std::fflush(m_journal);
+		if (m_graphics_journal != nullptr) std::fflush(m_graphics_journal);
+		if (m_disk != nullptr) m_disk->Flush();
+	}
+	SaveSceneTableIfDirty();
 }
 
 void ShaderPrecompiler::OnQuickExit() {
@@ -1855,6 +2398,7 @@ void ShaderPrecompiler::OnQuickExit() {
 		if (self->m_journal != nullptr) std::fflush(self->m_journal);
 		if (self->m_graphics_journal != nullptr) std::fflush(self->m_graphics_journal);
 		if (self->m_disk != nullptr) self->m_disk->Flush();
+        if (self->m_ir) self->m_ir->report();
 		self->m_inflight.clear();
 		self->WriteInflightLocked();
 	}
@@ -1879,10 +2423,36 @@ void ShaderPrecompiler::Start(uint32_t requested_threads) {
 	    m_jobs, [](const Job& job) { return job.state == JobState::Queued && job.graphics; }));
 	g_progress.queued_graphics.store(queued_graphics, std::memory_order_relaxed);
 	threads = std::min(threads, queued);
+	if (ScenePreloadEnabled() && threads < 2u) {
+		threads = 2u;
+	}
+	if (const uint32_t hot_limit = HotPreloadLimit(); hot_limit > 0u) {
+		std::vector<uint64_t> hot_keys;
+		if (!m_scene_hot_keys.empty()) {
+			const size_t take = std::min<size_t>(hot_limit, m_scene_hot_keys.size());
+			hot_keys.assign(m_scene_hot_keys.begin(), m_scene_hot_keys.begin() + take);
+		} else {
+			const size_t take = std::min<size_t>(hot_limit, m_graphics_records.size());
+			hot_keys.reserve(take);
+			for (size_t i = 0; i < take; i++) hot_keys.push_back(m_graphics_records[i].Key());
+		}
+		EnqueuePreloadKeys(hot_keys);
+		if (threads == 0u && !hot_keys.empty()) {
+			threads = 2u;
+		}
+	}
 	std::fprintf(stderr, "SHADER_PRECOMPILE journal=%s records=%zu queued=%u (compute %zu, graphics pipelines %zu of "
 	                     "%zu stages) threads=%u\n",
 	             m_journal_path.string().c_str(), m_jobs.size(), queued, m_compute_records.size(),
 	             m_graphics_records.size(), m_stages.size(), threads);
+	if (Config::PrecompileOnly()) {
+		const bool   soft_fail = PrecompileSoftFailEnabled();
+		const size_t max_words = PrecompileMaxSpirvWords();
+		if (soft_fail || max_words > 0u) {
+			std::fprintf(stderr, "PRECOMPILE_SOFT_FAIL enabled=%d mode=setjmp max_spirv_words=%zu\n",
+			             soft_fail ? 1 : 0, max_words);
+		}
+	}
 	std::fflush(stderr);
 	m_thread_count = threads;
 	g_progress.queued.store(queued, std::memory_order_relaxed);
@@ -1914,7 +2484,32 @@ bool ShaderPrecompiler::Busy() const {
 }
 
 ShaderPrecompiler::~ShaderPrecompiler() {
+	{
+		std::lock_guard slock(g_scene_preload_mutex);
+		if (g_scene_preload_target == this) {
+			g_scene_preload_target = nullptr;
+			g_scene_preload_active.store(false, std::memory_order_release);
+		}
+	}
 	Stop();
+	SaveSceneTableIfDirty();
+	std::vector<vk::Pipeline> unused_pipes;
+	{
+		std::lock_guard plock(m_preload_mutex);
+		unused_pipes.reserve(m_preloaded_gfx.size());
+		for (auto& [k, entry]: m_preloaded_gfx) {
+			(void)k;
+			if (entry.pipeline.pipeline != nullptr) unused_pipes.push_back(entry.pipeline.pipeline);
+		}
+        m_preloaded_gfx.clear();
+        for (auto& [k, item]: m_cs_live) {
+            if (item.pipeline.pipeline) unused_pipes.push_back(item.pipeline.pipeline);
+        }
+        m_cs_live.clear();
+	}
+	for (const auto pipe: unused_pipes) {
+		m_graphics.device.destroyPipeline(pipe, nullptr);
+	}
 	std::vector<vk::ShaderModule> modules;
 	std::lock_guard               lock(m_mutex);
 	g_quick_exit_target = nullptr;
@@ -2229,7 +2824,12 @@ void ShaderPrecompiler::WriteGraphicsJournalLocked() {
 	m_graphics_journal = std::fopen(m_graphics_journal_path.string().c_str(), "ab");
 }
 
+namespace {
+std::atomic<uint64_t> g_precompile_inflight_writes {0};
+} // namespace
+
 void ShaderPrecompiler::WriteInflightLocked() {
+	g_precompile_inflight_writes.fetch_add(1, std::memory_order_relaxed);
 	if (std::FILE* f = std::fopen(m_inflight_path.string().c_str(), "wb")) {
 		const auto revision = HexKey(Revision());
 		for (const auto key: m_inflight) {
@@ -2243,24 +2843,158 @@ void ShaderPrecompiler::Worker(uint32_t index) {
 	g_background_thread = true;
 	Common::Thread::SetCurrentName(fmt::format("Thread_ShaderPrecompile{}", index).c_str());
 	std::vector<vk::ShaderModule> unused;
+	bool                          counted_jobs_done = false;
+	const bool                    keep_alive        = ScenePreloadEnabled();
+	auto finish_jobs_once = [&]() {
+		if (counted_jobs_done) return;
+		counted_jobs_done = true;
+		if (m_finished.fetch_add(1) + 1 == m_thread_count) {
+			{
+				std::lock_guard lock(m_mutex);
+				// Only collect stage modules if no preload workers remain active waiting on future scenes.
+				if (!keep_alive) {
+					CollectModulesLocked(unused);
+				}
+			}
+			DestroyModules(unused);
+			const auto seconds =
+			    std::chrono::duration<double>(std::chrono::steady_clock::now() - m_start).count();
+			g_progress.seconds.store(static_cast<uint32_t>(seconds + 0.5), std::memory_order_relaxed);
+			g_progress.done.store(true, std::memory_order_release);
+			std::fprintf(stderr,
+			             "SHADER_PRECOMPILE done:%u pipelines compiled (%u compute, %u graphics; %u graphics skipped; %u records "
+			             "rejected, made under other settings) in %.0f s\n",
+			             m_compiled.load(), m_compiled.load() - m_compiled_graphics.load(), m_compiled_graphics.load(),
+			             m_skipped_graphics.load(), m_rejected.load(), seconds);
+			std::fprintf(stderr, "PRECOMPILE_PHASE wall_ms=%.0f inflight_writes=%llu\n", seconds * 1000.0,
+			             static_cast<unsigned long long>(g_precompile_inflight_writes.load(std::memory_order_relaxed)));
+			if (m_soft_skipped.load(std::memory_order_relaxed) > 0 ||
+			    (Config::PrecompileOnly() && PrecompileSoftFailEnabled())) {
+				size_t suspects_added = 0;
+				{
+					std::lock_guard lock(m_mutex);
+					suspects_added = m_soft_suspects.size();
+				}
+				std::fprintf(stderr, "PRECOMPILE_SOFT_SKIP_SUMMARY skipped=%llu suspects_added=%zu\n",
+				             static_cast<unsigned long long>(m_soft_skipped.load(std::memory_order_relaxed)),
+				             suspects_added);
+			}
+			if (ShaderReuseEnabled()) {
+				std::fprintf(stderr,
+				             "SHADER_REUSE workers done: %llu results kept (%llu MiB held now, peak %llu MiB), %llu not kept "
+				             "(store full; +%llu started full, %llu of %.0f ms or more, %llu ms of work), "
+				             "%llu finished after the GPU thread compiled them; %llu taken so far\n",
+				             static_cast<unsigned long long>(g_reuse.stored.load()),
+				             static_cast<unsigned long long>(g_reuse.held_bytes.load() >> 20u),
+				             static_cast<unsigned long long>(g_reuse.peak_bytes.load() >> 20u),
+				             static_cast<unsigned long long>(g_reuse.full.load()),
+				             static_cast<unsigned long long>(g_reuse.full_start.load()),
+				             static_cast<unsigned long long>(g_reuse.full_big.load()), ReuseExpensiveMs,
+				             static_cast<unsigned long long>(g_reuse.full_us.load() / 1000u),
+				             static_cast<unsigned long long>(g_reuse.late.load()),
+				             static_cast<unsigned long long>(g_reuse.found.load()));
+				if (LazyDiskActive()) {
+					std::fprintf(stderr,
+					             "SHADER_REUSE_LAZY_SUMMARY skipped_warm=%llu compile_hits=%llu plan_hits=%llu "
+					             "load_ms=%.2f hash_mismatch=%llu held_mib=%llu\n",
+					             static_cast<unsigned long long>(g_reuse.lazy_skipped_warm.load(std::memory_order_relaxed)),
+					             static_cast<unsigned long long>(g_reuse.lazy_compile_hits.load(std::memory_order_relaxed)),
+					             static_cast<unsigned long long>(g_reuse.lazy_plan_hits.load(std::memory_order_relaxed)),
+					             static_cast<double>(g_reuse.lazy_load_us.load(std::memory_order_relaxed)) / 1000.0,
+					             static_cast<unsigned long long>(g_reuse.lazy_disk_hash_mismatch.load(std::memory_order_relaxed)),
+					             static_cast<unsigned long long>(g_reuse.held_bytes.load(std::memory_order_relaxed) >> 20u));
+				}
+			}
+			std::fprintf(stderr,
+			             "SHADER_PRECOMPILE time: %llu translations, translate %llu ms, plans %llu (%llu ms), SPIR-V emission %llu ms "
+			             "(summed over the workers)\n",
+			             static_cast<unsigned long long>(g_reuse.jobs.load()),
+			             static_cast<unsigned long long>(g_reuse.translate_us.load() / 1000u),
+			             static_cast<unsigned long long>(g_reuse.plans.load()),
+			             static_cast<unsigned long long>(g_reuse.plan_us.load() / 1000u),
+			             static_cast<unsigned long long>(g_reuse.compile_us.load() / 1000u));
+			if (m_disk != nullptr) {
+				std::fprintf(stderr,
+				             "PERF shader_reuse_disk entries=%zu plans=%zu hits=%llu plan_hits=%llu plan_translations=%llu stores=%llu "
+				             "load_failed=%llu checks=%llu mismatches=%llu plan_checks=%llu plan_mismatches=%llu\n",
+				             m_disk->Entries(), m_disk->Plans(), static_cast<unsigned long long>(g_reuse.disk_hits.load()),
+				             static_cast<unsigned long long>(g_reuse.disk_plan_hits.load()),
+				             static_cast<unsigned long long>(g_reuse.disk_plan_translations.load()),
+				             static_cast<unsigned long long>(g_reuse.disk_stores.load()),
+				             static_cast<unsigned long long>(g_reuse.disk_load_failed.load()),
+				             static_cast<unsigned long long>(g_reuse.disk_checks.load()),
+				             static_cast<unsigned long long>(g_reuse.disk_mismatches.load()),
+				             static_cast<unsigned long long>(g_reuse.disk_plan_checks.load()),
+				             static_cast<unsigned long long>(g_reuse.disk_plan_mismatches.load()));
+			}
+			std::fflush(stderr);
+		}
+	};
 	for (;;) {
-		Job* job = nullptr;
+		Job*     job          = nullptr;
+        bool     has_preload  = false;
+        bool     has_cs = false;
+		uint32_t preload_idx  = 0;
+		bool     track_flight = false;
 		{
-			std::lock_guard lock(m_mutex);
+			std::unique_lock lock(m_mutex);
 			// Modules the jobs the GPU thread dropped released.
 			unused.swap(m_unused_modules);
-			while (!m_stop && m_next < m_jobs.size() && m_jobs[m_next].state != JobState::Queued) {
-				m_next++;
-			}
-			if (!m_stop && !m_quitting && m_next < m_jobs.size()) {
-				job         = &m_jobs[m_next++];
-				job->state  = JobState::Running;
-				job->worker = index;
-				m_inflight.insert(job->key);
-				WriteInflightLocked();
+			if (!m_stop && !m_quitting && !m_cs_queue.empty()) {
+                preload_idx = m_cs_queue.front();
+                m_cs_queue.pop_front();
+                has_cs = true;
+                m_inflight.insert(m_compute_records[preload_idx].Key());
+                WriteInflightLocked();
+            } else if (!m_stop && !m_quitting && !m_preload_queue.empty()) {
+				preload_idx = m_preload_queue.front();
+				m_preload_queue.pop_front();
+				has_preload = true;
+			} else {
+				while (!m_stop && m_next < m_jobs.size() && m_jobs[m_next].state != JobState::Queued) {
+					m_next++;
+				}
+				if (!m_stop && !m_quitting && m_next < m_jobs.size()) {
+					job          = &m_jobs[m_next++];
+					job->state   = JobState::Running;
+					job->worker  = index;
+					// Warm jobs and stage-only jobs never invoke vkCreate*Pipelines (driver crash suspect tracking
+					// only applies to cold driver-compiling jobs), avoiding ~42,000 redundant .inflight file rewrites.
+					track_flight = !job->warm && !job->stage_only;
+					if (track_flight) {
+						m_inflight.insert(job->key);
+						WriteInflightLocked();
+					}
+				} else if (keep_alive && !m_stop && !m_quitting) {
+					lock.unlock();
+					DestroyModules(unused);
+					finish_jobs_once();
+					lock.lock();
+					m_done.wait(lock, [&] { return m_stop || m_quitting || !m_preload_queue.empty() || !m_cs_queue.empty(); });
+					continue;
+				}
 			}
 		}
 		DestroyModules(unused);
+        if (has_cs) {
+            LowerCurrentThreadPriority();
+            PrepareCompute(preload_idx);
+            std::lock_guard lock(m_mutex);
+            m_inflight.erase(m_compute_records[preload_idx].Key());
+            WriteInflightLocked();
+            continue;
+        }
+        if (has_preload) {
+			LowerCurrentThreadPriority();
+			const uint64_t rkey = m_graphics_records[preload_idx].Key();
+			CompileGraphicsPreload(preload_idx, rkey);
+			{
+				std::lock_guard lock(m_mutex);
+				ReleaseStagesLocked(m_graphics_records[preload_idx], unused);
+			}
+			DestroyModules(unused);
+			continue;
+		}
 		if (job == nullptr) break;
 		// Below normal again (the GPU thread raises a worker it waits for).
 		LowerCurrentThreadPriority();
@@ -2274,80 +3008,63 @@ void ShaderPrecompiler::Worker(uint32_t index) {
 		{
 			std::lock_guard lock(m_mutex);
 			job->state = JobState::Done;
-			m_inflight.erase(job->key);
+			if (track_flight) {
+				m_inflight.erase(job->key);
+			}
 			if (job->graphics && !job->stage_only) ReleaseStagesLocked(m_graphics_records[job->record], unused);
-			if (!m_quitting) WriteInflightLocked();
+			if (track_flight && !m_quitting) WriteInflightLocked();
 		}
 		g_progress.finished.fetch_add(1, std::memory_order_relaxed);
 		if (job->graphics) g_progress.finished_graphics.fetch_add(1, std::memory_order_relaxed);
 		m_done.notify_all();
 		DestroyModules(unused);
 	}
-	if (m_finished.fetch_add(1) + 1 == m_thread_count) {
-		// The last worker: no job runs any more, every stage module goes.
-		{
-			std::lock_guard lock(m_mutex);
-			CollectModulesLocked(unused);
+	finish_jobs_once();
+}
+
+void ShaderPrecompiler::RecordSoftSkip(uint64_t key, uint64_t shader_hash, const char* kind, const char* reason) {
+	const uint64_t n = m_soft_skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+	g_progress.suspects.fetch_add(1, std::memory_order_relaxed);
+	{
+		std::lock_guard lock(m_mutex);
+		if (m_soft_suspects.insert(key).second) {
+			if (std::FILE* f = std::fopen(m_suspects_path.string().c_str(), "ab")) {
+				std::fprintf(f, "%s %s\n", HexKey(Revision()).c_str(), HexKey(key).c_str());
+				std::fclose(f);
+			}
 		}
-		DestroyModules(unused);
-		const auto seconds =
-		    std::chrono::duration<double>(std::chrono::steady_clock::now() - m_start).count();
-		g_progress.seconds.store(static_cast<uint32_t>(seconds + 0.5), std::memory_order_relaxed);
-		g_progress.done.store(true, std::memory_order_release);
-		std::fprintf(stderr,
-		             "SHADER_PRECOMPILE done:%u pipelines compiled (%u compute, %u graphics; %u graphics skipped; %u records "
-		             "rejected, made under other settings) in %.0f s\n",
-		             m_compiled.load(), m_compiled.load() - m_compiled_graphics.load(), m_compiled_graphics.load(),
-		             m_skipped_graphics.load(), m_rejected.load(), seconds);
-		if (ShaderReuseEnabled()) {
-			std::fprintf(stderr,
-			             "SHADER_REUSE workers done: %llu results kept (%llu MiB held now, peak %llu MiB), %llu not kept "
-			             "(store full; +%llu started full, %llu of %.0f ms or more, %llu ms of work), "
-			             "%llu finished after the GPU thread compiled them; %llu taken so far\n",
-			             static_cast<unsigned long long>(g_reuse.stored.load()),
-			             static_cast<unsigned long long>(g_reuse.held_bytes.load() >> 20u),
-			             static_cast<unsigned long long>(g_reuse.peak_bytes.load() >> 20u),
-			             static_cast<unsigned long long>(g_reuse.full.load()),
-			             static_cast<unsigned long long>(g_reuse.full_start.load()),
-			             static_cast<unsigned long long>(g_reuse.full_big.load()), ReuseExpensiveMs,
-			             static_cast<unsigned long long>(g_reuse.full_us.load() / 1000u),
-			             static_cast<unsigned long long>(g_reuse.late.load()),
-			             static_cast<unsigned long long>(g_reuse.found.load()));
-		}
-		// Z0 of the "zapis tłumaczeń" project: the workers' time by phase (summed over threads).
-		std::fprintf(stderr,
-		             "SHADER_PRECOMPILE time: %llu translations, translate %llu ms, plans %llu (%llu ms), SPIR-V emission %llu ms "
-		             "(summed over the workers)\n",
-		             static_cast<unsigned long long>(g_reuse.jobs.load()),
-		             static_cast<unsigned long long>(g_reuse.translate_us.load() / 1000u),
-		             static_cast<unsigned long long>(g_reuse.plans.load()),
-		             static_cast<unsigned long long>(g_reuse.plan_us.load() / 1000u),
-		             static_cast<unsigned long long>(g_reuse.compile_us.load() / 1000u));
-		if (m_disk != nullptr) {
-			std::fprintf(stderr,
-			             "PERF shader_reuse_disk entries=%zu plans=%zu hits=%llu plan_hits=%llu plan_translations=%llu stores=%llu "
-			             "load_failed=%llu checks=%llu mismatches=%llu plan_checks=%llu plan_mismatches=%llu\n",
-			             m_disk->Entries(), m_disk->Plans(), static_cast<unsigned long long>(g_reuse.disk_hits.load()),
-			             static_cast<unsigned long long>(g_reuse.disk_plan_hits.load()),
-			             static_cast<unsigned long long>(g_reuse.disk_plan_translations.load()),
-			             static_cast<unsigned long long>(g_reuse.disk_stores.load()),
-			             static_cast<unsigned long long>(g_reuse.disk_load_failed.load()),
-			             static_cast<unsigned long long>(g_reuse.disk_checks.load()),
-			             static_cast<unsigned long long>(g_reuse.disk_mismatches.load()),
-			             static_cast<unsigned long long>(g_reuse.disk_plan_checks.load()),
-			             static_cast<unsigned long long>(g_reuse.disk_plan_mismatches.load()));
-		}
+	}
+	if (n <= 128u) {
+		std::fprintf(stderr, "PRECOMPILE_SOFT_SKIP n=%llu kind=%s hash=0x%016llx key=%s reason=%s\n",
+		             static_cast<unsigned long long>(n), kind != nullptr ? kind : "unknown",
+		             static_cast<unsigned long long>(shader_hash), HexKey(key).c_str(),
+		             reason != nullptr ? reason : "");
 		std::fflush(stderr);
 	}
+}
+
+bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint64_t key, bool need_module,
+                                      vk::ShaderModule& module, ShaderRecompiler::IR::CompiledShaderInfo& info,
+                                      size_t& spirv_words) {
+	if (Config::PrecompileOnly() && PrecompileSoftFailEnabled()) {
+		Common::PrecompileSoftExitFrame soft_frame;
+		if (setjmp(soft_frame.Buf()) != 0) {
+			RecordSoftSkip(key, record.shader_hash, StageName(record.stage),
+			               Common::LastPrecompileSoftExitMessage());
+			return false;
+		}
+		return CompileModuleBody(record, key, need_module, module, info, spirv_words);
+	}
+	return CompileModuleBody(record, key, need_module, module, info, spirv_words);
 }
 
 // Translates and compiles a recorded permutation with the GPU thread's options (ProgramCache::Get): its module (when
 // `need_module`) and compiled program. False when it gives no module. the shader reuse: the SPIR-V, the program
 // info and (for the program's first use) the resource plan go to the store, unless the GPU thread compiled the
 // permutation already.
-bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint64_t key, bool need_module,
-                                      vk::ShaderModule& module, ShaderRecompiler::IR::CompiledShaderInfo& info,
-                                      size_t& spirv_words) {
+bool ShaderPrecompiler::CompileModuleBody(const PrecompileStageRecord& record, uint64_t key, bool need_module,
+                                          vk::ShaderModule& module, ShaderRecompiler::IR::CompiledShaderInfo& info,
+                                          size_t& spirv_words) {
 	const Common::StartupTrace::Scope startup_scope(Common::StartupTrace::Counter::ShaderBackground);
 	ShaderVertexInputInfo  vertex  = record.vertex;
 	ShaderPixelInputInfo   pixel   = record.pixel;
@@ -2374,37 +3091,72 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 	options.profile           = &profile;
 
 	const bool     reuse           = ShaderReuseEnabled();
+	const bool     lazy_disk       = LazyDiskActive();
 	const bool     keep            = reuse && ReuseWanted(key);
+	const bool     keep_in_ram     = keep && !lazy_disk;
 	// Wanted but for the budget: not kept (counted, full_start).
-	const bool     over_budget     = reuse && !keep && ReuseWanted(key, true);
-	const uint64_t program         = keep ? ProgramKey(RecordIdentity(record)) : 0u;
+	const bool     over_budget     = reuse && !lazy_disk && !keep && ReuseWanted(key, true);
+	const uint64_t program         = (keep || lazy_disk) ? ProgramKey(RecordIdentity(record)) : 0u;
 	// The shader reuse disk: the permutation's translation from an earlier start, used instead of
 	// translating, unless the program's resource plan is still wanted (that needs the translation; project step Z2).
 	// A disk entry whose SPIR-V is not the one the GPU thread recorded for this build is not trusted.
-	const int                                disk_mode = m_disk != nullptr ? ShaderReuseDiskMode() : 0;
-	std::vector<uint32_t>                    disk_spirv;
-	ShaderRecompiler::IR::CompiledShaderInfo disk_info;
-	double                                   disk_translate_ms = 0.0;
-	double                                   disk_compile_ms   = 0.0;
-	bool                                     disk_hit          = false;
+	const int                                         disk_mode = m_disk != nullptr ? ShaderReuseDiskMode() : 0;
+	std::vector<uint32_t>                             disk_spirv;
+	ShaderRecompiler::IR::CompiledShaderInfo          disk_info;
+	std::optional<ShaderRecompiler::IR::ResourcePlan> disk_plan;
+	double                                            disk_translate_ms = 0.0;
+	double                                            disk_compile_ms   = 0.0;
+	bool                                              disk_hit          = false;
+	uint64_t                                          r3_disk_hash      = 0;
+	const char*                                       r3_disk_fail_rsn  = nullptr;
+	const bool                                        plan_wanted       = lazy_disk
+	                                                                          ? (!need_module && !m_disk->ContainsPlan(program) && ReusePlanWanted(program))
+	                                                                          : (keep && ReusePlanWanted(program));
 	if (disk_mode != 0 && m_disk->Contains(key)) {
-		disk_hit = m_disk->Load(key, disk_spirv, disk_info, disk_translate_ms, disk_compile_ms) &&
-		           !(record.revision == Revision() &&
-		             XXH3_64bits(disk_spirv.data(), disk_spirv.size() * sizeof(uint32_t)) != record.spirv_hash);
+		bool raw_loaded = false;
+		if (disk_mode == 1) {
+			if (lazy_disk && !plan_wanted) {
+				raw_loaded = m_disk->Load(key, disk_spirv, disk_info, disk_translate_ms, disk_compile_ms);
+			} else {
+				bool                               plan_loaded = false;
+				ShaderRecompiler::IR::ResourcePlan loaded_plan;
+				raw_loaded = m_disk->LoadWithPlan(key, program, plan_wanted, disk_spirv, disk_info, disk_translate_ms,
+				                                  disk_compile_ms, plan_loaded, loaded_plan);
+				if (raw_loaded && plan_loaded) {
+					disk_plan.emplace(std::move(loaded_plan));
+				}
+			}
+			if (raw_loaded) {
+				r3_disk_hash = XXH3_64bits(disk_spirv.data(), disk_spirv.size() * sizeof(uint32_t));
+				const bool hash_bad = (record.revision == Revision() && r3_disk_hash != record.spirv_hash);
+				disk_hit = !hash_bad;
+				if (hash_bad) {
+					r3_disk_fail_rsn = "disk_journal_hash_mismatch";
+					disk_plan.reset();
+				}
+			} else {
+				r3_disk_fail_rsn = "disk_read_or_decode_failed";
+				disk_plan.reset();
+			}
+		} else {
+			raw_loaded = m_disk->Load(key, disk_spirv, disk_info, disk_translate_ms, disk_compile_ms);
+			if (raw_loaded) {
+				r3_disk_hash = XXH3_64bits(disk_spirv.data(), disk_spirv.size() * sizeof(uint32_t));
+				const bool hash_bad = (record.revision == Revision() && r3_disk_hash != record.spirv_hash);
+				disk_hit = !hash_bad;
+				if (hash_bad) r3_disk_fail_rsn = "disk_journal_hash_mismatch";
+			} else {
+				r3_disk_fail_rsn = "disk_read_or_decode_failed";
+			}
+		}
 		if (!disk_hit) g_reuse.disk_load_failed.fetch_add(1, std::memory_order_relaxed);
 	}
 	if (disk_hit && disk_mode == 1) {
-		// Z2: the program's resource plan from the disk too, when this permutation is to carry it.
-		std::optional<ShaderRecompiler::IR::ResourcePlan> disk_plan;
-		const bool plan_wanted = keep && ReusePlanWanted(program);
-		if (plan_wanted && m_disk->ContainsPlan(program)) {
-			disk_plan.emplace();
-			if (!m_disk->LoadPlan(program, *disk_plan)) disk_plan.reset();
-		}
 		if (plan_wanted && !disk_plan.has_value()) {
 			g_reuse.disk_plan_translations.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			(disk_plan.has_value() ? g_reuse.disk_plan_hits : g_reuse.disk_hits).fetch_add(1, std::memory_order_relaxed);
+            if (m_ir) m_ir->seed(record,options);
 			spirv_words = disk_spirv.size();
 			if (need_module) {
 				module = TryCompileSPV(disk_spirv, m_graphics.device);
@@ -2413,7 +3165,7 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 				}
 			}
 			info = disk_info;
-			if (keep) {
+			if (keep_in_ram) {
 				StoreReuse(record, key, program, std::move(disk_plan), std::move(disk_spirv), info, disk_translate_ms,
 				           disk_compile_ms);
 			}
@@ -2425,13 +3177,57 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 	if (!source.calls.empty() || source.unsupported_call_pc != UINT32_MAX) {
 		return false; // programs with a scalar call read their callee from guest memory: never recorded
 	}
-	auto translated = ShaderRecompiler::TranslateProgram(source.decoded, options);
+    auto translated = [&] {
+        if (!m_ir || !record.revision || record.table_mode || options.dump_ir || options.emit_debug_info)
+            return ShaderRecompiler::TranslateProgram(source.decoded, options);
+        ShaderRecompiler::TranslateResult restored;
+        if (m_ir->restore(RecordIdentity(record),restored,false)) return restored;
+        auto fresh=ShaderRecompiler::TranslateProgram(source.decoded,options);
+        m_ir->publish(record,fresh);
+        return fresh;
+    }();
+	ShaderRecompiler::IR::ResourceSpecialization synth_spec;
+	const bool synth_active =
+	    PrecompileSynthDefaultSpecEnabled() && record.revision == 0u &&
+	    record.specialization.buffers.empty() && record.specialization.images.empty() &&
+	    record.specialization.samplers.empty() &&
+	    (!translated.program.info.buffers.empty() || !translated.program.info.images.empty() ||
+	     !translated.program.info.samplers.empty());
+	if (synth_active) {
+		const auto& pinfo = translated.program.info;
+		synth_spec.buffers.reserve(pinfo.buffers.size());
+		for (const auto& b: pinfo.buffers) {
+			(void)b;
+			ShaderRecompiler::IR::ResourceSpecialization::Buffer sb;
+			sb.packed_stride      = 0x80000001u;
+			sb.descriptor_format  = Prospero::BufferFormat::kInvalid;
+			sb.descriptor_swizzle = DstSel(4, 5, 6, 7);
+			synth_spec.buffers.push_back(sb);
+		}
+		synth_spec.images.reserve(pinfo.images.size());
+		for (const auto& im: pinfo.images) {
+			ShaderRecompiler::IR::ResourceSpecialization::Image si;
+			si.numeric_class = im.numeric_class == Prospero::TextureNumericClass::Unsupported
+			                       ? Prospero::TextureNumericClass::Float
+			                       : im.numeric_class;
+			si.dimension = im.dimension == ShaderRecompiler::Decoder::ImageDimension::Unknown
+			                   ? ShaderRecompiler::Decoder::ImageDimension::Dim2D
+			                   : im.dimension;
+			si.mip_count         = 1u;
+			si.conversion_format = Prospero::BufferFormat::kInvalid;
+			si.shader_swizzle    = ShaderRecompiler::IR::ShaderImageIdentitySwizzle;
+			si.cube              = im.cube;
+			synth_spec.images.push_back(si);
+		}
+		synth_spec.samplers.resize(pinfo.samplers.size());
+	}
+	const auto& active_spec = synth_active ? synth_spec : record.specialization;
 	// A record whose specialization does not fit the resources this build and these switches give the program (a
 	// switch that changes the resource layout, such as KYTY_PERF_BINDLESS_CLASSES, differed in the recording run)
 	// would end the emulator in ApplyResourceSpecialization: such a job makes no module.
 	{
 		const auto& info  = translated.program.info;
-		const auto& s     = record.specialization;
+		const auto& s     = active_spec;
 		bool        fits  = info.buffers.size() <= s.buffers.size() && info.images.size() <= s.images.size();
 		for (size_t i = info.buffers.size(); fits && i < s.buffers.size(); i++)
 			fits = s.buffers[i].indirect_root < info.buffers.size();
@@ -2487,7 +3283,8 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 	// translation, before CompileProgram); one per program.
 	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
 	const double translated_ms = MillisecondsSince(translate_begin);
-	if (keep && ReusePlanWanted(program)) {
+	if (!synth_active && (keep || (lazy_disk && disk_mode != 0 && !m_disk->ContainsPlan(program))) &&
+	    ReusePlanWanted(program)) {
 		plan.emplace(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
 		g_reuse.plans.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -2511,13 +3308,13 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 		if (plan.has_value()) {
 			m_disk->Store(key, program, disk_spirv, info, &*plan, translate_ms, disk_compile_ms);
 		}
-		if (keep) {
+		if (keep_in_ram) {
 			StoreReuse(record, key, program, std::move(plan), std::move(disk_spirv), info, translate_ms, disk_compile_ms);
 		}
 		return true;
 	}
 	const auto   compile_begin = std::chrono::steady_clock::now();
-	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, record.specialization,
+	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, active_spec,
 	                                               record.push_data_start);
 	const double compile_ms = MillisecondsSince(compile_begin);
 	g_reuse.jobs.fetch_add(1, std::memory_order_relaxed);
@@ -2526,13 +3323,31 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 	g_reuse.compile_us.fetch_add(static_cast<uint64_t>(compile_ms * 1000.0), std::memory_order_relaxed);
 	spirv_words           = result.spirv.size();
 	const auto spirv_hash = XXH3_64bits(result.spirv.data(), result.spirv.size() * sizeof(uint32_t));
-	if (record.revision == Revision() && spirv_hash != record.spirv_hash) {
+	const bool fresh_mismatch = (record.revision == Revision() && spirv_hash != record.spirv_hash);
+	if (fresh_mismatch) {
 		// The same build made other SPIR-V from the recorded inputs: an input is missing from the record (or a
 		// SPIR-V-changing KYTY_ switch differs from the recording run).
 		std::fprintf(stderr, "SHADER_PRECOMPILE_MISMATCH hash=0x%016llx stage=%s key=%s (the game's SPIR-V differs)\n",
 		             static_cast<unsigned long long>(record.shader_hash), StageName(record.stage),
 		             HexKey(record.Key()).c_str());
 		std::fflush(stderr);
+	}
+	if (Common::R3Diag::ReuseEnabled() && (fresh_mismatch || r3_disk_fail_rsn != nullptr)) {
+		Common::R3Diag::ReuseRow rrow;
+		rrow.stage               = StageName(record.stage);
+		rrow.shader_hash         = record.shader_hash;
+		rrow.key_hex             = HexKey(record.Key());
+		rrow.program_key         = program;
+		rrow.revision_match      = (record.revision == Revision()) ? 1u : 0u;
+		rrow.recorded_spirv_hash = record.spirv_hash;
+		rrow.disk_spirv_hash     = r3_disk_hash;
+		rrow.fresh_spirv_hash    = spirv_hash;
+		rrow.reason              = r3_disk_fail_rsn != nullptr
+		                               ? (fresh_mismatch ? (std::string(r3_disk_fail_rsn) + "+fresh_mismatch")
+		                                                 : std::string(r3_disk_fail_rsn))
+		                               : std::string("fresh_journal_mismatch");
+		rrow.shader_env_fp       = EnvironmentFingerprint();
+		Common::R3Diag::Store::Instance().RecordReuse(std::move(rrow));
 	}
 	// KYTY_TRACE_SPIRV_ALL_DIR=<dir> (diagnostic): every module made here too, named as the GPU thread's ProgramCache
 	// names its own (<stage>_<hash>_<SPIR-V hash>.spv), so two --precompile-only runs compare their SPIR-V by file name
@@ -2549,6 +3364,13 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 		FileMatchReport(record, spirv_hash, result.spirv.size());
 		return false;
 	}
+	if (Config::PrecompileOnly()) {
+		if (const size_t max_words = PrecompileMaxSpirvWords(); max_words > 0u && spirv_words > max_words) {
+			const auto msg = fmt::format("spirv_words={} > limit={}", spirv_words, max_words);
+			RecordSoftSkip(key, record.shader_hash, StageName(record.stage), msg.c_str());
+			return false;
+		}
+	}
 	if (need_module) {
 		module = TryCompileSPV(result.spirv, m_graphics.device);
 		if (module == nullptr) {
@@ -2556,7 +3378,7 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 		}
 	}
 	info = std::move(result.program).TakeCompiledInfo();
-	if (disk_mode != 0) {
+	if (disk_mode != 0 && !synth_active) {
 		if (!disk_hit) {
 			m_disk->Store(key, program, result.spirv, info, plan.has_value() ? &*plan : nullptr, translate_ms, compile_ms);
 			g_reuse.disk_stores.fetch_add(1, std::memory_order_relaxed);
@@ -2597,7 +3419,7 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 			}
 		}
 	}
-	if (keep) {
+	if (!synth_active && (keep_in_ram || (lazy_disk && disk_mode != 0 && !m_disk->Contains(key)))) {
 		StoreReuse(record, key, program, std::move(plan), std::move(result.spirv), info, translate_ms, compile_ms);
 	} else if (over_budget) {
 		ReuseNoteFull(translate_ms + compile_ms, false);
@@ -2607,7 +3429,7 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 
 void ShaderPrecompiler::Compile(const PrecompileStageRecord& record, uint64_t key, bool warm) {
 	// A warm job (the shader reuse) makes no pipeline: nothing to do once the store does not want it.
-	if (warm && !ReuseWanted(key)) {
+	if (warm && !ReuseNeedWork(record, key)) {
 		return;
 	}
 	const auto                               begin  = std::chrono::steady_clock::now();
@@ -2634,8 +3456,6 @@ void ShaderPrecompiler::Compile(const PrecompileStageRecord& record, uint64_t ke
 	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - create_begin).count();
 	const bool created = pipeline.pipeline != nullptr;
 	m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
-	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 	m_graphics.device.destroyShaderModule(module, nullptr);
 	if (created && m_warm != nullptr) {
 		m_warm->Mark(key, false);
@@ -2670,8 +3490,10 @@ static void WaitOnDone(std::unique_lock<std::mutex>& lock, std::condition_variab
 }
 
 // A recorded graphics stage, compiled by the first job that needs it (later ones wait for that compile and share the
-// module); null when it gave no module. The stage key is in flight while it compiles.
-const ShaderPrecompiler::Stage* ShaderPrecompiler::AcquireStage(uint64_t key) {
+// module); null when it gave no module. When `need_module` is false (warm reuse-only graphics jobs), skips creating
+// temporary VkShaderModule objects and .inflight disk writes.
+const ShaderPrecompiler::Stage* ShaderPrecompiler::AcquireStage(uint64_t key, bool need_module,
+                                                                bool track_inflight) {
 	std::unique_lock lock(m_mutex);
 	const auto       found = m_stages.find(key);
 	// Stopping (the renderer goes away): the job is left.
@@ -2680,26 +3502,106 @@ const ShaderPrecompiler::Stage* ShaderPrecompiler::AcquireStage(uint64_t key) {
 	}
 	auto& stage = found->second;
 	WaitOnDone(lock, m_done, [&] { return stage.state != StageState::Compiling; });
-	if (stage.state == StageState::Idle) {
+	const bool needs_compile = (stage.state == StageState::Idle) ||
+	                           (need_module && stage.state == StageState::Ready && stage.module == nullptr);
+	if (needs_compile) {
 		stage.state = StageState::Compiling;
-		m_inflight.insert(key);
-		WriteInflightLocked();
+		if (need_module && track_inflight) {
+			m_inflight.insert(key);
+			WriteInflightLocked();
+		}
 		lock.unlock();
 		vk::ShaderModule                         module = nullptr;
 		ShaderRecompiler::IR::CompiledShaderInfo info;
 		size_t                                   spirv_words = 0;
-		const bool compiled = CompileModule(stage.record, key, true, module, info, spirv_words);
+		const bool compiled = CompileModule(stage.record, key, need_module, module, info, spirv_words);
 		lock.lock();
 		stage.state  = compiled ? StageState::Ready : StageState::Failed;
-		stage.module = module;
-		stage.info   = std::move(info);
-		m_inflight.erase(key);
-		if (!m_quitting) WriteInflightLocked();
+		if (need_module) {
+			stage.module = module;
+		}
+		stage.info = std::move(info);
+		if (need_module && track_inflight) {
+			m_inflight.erase(key);
+			if (!m_quitting) WriteInflightLocked();
+		}
 		lock.unlock();
 		m_done.notify_all();
 		lock.lock();
 	}
-	return stage.state == StageState::Ready && stage.module != nullptr ? &stage : nullptr;
+	if (stage.state != StageState::Ready) {
+		return nullptr;
+	}
+	return (!need_module || stage.module != nullptr) ? &stage : nullptr;
+}
+
+void ShaderPrecompiler::CompileGraphicsPreload(uint32_t record_index, uint64_t recipe_key) {
+	{
+		std::lock_guard plock(m_preload_mutex);
+		if (m_adopted_keys.contains(recipe_key) || m_preloaded_gfx.contains(recipe_key)) {
+			return;
+		}
+	}
+	const auto& record = m_graphics_records[record_index];
+	const auto  count  = record.VertexStageCount();
+	const ShaderRecompiler::IR::ResourceSnapshot resources {};
+	std::array<ShaderVertexInputInfo, 3>         vertex_info {};
+	ShaderPixelInputInfo                         pixel_info {};
+	PipelineCache::GraphicsPrograms              programs;
+	for (uint32_t i = 0; i < count; i++) {
+		const auto* stage = AcquireStage(record.vertex[i], true, false);
+		if (stage == nullptr) return;
+		vertex_info[i]       = stage->record.vertex;
+		vertex_info[i].stage = {.program = &stage->info, .resources = &resources};
+		programs.vertex[i]   = {.id = i + 1u, .module = stage->module};
+	}
+	if (record.pixel != 0) {
+		const auto* stage = AcquireStage(record.pixel, true, false);
+		if (stage == nullptr) return;
+		pixel_info       = stage->record.pixel;
+		pixel_info.stage = {.program = &stage->info, .resources = &resources};
+		programs.pixel   = {.id = 4u, .module = stage->module};
+	}
+	const auto  stages = std::span<const ShaderVertexInputInfo>(vertex_info.data(), count);
+	const auto* pixel  = record.pixel != 0 ? &pixel_info : nullptr;
+	if (GraphicsPipelineUnsupported(m_graphics, record.rendering, record.vertex_input, stages, pixel,
+	                                record.static_params) != nullptr) {
+		return;
+	}
+	PipelineCache::Pipeline pipeline;
+	CreatePipelineInternal(m_graphics, pipeline, record.rendering, record.vertex_input, stages, pixel, programs,
+	                       record.static_params, m_driver_cache);
+	if (pipeline.pipeline == nullptr || pipeline.pipeline_layout == nullptr) {
+		if (pipeline.pipeline != nullptr) {
+			m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+		}
+		return;
+	}
+	std::vector<vk::Pipeline> to_destroy;
+	{
+		std::lock_guard plock(m_preload_mutex);
+		if (m_adopted_keys.contains(recipe_key) || m_preloaded_gfx.contains(recipe_key)) {
+			to_destroy.push_back(pipeline.pipeline);
+		} else {
+			m_preloaded_gfx.emplace(recipe_key, PreloadedEntry {pipeline, ++m_preload_seq});
+			m_preload_built.fetch_add(1, std::memory_order_relaxed);
+			const size_t pool_max = PreloadPoolMax();
+			while (m_preloaded_gfx.size() > pool_max) {
+				auto oldest = m_preloaded_gfx.begin();
+				for (auto it = m_preloaded_gfx.begin(); it != m_preloaded_gfx.end(); ++it) {
+					if (it->second.seq < oldest->second.seq) oldest = it;
+				}
+				if (oldest->second.pipeline.pipeline != nullptr) {
+					to_destroy.push_back(oldest->second.pipeline.pipeline);
+				}
+				m_preloaded_gfx.erase(oldest);
+				m_preload_evicted.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+	for (const auto pipe: to_destroy) {
+		m_graphics.device.destroyPipeline(pipe, nullptr);
+	}
 }
 
 // The shader reuse: a recorded stage no recorded pipeline uses, translated and compiled for the reuse store
@@ -2714,11 +3616,9 @@ void ShaderPrecompiler::CompileStageOnly(uint64_t key) {
 		stage->users--;
 		if (stage->state != StageState::Idle || m_stop || m_quitting) return;
 		stage->state = StageState::Compiling;
-		m_inflight.insert(key);
-		WriteInflightLocked();
 	}
 	bool compiled = false;
-	if (ReuseWanted(key)) {
+	if (ReuseNeedWork(stage->record, key)) {
 		vk::ShaderModule                         module = nullptr;
 		ShaderRecompiler::IR::CompiledShaderInfo info;
 		size_t                                   spirv_words = 0;
@@ -2729,8 +3629,6 @@ void ShaderPrecompiler::CompileStageOnly(uint64_t key) {
 		std::lock_guard lock(m_mutex);
 		// Not wanted by the store or no module: a later miss counts it as compiled but not kept, not as an orphan.
 		stage->state = compiled ? StageState::Ready : StageState::Failed;
-		m_inflight.erase(key);
-		if (!m_quitting) WriteInflightLocked();
 	}
 	m_done.notify_all();
 }
@@ -2742,10 +3640,16 @@ void ShaderPrecompiler::ReleaseStagesLocked(const PrecompileGraphicsRecord&  rec
 		const auto found = m_stages.find(key);
 		if (found == m_stages.end() || found->second.users == 0) return;
 		auto& stage = found->second;
-		if (--stage.users == 0 && stage.module != nullptr) {
-			unused.push_back(stage.module);
-			stage.module = nullptr;
-			stage.info   = {};
+		if (--stage.users == 0) {
+			if (stage.module != nullptr) {
+				unused.push_back(stage.module);
+				stage.module = nullptr;
+			}
+			// Always release compiled stage metadata when no precompile jobs reference this stage anymore
+			// (including warm jobs where module == nullptr) so warm precompile does not retain unbounded RAM.
+			if (stage.state != StageState::Compiling) {
+				stage.info = {};
+			}
 		}
 	});
 }
@@ -2771,6 +3675,23 @@ void ShaderPrecompiler::DestroyModules(std::vector<vk::ShaderModule>& modules) {
 	modules.clear();
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static void CreatePipelineInternalNoInline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                                           const PipelineRenderingState&          rendering,
+                                           const PipelineVertexInputState&        vertex_input,
+                                           std::span<const ShaderVertexInputInfo> vertex_info,
+                                           const ShaderPixelInputInfo*            ps_input_info,
+                                           const PipelineCache::GraphicsPrograms& programs,
+                                           const PipelineStaticParameters&        static_params,
+                                           vk::PipelineCache                      driver_cache) {
+	CreatePipelineInternal(graphics, pipeline, rendering, vertex_input, vertex_info, ps_input_info, programs,
+	                       static_params, driver_cache);
+}
+
 void ShaderPrecompiler::CompileGraphics(Job& job) {
 	const auto  begin  = std::chrono::steady_clock::now();
 	const auto& record = m_graphics_records[job.record];
@@ -2778,8 +3699,20 @@ void ShaderPrecompiler::CompileGraphics(Job& job) {
 	if (job.warm && !AnyStageWanted(record)) {
 		return;
 	}
+	const auto count = record.VertexStageCount();
+	if (job.warm) {
+		// Warm jobs only populate the shader reuse store and never build a Vulkan pipeline.
+		// Do not read stage->module or stage->info outside m_mutex while a concurrent cold job
+		// sharing the same stage key may transition it to Compiling and write stage->module.
+		for (uint32_t i = 0; i < count; i++) {
+			(void)AcquireStage(record.vertex[i], false);
+		}
+		if (record.pixel != 0) {
+			(void)AcquireStage(record.pixel, false);
+		}
+		return; // its pipeline is in the saved driver cache
+	}
 	// The stages (a failed one skips the pipeline); the GPU thread's input infos with the compiled programs.
-	const auto                                   count = record.VertexStageCount();
 	const ShaderRecompiler::IR::ResourceSnapshot resources {};
 	std::array<ShaderVertexInputInfo, 3>         vertex_info {};
 	ShaderPixelInputInfo                         pixel_info {};
@@ -2787,9 +3720,9 @@ void ShaderPrecompiler::CompileGraphics(Job& job) {
 	uint64_t                                     vs_hash = 0;
 	uint64_t                                     ps_hash = 0;
 	for (uint32_t i = 0; i < count; i++) {
-		const auto* stage = AcquireStage(record.vertex[i]);
+		const auto* stage = AcquireStage(record.vertex[i], true);
 		if (stage == nullptr) {
-			if (!job.warm) m_skipped_graphics.fetch_add(1);
+			m_skipped_graphics.fetch_add(1);
 			return;
 		}
 		vertex_info[i]       = stage->record.vertex;
@@ -2799,18 +3732,15 @@ void ShaderPrecompiler::CompileGraphics(Job& job) {
 		vs_hash            = i == 0 ? stage->record.shader_hash : vs_hash;
 	}
 	if (record.pixel != 0) {
-		const auto* stage = AcquireStage(record.pixel);
+		const auto* stage = AcquireStage(record.pixel, true);
 		if (stage == nullptr) {
-			if (!job.warm) m_skipped_graphics.fetch_add(1);
+			m_skipped_graphics.fetch_add(1);
 			return;
 		}
 		pixel_info       = stage->record.pixel;
 		pixel_info.stage = {.program = &stage->info, .resources = &resources};
 		programs.pixel   = {.id = 4u, .module = stage->module};
 		ps_hash          = stage->record.shader_hash;
-	}
-	if (job.warm) {
-		return; // its pipeline is in the saved driver cache
 	}
 	const auto  stages = std::span<const ShaderVertexInputInfo>(vertex_info.data(), count);
 	const auto* pixel  = record.pixel != 0 ? &pixel_info : nullptr;
@@ -2834,14 +3764,23 @@ void ShaderPrecompiler::CompileGraphics(Job& job) {
 	}
 	PipelineCache::Pipeline pipeline;
 	const auto              create_begin = std::chrono::steady_clock::now();
-	CreatePipelineInternal(m_graphics, pipeline, record.rendering, record.vertex_input, stages, pixel, programs,
-	                       record.static_params, m_driver_cache);
+	if (Config::PrecompileOnly() && PrecompileSoftFailEnabled()) {
+		Common::PrecompileSoftExitFrame soft_frame;
+		if (setjmp(soft_frame.Buf()) != 0) {
+			RecordSoftSkip(job.key, ps_hash, "gpip", Common::LastPrecompileSoftExitMessage());
+			m_skipped_graphics.fetch_add(1);
+			return;
+		}
+		CreatePipelineInternalNoInline(m_graphics, pipeline, record.rendering, record.vertex_input, stages, pixel,
+		                               programs, record.static_params, m_driver_cache);
+	} else {
+		CreatePipelineInternal(m_graphics, pipeline, record.rendering, record.vertex_input, stages, pixel, programs,
+		                       record.static_params, m_driver_cache);
+	}
 	const auto create_ms =
 	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - create_begin).count();
 	const bool created = pipeline.pipeline != nullptr;
 	m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
-	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 	if (created && m_warm != nullptr) {
 		m_warm->Mark(job.key, true);
 	}
@@ -2914,17 +3853,55 @@ bool ShaderPrecompiler::ReusePlanWanted(uint64_t program) const {
 	return !m_reuse_programs_taken.contains(program) && !m_reuse_programs.contains(program);
 }
 
+bool ShaderPrecompiler::LazyDiskActive() const {
+	return ShaderReuseLazyEnabled() && m_disk != nullptr && ShaderReuseDiskMode() == 1;
+}
+
+const PrecompileStageRecord* ShaderPrecompiler::FindStageRecord(uint64_t key, ShaderType stage) const {
+	if (stage == ShaderType::Compute) {
+		const auto it = m_compute_record_index.find(key);
+		return it != m_compute_record_index.end() ? &m_compute_records[it->second] : nullptr;
+	}
+	const auto it = m_stages.find(key);
+	return it != m_stages.end() ? &it->second.record : nullptr;
+}
+
+bool ShaderPrecompiler::ReuseNeedWork(const PrecompileStageRecord& record, uint64_t key) {
+    if (m_ir && m_ir->needsSeed(record)) return true;
+	if (!LazyDiskActive()) {
+		return ReuseWanted(key);
+	}
+	{
+		std::lock_guard lock(m_reuse_mutex);
+		if (m_reuse_taken.contains(key)) return false;
+	}
+	if (!m_disk->Contains(key)) {
+		return true;
+	}
+	const uint64_t program = ProgramKey(RecordIdentity(record));
+	if (!m_disk->ContainsPlan(program)) {
+		std::lock_guard lock(m_reuse_mutex);
+		if (!m_reuse_programs_taken.contains(program) && m_lazy_plan_attempted.insert(program).second) {
+			return true;
+		}
+	}
+	g_reuse.lazy_skipped_warm.fetch_add(1, std::memory_order_relaxed);
+	return false;
+}
+
 // A warm graphics job: one of its stages is still to be compiled and wanted by the store.
 bool ShaderPrecompiler::AnyStageWanted(const PrecompileGraphicsRecord& record) {
-	std::vector<uint64_t> idle;
+	std::vector<std::pair<uint64_t, const PrecompileStageRecord*>> idle;
 	{
 		std::lock_guard lock(m_mutex);
 		ForEachStage(record, [&](uint64_t key) {
 			const auto found = m_stages.find(key);
-			if (found != m_stages.end() && found->second.state == StageState::Idle) idle.push_back(key);
+			if (found != m_stages.end() && found->second.state == StageState::Idle) {
+				idle.emplace_back(key, &found->second.record);
+			}
 		});
 	}
-	return std::ranges::any_of(idle, [this](uint64_t key) { return ReuseWanted(key); });
+	return std::ranges::any_of(idle, [this](const auto& item) { return ReuseNeedWork(*item.second, item.first); });
 }
 
 void ShaderPrecompiler::StoreReuse(const PrecompileStageRecord& record, uint64_t key, uint64_t program,
@@ -3000,7 +3977,7 @@ bool ShaderPrecompiler::NullShareJournal(const PrecompileReuseIdentity& identity
 }
 
 bool ShaderPrecompiler::TakeReusedPlan(const PrecompileReuseIdentity&                     identity,
-                                       std::optional<ShaderRecompiler::IR::ResourcePlan>& plan) {
+                                       std::optional<ShaderRecompiler::IR::ResourcePlan>& plan, ReuseDisk::Decoded* decoded) {
 	const uint64_t                                 program = ProgramKey(identity);
 	std::vector<ShaderRecompiler::IR::ResourcePlan> released; // destroyed after the lock is released
 	bool                                           found = false;
@@ -3025,6 +4002,30 @@ bool ShaderPrecompiler::TakeReusedPlan(const PrecompileReuseIdentity&           
 		m_reuse_programs.erase(program);
 		g_reuse.held_bytes.store(m_reuse_bytes, std::memory_order_relaxed);
 	}
+	if (!found && LazyDiskActive()) {
+		bool program_matches = false;
+		if (const auto rec_it = m_program_records.find(program); rec_it != m_program_records.end()) {
+			for (const auto* rec: rec_it->second) {
+				if (SameProgram(*rec, identity)) {
+					program_matches = true;
+					break;
+				}
+			}
+		}
+		if (program_matches && m_disk->ContainsPlan(program)) {
+			const auto                         t0 = std::chrono::steady_clock::now();
+			ShaderRecompiler::IR::ResourcePlan loaded_plan;
+			const bool                         ok = m_disk->LoadPlan(program, loaded_plan, decoded);
+			const auto                         us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+			g_reuse.lazy_load_us.fetch_add(us, std::memory_order_relaxed);
+			if (ok) {
+				plan.emplace(std::move(loaded_plan));
+				found = true;
+				g_reuse.lazy_plan_hits.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
 	(found ? g_reuse.plan_hits : g_reuse.plan_misses).fetch_add(1, std::memory_order_relaxed);
 	return found;
 }
@@ -3032,7 +4033,7 @@ bool ShaderPrecompiler::TakeReusedPlan(const PrecompileReuseIdentity&           
 bool ShaderPrecompiler::TakeReusedCompile(uint64_t key, const PrecompileReuseIdentity& identity,
                                           uint32_t                                            push_data_start,
                                           const ShaderRecompiler::IR::ResourceSpecialization& specialization,
-                                          bool queued_dropped, PrecompileReused& out) {
+                                          bool queued_dropped, PrecompileReused& out, ReuseDisk::Decoded* decoded) {
 	std::optional<ReuseEntry> taken; // destroyed after the lock is released
 	bool                      same = false;
 	{
@@ -3066,7 +4067,42 @@ bool ShaderPrecompiler::TakeReusedCompile(uint64_t key, const PrecompileReuseIde
 		g_reuse.found.fetch_add(1, std::memory_order_relaxed);
 		return true;
 	}
-	const auto reason = taken.has_value() ? ReuseMiss::Differs : ReuseMissReason(key, queued_dropped);
+	bool lazy_differs = false;
+	if (!taken.has_value() && LazyDiskActive()) {
+		if (const PrecompileStageRecord* rec = FindStageRecord(key, identity.stage); rec != nullptr) {
+			const bool rec_same = SameProgram(*rec, identity) && rec->push_data_start == push_data_start &&
+			                      rec->specialization == specialization;
+			if (!rec_same) {
+				lazy_differs = true;
+			} else if (m_disk->Contains(key)) {
+				const auto                               t0 = std::chrono::steady_clock::now();
+				std::vector<uint32_t>                    spirv;
+				ShaderRecompiler::IR::CompiledShaderInfo info;
+				double                                   translate_ms = 0.0;
+				double                                   compile_ms   = 0.0;
+				const bool                               ok = m_disk->Load(key, spirv, info, translate_ms, compile_ms, decoded);
+				const auto                               us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+                        .count());
+				g_reuse.lazy_load_us.fetch_add(us, std::memory_order_relaxed);
+				if (ok) {
+					const uint64_t h = XXH3_64bits(spirv.data(), spirv.size() * sizeof(uint32_t));
+					if (rec->revision == Revision() && h != rec->spirv_hash) {
+						g_reuse.lazy_disk_hash_mismatch.fetch_add(1, std::memory_order_relaxed);
+					} else {
+						out.spirv        = std::move(spirv);
+						out.info         = std::move(info);
+						out.translate_ms = translate_ms;
+						out.compile_ms   = compile_ms;
+						g_reuse.found.fetch_add(1, std::memory_order_relaxed);
+						g_reuse.lazy_compile_hits.fetch_add(1, std::memory_order_relaxed);
+						return true;
+					}
+				}
+			}
+		}
+	}
+	const auto reason = (taken.has_value() || lazy_differs) ? ReuseMiss::Differs : ReuseMissReason(key, queued_dropped);
 	g_reuse.misses[static_cast<uint32_t>(reason)].fetch_add(1, std::memory_order_relaxed);
 	// Which permutations the GPU thread translates itself every session, and why (the first 256; a few dozen a session).
 	static std::atomic_uint logged {0};
@@ -3259,15 +4295,33 @@ std::vector<uint64_t> PrecompileWarmList::TakeMarked() {
 	return entries;
 }
 
-void PrecompileWarmList::Commit(std::vector<uint64_t> entries, bool written, uint64_t cache_payload_bytes) {
+bool PrecompileWarmList::HasPendingMarked() const {
+	std::lock_guard lock(m_mutex);
+	return !m_marked.empty() || m_warm_dirty;
+}
+
+bool PrecompileWarmList::Commit(std::vector<uint64_t> entries, bool written, uint64_t cache_payload_bytes) {
 	std::lock_guard lock(m_mutex);
 	if (!written) {
 		m_marked.insert(entries.begin(), entries.end());
-		return;
+		if (!entries.empty()) m_warm_dirty = true;
+		return false;
 	}
-	m_saved.insert(entries.begin(), entries.end());
-	// Rewritten at every save: the payload size it records is the check against a driver cache started again.
-	WriteLocked(cache_payload_bytes);
+	// S1-SAVE (ASTRA-63): write sidecar .warm from a snapshot BEFORE mutating m_saved so a flush/close/rename
+	// failure never loses debt and schedules a clean retry on the next save or shutdown.
+	auto candidate_saved = m_saved;
+	candidate_saved.insert(entries.begin(), entries.end());
+	const bool sidecar_ok = WriteLocked(cache_payload_bytes, candidate_saved);
+	if (!sidecar_ok) {
+		m_marked.insert(entries.begin(), entries.end());
+		m_warm_dirty = true;
+		std::fprintf(stderr, "WARM_SAVE failed path=%s entries=%zu bytes=%llu\n", m_path.string().c_str(),
+		             entries.size(), static_cast<unsigned long long>(cache_payload_bytes));
+		std::fflush(stderr);
+		return false;
+	}
+	m_saved      = std::move(candidate_saved);
+	m_warm_dirty = false;
 	if (PruneMode() == 2) {
 		std::fprintf(stderr,
 		             "SHADER_PRECOMPILE_WARM_PRUNE verify lookups=%llu hits_on_other_builds=%llu other_entries=%zu "
@@ -3276,10 +4330,12 @@ void PrecompileWarmList::Commit(std::vector<uint64_t> entries, bool written, uin
 		             m_verify_other.size());
 		std::fflush(stderr);
 	}
+	return true;
 }
 
-// Into a temporary file that replaces the list.
-void PrecompileWarmList::WriteLocked(uint64_t cache_payload_bytes) const {
+// Into a temporary file that replaces the list atomically.
+bool PrecompileWarmList::WriteLocked(uint64_t cache_payload_bytes,
+                                     const std::unordered_set<uint64_t>& saved_snapshot) const {
 	std::vector<uint8_t> bytes;
 	const auto           put = [&](const void* data, size_t size) {
 		const auto* begin = static_cast<const uint8_t*>(data);
@@ -3288,7 +4344,7 @@ void PrecompileWarmList::WriteLocked(uint64_t cache_payload_bytes) const {
 	const bool     by_build       = PruneMode() != 0; // KYTY_SHADER_PRECOMPILE_WARM_PRUNE
 	const auto     version        = by_build ? WarmListBuildsVersion : WarmListVersion;
 	const auto     signature_size = static_cast<uint32_t>(m_signature.size());
-	const uint64_t count          = m_saved.size();
+	const uint64_t count          = saved_snapshot.size();
 	put(WarmListMagic, sizeof(WarmListMagic));
 	put(&version, sizeof(version));
 	put(&signature_size, sizeof(signature_size));
@@ -3302,7 +4358,7 @@ void PrecompileWarmList::WriteLocked(uint64_t cache_payload_bytes) const {
 		put(&revision, sizeof(revision));
 	}
 	put(&count, sizeof(count));
-	for (const auto entry: m_saved) {
+	for (const auto entry: saved_snapshot) {
 		put(&entry, sizeof(entry));
 	}
 	if (by_build) {
@@ -3316,17 +4372,23 @@ void PrecompileWarmList::WriteLocked(uint64_t cache_payload_bytes) const {
 	const uint64_t checksum = XXH3_64bits(bytes.data(), bytes.size());
 	put(&checksum, sizeof(checksum));
 	std::error_code ec;
-	std::filesystem::create_directories(m_path.parent_path(), ec);
+	if (!m_path.parent_path().empty()) {
+		std::filesystem::create_directories(m_path.parent_path(), ec);
+		if (ec) return false;
+	}
 	auto temp_path = m_path;
 	temp_path += ".tmp";
-	if (std::FILE* f = std::fopen(temp_path.string().c_str(), "wb")) {
-		std::fwrite(bytes.data(), 1, bytes.size(), f);
-		const bool written = std::fflush(f) == 0 && std::ferror(f) == 0;
-		std::fclose(f);
-		if (written) {
-			std::filesystem::rename(temp_path, m_path, ec);
-		}
+	std::FILE* f = std::fopen(temp_path.string().c_str(), "wb");
+	if (f == nullptr) return false;
+	const bool wrote   = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+	const bool flushed = wrote && std::fflush(f) == 0 && std::ferror(f) == 0;
+	const bool closed  = std::fclose(f) == 0;
+	if (!flushed || !closed || !Common::AtomicReplaceFile(temp_path, m_path)) {
+		std::error_code rm_ec;
+		std::filesystem::remove(temp_path, rm_ec);
+		return false;
 	}
+	return true;
 }
 
 } // namespace Libs::Graphics

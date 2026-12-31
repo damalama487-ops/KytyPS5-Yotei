@@ -1,3 +1,4 @@
+// Modified 2026-12-20: S1-SAVE PrecompileWarmList::HasPendingMarked() (GPL-2.0-only).
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_SHADERPRECOMPILE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_SHADERPRECOMPILE_H_
 
@@ -13,6 +14,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -32,6 +34,7 @@ struct GraphicContext;
 
 namespace ShaderRecompiler {
 struct CompileOptions;
+struct TranslateResult;
 } // namespace ShaderRecompiler
 
 // KYTY_SHADER_PRECOMPILE=1: every compute permutation the GPU thread compiles is recorded once in
@@ -125,7 +128,7 @@ void SetStageCompileOptions(ShaderRecompiler::CompileOptions& options);
 // Makes the calling thread one (PipelineCache's table compile workers, KYTY_PERF_TABLE_ASYNC): named `name`, below
 // normal priority, its pipeline creations labelled and given up on as a ShaderPrecompiler worker's (CreatePipelineInternal
 // leaves the pipeline null where the GPU thread would exit).
-void EnterBackgroundCompileThread(const char* name);
+void EnterBackgroundCompileThread(const char* name, bool normal_priority = false);
 
 // The shader reuse (needs KYTY_SHADER_PRECOMPILE=1, off with --precompile-only): the background compiles keep what they
 // translate and compile instead of throwing it away (once a start re-translated ~3,600 recorded permutations
@@ -142,6 +145,19 @@ void EnterBackgroundCompileThread(const char* name);
 // translated for the store but make no pipeline.
 // Counters: "PERF shader_reuse" (KYTY_TRACE_PERF) and reuse= in the STARTUP lines (KYTY_TRACE_STARTUP).
 [[nodiscard]] bool ShaderReuseEnabled();
+// KYTY_PERF_SHADER_REUSE_LAZY=1 (default 0): keep ShaderReuseStore on disk (ReuseDisk) instead of decompressing
+// all warm entries into RAM at startup; GPU thread loads only requested entries/plans on demand.
+[[nodiscard]] bool ShaderReuseLazyEnabled();
+// KYTY_PRECOMPILE_SYNTH_DEFAULT_SPEC=1 (default 0): for synthetic hints records (revision==0 and empty
+// specialization), synthesize default ResourceSpecialization from translated.program.info during precompile.
+[[nodiscard]] bool PrecompileSynthDefaultSpecEnabled();
+// KYTY_PRECOMPILE_SOFT_FAIL=1 (default 0): during --precompile-only, catch EXIT(...) inside worker shader
+// translation/compile, append the failing key to .suspects and keep compiling remaining jobs in one pass.
+[[nodiscard]] bool PrecompileSoftFailEnabled();
+// KYTY_PRECOMPILE_MAX_SPIRV_WORDS=<N> (default 0 = unlimited): during --precompile-only, skip modules whose
+// emitted SPIR-V exceeds N uint32 words BEFORE passing them to the Vulkan driver (guards against giant
+// all_shaders.xpps ubershaders that blow up driver compile time and commit RAM).
+[[nodiscard]] size_t PrecompileMaxSpirvWords();
 
 // What decides the translation of a program, as the GPU thread compiles it (spans into its live state) and as a
 // background compile of a record compiled it. The recompiler reads of the stage input only what its static key
@@ -204,19 +220,24 @@ public:
 	[[nodiscard]] bool Contains(uint64_t key, bool graphics) const;
 	// A driver-cache save, before it fetches the cache's data: the entries marked so far.
 	[[nodiscard]] std::vector<uint64_t> TakeMarked();
-	// After that save: `written` (the cache file holds their pipelines now) keeps them and rewrites the list with
-	// the saved payload size; otherwise they wait for the next save.
-	void Commit(std::vector<uint64_t> entries, bool written, uint64_t cache_payload_bytes);
+	// True when any newly compiled pipeline entry is still waiting for a successful driver-cache save.
+	[[nodiscard]] bool HasPendingMarked() const;
+	// After that save: `written` (the cache file holds their pipelines now) persists the list with the saved payload
+	// size and commits `entries` into m_saved ONLY if the sidecar write+flush+close+atomic-replace succeeds; otherwise
+	// keeps them pending for retry and returns false.
+	[[nodiscard]] bool Commit(std::vector<uint64_t> entries, bool written, uint64_t cache_payload_bytes);
 
 private:
 	[[nodiscard]] static uint64_t Entry(uint64_t key, bool graphics);
-	void WriteLocked(uint64_t cache_payload_bytes) const;
+	[[nodiscard]] bool            WriteLocked(uint64_t cache_payload_bytes,
+	                                          const std::unordered_set<uint64_t>& saved_snapshot) const;
 
 	std::filesystem::path        m_path;
 	std::string                  m_signature; // the driver cache's (DriverCacheSignature)
 	mutable std::mutex           m_mutex;
 	std::unordered_set<uint64_t> m_saved;  // in the list file, so in the saved driver cache (PruneMode: of this build)
 	std::unordered_set<uint64_t> m_marked; // created since the last TakeMarked
+	bool                         m_warm_dirty = false; // sidecar .warm write failed and needs retry
 	// PruneMode: the other builds' entries kept (most recently saved first), written back after this build's.
 	std::vector<std::pair<uint64_t, std::vector<uint64_t>>> m_other_builds;
 	// PruneMode 2: every other build's entry of the file (kept and dropped), and the lookups checked against them.
@@ -251,6 +272,7 @@ struct PrecompileProgress {
 // window title; -1 when not waiting.
 inline std::atomic<int> g_precompile_wait_percent {-1};
 
+class IrStore;
 class ShaderPrecompiler {
 public:
 	// `warm` (may be null, owned by the caller): jobs whose pipelines it holds are dropped at load; created ones are
@@ -277,6 +299,7 @@ public:
 	void RequestStop();
 	// Stops and joins the workers (idempotent); before anything they use is destroyed.
 	void Stop();
+	void FinishIrPack(const std::atomic<bool>& stop);
 	// True while workers still have jobs (the driver cache keeps growing).
 	[[nodiscard]] bool Busy() const;
 
@@ -287,16 +310,18 @@ public:
 	// (Also a PipelineCache table compile worker, KYTY_PERF_TABLE_ASYNC, before it creates the pipeline of a queued draw:
 	// it waits there instead of the GPU thread.)
 	bool BeforeCompile(uint64_t key);
+	bool HasIr() const { return bool(m_ir); }
+	bool RestoreIr(const PrecompileReuseIdentity&, ShaderRecompiler::TranslateResult&);
 
 	// The shader reuse (GPU thread). The first use of a program: the resource plan of a stored translation of
 	// it (false: none; the GPU thread translates). Every stored plan of the program is released either way.
-	bool TakeReusedPlan(const PrecompileReuseIdentity& identity, std::optional<ShaderRecompiler::IR::ResourcePlan>& plan);
+	bool TakeReusedPlan(const PrecompileReuseIdentity& identity, std::optional<ShaderRecompiler::IR::ResourcePlan>& plan, ReuseDisk::Decoded* decoded);
 	// Before the GPU thread compiles the permutation with record key `key` (PrecompileKey): the stored compile of
 	// exactly these inputs, moved out and freed (false: none; a worker that finishes it later keeps nothing).
 	// `queued_dropped`: BeforeCompile just dropped its job (a miss counts as not finished).
 	bool TakeReusedCompile(uint64_t key, const PrecompileReuseIdentity& identity, uint32_t push_data_start,
 	                       const ShaderRecompiler::IR::ResourceSpecialization& specialization, bool queued_dropped,
-	                       PrecompileReused& out);
+	                       PrecompileReused& out, ReuseDisk::Decoded* decoded);
 	// The null share journal: the last live {format, swizzle} of each buffer
 	// binding of the program in its loaded journal records (compute or graphics stage), in file order: a binding whose
 	// V# was live (run-time stride, a format) in a record takes that record's values. Resized to `buffers` ({0, 0}:
@@ -312,6 +337,18 @@ public:
 	void RecordPipeline(const PrecompileGraphicsRecord& record);
 	// Flushes journals and disk reuse store (safe during quick_exit shutdown).
 	void FlushForQuickExit();
+
+	// Scene preload + hot core (KYTY_PSO_SCENE_PRELOAD=1, KYTY_PSO_HOT_PRELOAD=<N>, KYTY_PSO_PRELOAD_POOL_MAX=<N>).
+	// All disabled by default (=0).
+	[[nodiscard]] static bool     ScenePreloadEnabled();
+	[[nodiscard]] static uint32_t HotPreloadLimit();
+	[[nodiscard]] static uint32_t PreloadPoolMax();
+	void OnAprFileFirstRead(std::string_view basename);
+    bool CsTransfer() const { return m_cs_transfer; }
+    bool TakeCompute(uint64_t key, uint64_t digest, PipelineCache::Pipeline& out);
+    bool TakePreloadedGraphics(uint64_t recipe_key, PipelineCache::Pipeline& out);
+	void NoteRuntimeGraphicsUse(uint64_t recipe_key);
+	void LogScenePreloadSummary() const;
 
 private:
 	enum class JobState : uint8_t { Queued, Running, Done, Dropped };
@@ -365,18 +402,34 @@ private:
 	// `key`: the record's key. `need_module`: false for a warm job's permutation (no pipeline is made from it).
 	bool CompileModule(const PrecompileStageRecord& record, uint64_t key, bool need_module, vk::ShaderModule& module,
 	                   ShaderRecompiler::IR::CompiledShaderInfo& info, size_t& spirv_words);
+#if defined(_MSC_VER)
+	__declspec(noinline)
+#else
+	__attribute__((noinline))
+#endif
+	bool CompileModuleBody(const PrecompileStageRecord& record, uint64_t key, bool need_module,
+	                       vk::ShaderModule& module, ShaderRecompiler::IR::CompiledShaderInfo& info,
+	                       size_t& spirv_words);
+	void RecordSoftSkip(uint64_t key, uint64_t shader_hash, const char* kind, const char* reason);
 	void Compile(const PrecompileStageRecord& record, uint64_t key, bool warm);
 	// The shader reuse (workers). `any_size`: wanted also with the store at its budget.
 	[[nodiscard]] bool ReuseWanted(uint64_t key, bool any_size = false) const;
+	[[nodiscard]] bool ReuseNeedWork(const PrecompileStageRecord& record, uint64_t key);
 	[[nodiscard]] bool ReusePlanWanted(uint64_t program) const;
+	[[nodiscard]] bool LazyDiskActive() const;
+	[[nodiscard]] const PrecompileStageRecord* FindStageRecord(uint64_t key, ShaderType stage) const;
 	[[nodiscard]] bool AnyStageWanted(const PrecompileGraphicsRecord& record);
 	void StoreReuse(const PrecompileStageRecord& record, uint64_t key, uint64_t program,
 	                std::optional<ShaderRecompiler::IR::ResourcePlan> plan, std::vector<uint32_t> spirv,
 	                const ShaderRecompiler::IR::CompiledShaderInfo& info, double translate_ms, double compile_ms);
 	[[nodiscard]] ReuseMiss ReuseMissReason(uint64_t key, bool queued_dropped);
 	void CompileGraphics(Job& job);
+	void CompileGraphicsPreload(uint32_t record_index, uint64_t recipe_key);
 	void CompileStageOnly(uint64_t key);
-	const Stage* AcquireStage(uint64_t key);
+	const Stage* AcquireStage(uint64_t key, bool need_module = true, bool track_inflight = true);
+	void LoadSceneTable();
+	void SaveSceneTableIfDirty() const;
+	void EnqueuePreloadKeys(std::span<const uint64_t> keys);
 	void ReleaseStagesLocked(const PrecompileGraphicsRecord& record, std::vector<vk::ShaderModule>& unused);
 	void CollectModulesLocked(std::vector<vk::ShaderModule>& modules);
 	void DestroyModules(std::vector<vk::ShaderModule>& modules);
@@ -407,6 +460,8 @@ private:
 	// The null share journal: the loaded records (compute and graphics stages, file order) by program key
 	// (ProgramKey of the record's identity); fixed once loaded.
 	std::unordered_map<uint64_t, std::vector<const PrecompileStageRecord*>> m_program_records;
+    void PrimeGraphicsReuse();
+	std::unique_ptr<IrStore> m_ir;
 	std::unordered_set<uint64_t>           m_recorded;          // in the compute journal
 	std::unordered_set<uint64_t>           m_recorded_graphics; // in the graphics journal (stages and pipelines)
 	std::unordered_set<uint64_t>           m_inflight;
@@ -427,6 +482,9 @@ private:
 	// Records this build cannot make with this run's settings (recorded under other ones): their resource layout or an
 	// image conversion format (CompileModule); each is skipped instead of ending the process.
 	std::atomic<uint32_t>                  m_rejected {0};
+	// KYTY_PRECOMPILE_SOFT_FAIL=1 (--precompile-only): count and unique keys skipped after a caught EXIT(...).
+	std::atomic<uint64_t>                  m_soft_skipped {0};
+	std::unordered_set<uint64_t>           m_soft_suspects; // guarded by m_mutex
 
 	// The shader reuse: the store (a leaf lock: nothing else is locked while it is held).
 	mutable std::mutex                          m_reuse_mutex;
@@ -434,8 +492,60 @@ private:
 	std::unordered_multimap<uint64_t, uint64_t> m_reuse_programs;       // program key -> record keys holding a plan
 	std::unordered_set<uint64_t>                m_reuse_taken;          // record keys the GPU thread compiled
 	std::unordered_set<uint64_t>                m_reuse_programs_taken; // programs the GPU thread has (no plan needed)
+	std::unordered_set<uint64_t>                m_lazy_plan_attempted;  // lazy mode: programs already translated for plan
 	size_t                                      m_reuse_bytes = 0;
+	// Immutable after LoadCompute (read-only lookup for lazy disk reuse).
+	std::unordered_map<uint64_t, uint32_t>      m_compute_record_index;
+
+	// Scene preload + hot core (all lock ordering: m_scene_rec_mutex, m_preload_mutex, m_mutex are NEVER nested).
+    void IndexCompute(const std::vector<Job>& jobs);
+    void PrepareCompute(uint32_t index);
+    void EnqueueCompute(std::string_view name);
+    bool m_cs_transfer = false;
+    bool m_cs_enabled = false;
+    std::unordered_map<std::string,std::vector<uint32_t>> m_cs_packages;
+    std::unordered_set<uint32_t> m_cs_seen;
+    std::deque<uint32_t> m_cs_queue;
+    struct LiveCompute { PipelineCache::Pipeline pipeline; uint64_t digest; };
+    std::unordered_map<uint64_t,LiveCompute> m_cs_live;
+    std::unordered_set<uint64_t> m_cs_consumed;
+    std::atomic_uint m_cs_built{0}, m_cs_adopted{0}, m_cs_skipped{0}, m_cs_differ{0};
+    struct PreloadedEntry {
+		PipelineCache::Pipeline pipeline;
+		uint64_t                seq = 0;
+	};
+	struct RecentScene {
+		std::string                           name;
+		std::chrono::steady_clock::time_point at {};
+	};
+	std::filesystem::path                                    m_scene_table_path;
+	std::unordered_map<uint64_t, uint32_t>                   m_graphics_record_index; // recipe_key -> m_graphics_records index (fixed after LoadGraphics)
+	std::vector<uint64_t>                                    m_scene_hot_keys;        // fixed after LoadSceneTable
+	// Protected by m_mutex:
+	std::deque<uint32_t>                                     m_preload_queue;
+	std::unordered_set<uint64_t>                             m_preload_queued;
+	// Protected by m_preload_mutex (leaf lock; destroy evicted vk::Pipeline outside the lock):
+	mutable std::mutex                                       m_preload_mutex;
+	std::unordered_map<uint64_t, PreloadedEntry>             m_preloaded_gfx;
+	std::unordered_set<uint64_t>                             m_adopted_keys;
+	uint64_t                                                 m_preload_seq = 0;
+	// Protected by m_scene_rec_mutex (leaf lock):
+	mutable std::mutex                                       m_scene_rec_mutex;
+	std::unordered_map<std::string, std::vector<uint64_t>>   m_scene_table;
+	std::deque<RecentScene>                                  m_recent_scenes;
+	std::unordered_set<uint64_t>                             m_recorded_scene_pairs;
+	bool                                                     m_scene_table_dirty = false;
+	// Stats:
+	std::atomic<uint64_t>                                    m_scene_triggers {0};
+	std::atomic<uint64_t>                                    m_preload_built {0};
+	std::atomic<uint64_t>                                    m_preload_adopted {0};
+	std::atomic<uint64_t>                                    m_preload_evicted {0};
+	std::atomic<uint64_t>                                    m_scene_recorded_pairs {0};
 };
+
+// Lightweight hooks called from libAmpr.cpp (do not pull Vulkan headers into libAmpr.cpp).
+[[nodiscard]] bool ScenePreloadActive();
+void               NotifyAprFileFirstRead(std::string_view basename);
 
 } // namespace Libs::Graphics
 

@@ -111,6 +111,7 @@ std::string PipelineVariantDiff(const PipelineVariant& a, const PipelineVariant&
 }
 
 void NotePipelineVariant(uint64_t vs_hash, uint64_t ps_hash, const PipelineVariant& variant, double ms, bool background) {
+	if (!PerfEnabled()) return;
 	static std::mutex                                                           mutex;
 	static std::map<std::pair<uint64_t, uint64_t>, std::vector<PipelineVariant>> seen;
 	std::string                                                                 diff;
@@ -410,6 +411,132 @@ static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descr
 	}
 }
 
+namespace {
+struct DslBindingKey {
+	uint32_t binding = 0;
+	uint32_t type    = 0;
+	uint32_t count   = 0;
+	uint32_t stages  = 0;
+	bool operator==(const DslBindingKey& o) const = default;
+	bool operator<(const DslBindingKey& o) const {
+		if (binding != o.binding) return binding < o.binding;
+		if (type != o.type) return type < o.type;
+		if (count != o.count) return count < o.count;
+		return stages < o.stages;
+	}
+};
+
+struct DslKey {
+	bool                       push_descriptors = false;
+	std::vector<DslBindingKey> bindings;
+	bool operator==(const DslKey& o) const = default;
+};
+
+struct DslKeyHash {
+	size_t operator()(const DslKey& k) const noexcept {
+		uint64_t h = k.push_descriptors ? 1469598103934665603ull : 1099511628211ull;
+		for (const auto& b: k.bindings) {
+			h = (h ^ b.binding) * 1099511628211ull;
+			h = (h ^ b.type) * 1099511628211ull;
+			h = (h ^ b.count) * 1099511628211ull;
+			h = (h ^ b.stages) * 1099511628211ull;
+		}
+		return static_cast<size_t>(h);
+	}
+};
+
+struct PlKey {
+	uint64_t set0        = 0;
+	uint64_t set1        = 0;
+	uint32_t push_stages = 0;
+	uint32_t push_size   = 0;
+	bool operator==(const PlKey& o) const = default;
+};
+
+struct PlKeyHash {
+	size_t operator()(const PlKey& k) const noexcept {
+		uint64_t h = 1469598103934665603ull;
+		h = (h ^ k.set0) * 1099511628211ull;
+		h = (h ^ k.set1) * 1099511628211ull;
+		h = (h ^ k.push_stages) * 1099511628211ull;
+		h = (h ^ k.push_size) * 1099511628211ull;
+		return static_cast<size_t>(h);
+	}
+};
+
+std::mutex                                                      g_layout_cache_mutex;
+std::unordered_map<DslKey, vk::DescriptorSetLayout, DslKeyHash> g_dsl_cache;
+std::unordered_map<PlKey, vk::PipelineLayout, PlKeyHash>        g_pl_cache;
+uint64_t                                                        g_dsl_hits = 0;
+uint64_t                                                        g_pl_hits  = 0;
+
+bool GetOrCreatePipelineLayout(GraphicContext& graphics, const std::array<vk::DescriptorSetLayout, 2>& set_layouts,
+                               uint32_t set_layout_count, const vk::PushConstantRange& push_constants,
+                               bool non_fatal, vk::PipelineLayout& out_layout) {
+	PlKey key {};
+	key.set0        = set_layout_count >= 1 ? reinterpret_cast<uint64_t>(static_cast<VkDescriptorSetLayout>(set_layouts[0])) : 0ull;
+	key.set1        = set_layout_count >= 2 ? reinterpret_cast<uint64_t>(static_cast<VkDescriptorSetLayout>(set_layouts[1])) : 0ull;
+	key.push_stages = static_cast<uint32_t>(push_constants.stageFlags);
+	key.push_size   = push_constants.size;
+	{
+		std::lock_guard lock(g_layout_cache_mutex);
+		if (const auto it = g_pl_cache.find(key); it != g_pl_cache.end()) {
+			g_pl_hits++;
+			out_layout = it->second;
+			return true;
+		}
+	}
+	vk::PipelineLayoutCreateInfo pipeline_layout_info {};
+	pipeline_layout_info.setLayoutCount         = set_layout_count;
+	pipeline_layout_info.pSetLayouts            = set_layouts.data();
+	pipeline_layout_info.pushConstantRangeCount = 1;
+	pipeline_layout_info.pPushConstantRanges    = &push_constants;
+	vk::PipelineLayout created = nullptr;
+	const auto result = graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr, &created);
+	if (non_fatal && (result != vk::Result::eSuccess || created == nullptr)) {
+		out_layout = nullptr;
+		return false;
+	}
+	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	EXIT_NOT_IMPLEMENTED(created == nullptr);
+	{
+		std::lock_guard lock(g_layout_cache_mutex);
+		auto [it, inserted] = g_pl_cache.emplace(key, created);
+		if (!inserted) {
+			graphics.device.destroyPipelineLayout(created, nullptr);
+			created = it->second;
+			g_pl_hits++;
+		}
+	}
+	out_layout = created;
+	return true;
+}
+} // namespace
+
+void DestroyCachedPipelineLayouts(vk::Device device) {
+	std::lock_guard lock(g_layout_cache_mutex);
+	if (!g_dsl_cache.empty() || !g_pl_cache.empty() || g_dsl_hits > 0 || g_pl_hits > 0) {
+		std::fprintf(stderr, "PSO_LAYOUT_CACHE_SUMMARY dsl_hits=%llu dsl_created=%zu pl_hits=%llu pl_created=%zu\n",
+		             static_cast<unsigned long long>(g_dsl_hits), g_dsl_cache.size(),
+		             static_cast<unsigned long long>(g_pl_hits), g_pl_cache.size());
+		std::fflush(stderr);
+	}
+	if (device != nullptr) {
+		for (const auto& [k, pl]: g_pl_cache) {
+			(void)k;
+			if (pl != nullptr) device.destroyPipelineLayout(pl, nullptr);
+		}
+		for (const auto& [k, dsl]: g_dsl_cache) {
+			(void)k;
+			if (dsl != nullptr) device.destroyDescriptorSetLayout(dsl, nullptr);
+		}
+	}
+	g_pl_cache.clear();
+	g_dsl_cache.clear();
+	g_dsl_hits = 0;
+	g_pl_hits  = 0;
+}
+
 // False only on a background compile (shaderPrecompile.h) the driver refused; the GPU thread exits then.
 static bool CreateDescriptorLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                                    std::span<const vk::DescriptorSetLayoutBinding> bindings) {
@@ -450,19 +577,46 @@ static bool CreateDescriptorLayout(GraphicContext& graphics, PipelineCache::Pipe
 	}
 	pipeline.uses_push_descriptors = descriptor_count <= graphics.max_push_descriptors;
 
+	DslKey key {};
+	key.push_descriptors = pipeline.uses_push_descriptors;
+	key.bindings.reserve(bindings.size());
+	for (const auto& b: bindings) {
+		key.bindings.push_back({b.binding, static_cast<uint32_t>(b.descriptorType), b.descriptorCount,
+		                        static_cast<uint32_t>(b.stageFlags)});
+	}
+	std::sort(key.bindings.begin(), key.bindings.end());
+	{
+		std::lock_guard lock(g_layout_cache_mutex);
+		if (const auto it = g_dsl_cache.find(key); it != g_dsl_cache.end()) {
+			g_dsl_hits++;
+			pipeline.descriptor_set_layout = it->second;
+			return true;
+		}
+	}
+
 	vk::DescriptorSetLayoutCreateInfo create {};
 	create.flags        = pipeline.uses_push_descriptors
 	                          ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
 	                          : vk::DescriptorSetLayoutCreateFlags {};
 	create.bindingCount = static_cast<uint32_t>(bindings.size());
 	create.pBindings    = bindings.data();
-	const auto result =
-	    graphics.device.createDescriptorSetLayout(&create, nullptr, &pipeline.descriptor_set_layout);
+	vk::DescriptorSetLayout created = nullptr;
+	const auto result = graphics.device.createDescriptorSetLayout(&create, nullptr, &created);
 	if (result != vk::Result::eSuccess && IsBackgroundCompileThread()) {
 		pipeline.descriptor_set_layout = nullptr;
 		return false;
 	}
 	EXIT_IF(result != vk::Result::eSuccess);
+	{
+		std::lock_guard lock(g_layout_cache_mutex);
+		auto [it, inserted] = g_dsl_cache.emplace(std::move(key), created);
+		if (!inserted) {
+			graphics.device.destroyDescriptorSetLayout(created, nullptr);
+			created = it->second;
+			g_dsl_hits++;
+		}
+	}
+	pipeline.descriptor_set_layout = created;
 	return true;
 }
 
@@ -596,7 +750,12 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderPixelInputInfo*            ps_input_info,
                             const PipelineCache::GraphicsPrograms& programs,
                             const PipelineStaticParameters&        static_params,
-                            vk::PipelineCache                      driver_cache) {
+                            vk::PipelineCache                      driver_cache,
+                            bool                                   fail_on_compile_required,
+                            PipelineCreateResult*                  out_result) {
+	if (out_result != nullptr) *out_result = PipelineCreateResult {};
+	const auto prep_begin = (out_result != nullptr) ? std::chrono::steady_clock::now()
+	                                                : std::chrono::steady_clock::time_point {};
 	const auto& vs_input_info  = vertex_info.front();
 	const auto& vertex_program = programs.vertex[0];
 	const auto& pixel_program  = programs.pixel;
@@ -610,13 +769,19 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	// (the caller destroys the layouts and pipeline left in `pipeline`). It checks the state first
 	// (GraphicsPipelineUnsupported); the driver calls can still fail.
 	const bool background = IsBackgroundCompileThread();
+	const bool non_fatal  = background || fail_on_compile_required;
 	const bool mesh = vs_input_info.stage.program->stage == ShaderType::Mesh;
-	if (background && mesh && !graphics.mesh_shader_enabled) {
+	if (non_fatal && mesh && !graphics.mesh_shader_enabled) {
 		return;
 	}
 	EXIT_NOT_IMPLEMENTED(mesh && !graphics.mesh_shader_enabled);
 	const bool rect_list =
 	    !mesh && !tessellation && static_params.topology == vk::PrimitiveTopology::ePatchList;
+
+	if (fail_on_compile_required && rect_list) {
+		if (out_result != nullptr) out_result->compile_required = true;
+		return;
+	}
 
 	vk::ShaderModule tess_control_shader_module = nullptr;
 	vk::ShaderModule tess_eval_shader_module    = nullptr;
@@ -624,15 +789,15 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (rect_list) {
 		const auto shaders =
 		    BuildRectListShaders(vs_input_info, ps_active ? ps_input_info : nullptr);
-		tess_control_shader_module = background ? TryCompileSPV(shaders.control, graphics.device)
-		                                        : CompileSPV(shaders.control, graphics.device);
+		tess_control_shader_module = non_fatal ? TryCompileSPV(shaders.control, graphics.device)
+		                                       : CompileSPV(shaders.control, graphics.device);
 		if (graphics_debug_dump_enabled()) {
 			LOGF("PipelineTrace: vkCreateShaderModule RectList TCS done module=%p\n",
 			     static_cast<void*>(tess_control_shader_module));
 		}
 
-		tess_eval_shader_module = background ? TryCompileSPV(shaders.evaluation, graphics.device)
-		                                     : CompileSPV(shaders.evaluation, graphics.device);
+		tess_eval_shader_module = non_fatal ? TryCompileSPV(shaders.evaluation, graphics.device)
+		                                    : CompileSPV(shaders.evaluation, graphics.device);
 		if (graphics_debug_dump_enabled()) {
 			LOGF("PipelineTrace: vkCreateShaderModule RectList TES done module=%p\n",
 			     static_cast<void*>(tess_eval_shader_module));
@@ -641,13 +806,21 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	const auto destroy_rect_list_modules = [&] {
 		if (tess_control_shader_module != nullptr) {
 			graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
+			tess_control_shader_module = nullptr;
 		}
 		if (tess_eval_shader_module != nullptr) {
 			graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
+			tess_eval_shader_module = nullptr;
 		}
 	};
+	const auto cleanup_pipeline = [&] {
+		if (pipeline.pipeline != nullptr) {
+			graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+		}
+		pipeline = PipelineCache::Pipeline {};
+	};
 
-	if (background && rect_list &&
+	if (non_fatal && rect_list &&
 	    (tess_control_shader_module == nullptr || tess_eval_shader_module == nullptr)) {
 		destroy_rect_list_modules();
 		return;
@@ -774,7 +947,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	rasterizer.pNext = &clip_ext;
 #endif
 	vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT provoking_vertex {};
-	if (background && static_params.provoking_vtx_last && !graphics.provoking_vertex_last_enabled) {
+	if (non_fatal && static_params.provoking_vtx_last && !graphics.provoking_vertex_last_enabled) {
 		destroy_rect_list_modules();
 		return;
 	}
@@ -859,8 +1032,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		pipeline.uses_image_heap |= ps_input_info->stage.program->info.uses_image_heap;
 	}
 	if (!CreateDescriptorLayout(graphics, pipeline, descriptor_bindings) ||
-	    (background && pipeline.uses_bindless && graphics.bindless_layout == nullptr)) {
+	    (non_fatal && pipeline.uses_bindless && graphics.bindless_layout == nullptr)) {
 		destroy_rect_list_modules();
+		if (fail_on_compile_required) cleanup_pipeline();
 		return;
 	}
 	const vk::PushConstantRange push_constants {graphics_stages, 0,
@@ -877,25 +1051,13 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	EXIT_IF(pipeline.pipeline_layout != nullptr);
 
-	if (graphics_debug_dump_enabled()) {
-		LOGF("PipelineTrace: vkCreatePipelineLayout begin VS=%" PRIu64 " PS=%" PRIu64
-		     " set_layouts=1 push_constants=%" PRIu32 "\n",
-		     vertex_program.id, ps_active ? pixel_program.id : 0, 1u);
-	}
-	auto result = graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
-	                                                   &pipeline.pipeline_layout);
-	if (graphics_debug_dump_enabled()) {
-		LOGF("PipelineTrace: vkCreatePipelineLayout done result=%s layout=%p\n",
-		     vk::to_string(result).c_str(), static_cast<void*>(pipeline.pipeline_layout));
-	}
-	if (background && (result != vk::Result::eSuccess || pipeline.pipeline_layout == nullptr)) {
-		pipeline.pipeline_layout = nullptr;
+	if (!GetOrCreatePipelineLayout(graphics, set_layouts, set_layout_count, push_constants, non_fatal,
+	                               pipeline.pipeline_layout)) {
 		destroy_rect_list_modules();
+		if (fail_on_compile_required) cleanup_pipeline();
 		return;
 	}
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
-
-	EXIT_NOT_IMPLEMENTED(pipeline.pipeline_layout == nullptr);
+	vk::Result result = vk::Result::eSuccess;
 
 	vk::PipelineDepthStencilStateCreateInfo depth_stencil_info {};
 
@@ -971,9 +1133,34 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (want_stats) {
 		pipeline_info.flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;
 	}
+	if (fail_on_compile_required) {
+		pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+	}
+	vk::PipelineCreationFeedback                vk_pipeline_feedback {};
+	std::array<vk::PipelineCreationFeedback, 4> vk_stage_feedbacks {};
+	vk::PipelineCreationFeedbackCreateInfo      vk_feedback_info {};
+	if (out_result != nullptr) {
+		vk_feedback_info.pPipelineCreationFeedback = &vk_pipeline_feedback;
+		vk_feedback_info.pipelineStageCreationFeedbackCount =
+		    shader_stage_count <= 4u ? shader_stage_count : 4u;
+		vk_feedback_info.pPipelineStageCreationFeedbacks = vk_stage_feedbacks.data();
+		vk_feedback_info.pNext                           = pipeline_info.pNext;
+		pipeline_info.pNext                              = &vk_feedback_info;
+	}
 	const auto create_begin = std::chrono::steady_clock::now();
 	result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info, nullptr,
 	                                                 &pipeline.pipeline);
+	if (out_result != nullptr) {
+		const auto create_end = std::chrono::steady_clock::now();
+		const auto fb_flags   = vk_pipeline_feedback.flags;
+		out_result->cache_hit =
+		    bool(fb_flags & vk::PipelineCreationFeedbackFlagBits::eValid) &&
+		    bool(fb_flags & vk::PipelineCreationFeedbackFlagBits::eApplicationPipelineCacheHit);
+		out_result->compile_required = (result == vk::Result::ePipelineCompileRequired);
+		out_result->emu_ms = std::chrono::duration<double, std::milli>(create_begin - prep_begin).count();
+		out_result->vk_ms  = std::chrono::duration<double, std::milli>(create_end - create_begin).count();
+		out_result->fb_ms  = static_cast<double>(vk_pipeline_feedback.duration) / 1e6;
+	}
 	// KYTY_TRACE_STARTUP: every graphics pipeline creation (GPU thread or background), 50 ms+ ones also as slow.
 	if (Common::StartupTrace::Enabled()) {
 		const auto ms =
@@ -1029,12 +1216,19 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		LOGF("PipelineTrace: vkCreateGraphicsPipelines done result=%s pipeline=%p\n",
 		     vk::to_string(result).c_str(), static_cast<void*>(pipeline.pipeline));
 	}
-	if (result != vk::Result::eSuccess) {
+	if (result != vk::Result::eSuccess &&
+	    !(fail_on_compile_required && result == vk::Result::ePipelineCompileRequired)) {
 		std::fprintf(stderr, "vkCreateGraphicsPipelines failed%s: %s VS id=%llu PS id=%llu\n",
-		             background ? " (background)" : "", vk::to_string(result).c_str(),
+		             background ? " (background)" : (fail_on_compile_required ? " (sync-cache-probe)" : ""),
+		             vk::to_string(result).c_str(),
 		             static_cast<unsigned long long>(vertex_program.id),
 		             static_cast<unsigned long long>(ps_active ? pixel_program.id : 0));
 		std::fflush(stderr);
+	}
+	if (fail_on_compile_required && (result != vk::Result::eSuccess || pipeline.pipeline == nullptr)) {
+		destroy_rect_list_modules();
+		cleanup_pipeline();
+		return;
 	}
 	if (background && (result != vk::Result::eSuccess || pipeline.pipeline == nullptr)) {
 		pipeline.pipeline = nullptr;
@@ -1056,7 +1250,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderComputeInputInfo& input_info,
-                            vk::ShaderModule compute_module, vk::PipelineCache driver_cache) {
+                            vk::ShaderModule compute_module, vk::PipelineCache driver_cache,
+                            bool* out_cache_hit) {
+	if (out_cache_hit != nullptr) *out_cache_hit = false;
 	EXIT_IF(compute_module == nullptr);
 
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
@@ -1098,19 +1294,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	EXIT_IF(pipeline.pipeline_layout != nullptr);
 
-	LOGF("PipelineTrace: vkCreatePipelineLayout CS begin set_layouts=1 push_constants=%u\n",
-	     1u);
-	auto result = graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
-	                                                  &pipeline.pipeline_layout);
-	LOGF("PipelineTrace: vkCreatePipelineLayout CS done result=%s layout=%p\n",
-	     vk::to_string(result).c_str(), static_cast<void*>(pipeline.pipeline_layout));
-	if (background && (result != vk::Result::eSuccess || pipeline.pipeline_layout == nullptr)) {
-		pipeline.pipeline_layout = nullptr;
+	if (!GetOrCreatePipelineLayout(graphics, set_layouts, set_layout_count, push_constants, background,
+	                               pipeline.pipeline_layout)) {
 		return;
 	}
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
-
-	EXIT_NOT_IMPLEMENTED(pipeline.pipeline_layout == nullptr);
+	vk::Result result = vk::Result::eSuccess;
 
 	vk::ComputePipelineCreateInfo info {};
 	if (input_info.stage.program->info.uses_gds) {
@@ -1130,9 +1318,25 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (want_stats) {
 		info.flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;
 	}
+	vk::PipelineCreationFeedback           vk_cs_feedback {};
+	vk::PipelineCreationFeedback           vk_cs_stage_feedback {};
+	vk::PipelineCreationFeedbackCreateInfo vk_cs_feedback_info {};
+	if (out_cache_hit != nullptr) {
+		vk_cs_feedback_info.pPipelineCreationFeedback          = &vk_cs_feedback;
+		vk_cs_feedback_info.pipelineStageCreationFeedbackCount = 1u;
+		vk_cs_feedback_info.pPipelineStageCreationFeedbacks    = &vk_cs_stage_feedback;
+		vk_cs_feedback_info.pNext                              = info.pNext;
+		info.pNext                                             = &vk_cs_feedback_info;
+	}
 	const auto create_begin = std::chrono::steady_clock::now();
 	result = graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr,
 	                                                &pipeline.pipeline);
+	if (out_cache_hit != nullptr) {
+		const auto fb_flags = vk_cs_feedback.flags;
+		*out_cache_hit =
+		    bool(fb_flags & vk::PipelineCreationFeedbackFlagBits::eValid) &&
+		    bool(fb_flags & vk::PipelineCreationFeedbackFlagBits::eApplicationPipelineCacheHit);
+	}
 	// KYTY_TRACE_STARTUP: every compute pipeline creation (GPU thread or background), 50 ms+ ones also as slow.
 	if (Common::StartupTrace::Enabled()) {
 		const auto ms =

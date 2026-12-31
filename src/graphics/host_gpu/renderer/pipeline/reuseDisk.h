@@ -1,3 +1,4 @@
+// Modified 2026-12-20: S1-REUSE-WARM read-only fallback flag to preserve existing reuse file on I/O errors (GPL-2.0-only).
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_REUSEDISK_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_REUSEDISK_H_
 
@@ -49,10 +50,22 @@ public:
 	[[nodiscard]] size_t Entries() const;
 	[[nodiscard]] size_t Plans() const;
 	// False when the frame is unreadable or damaged (the caller translates as before).
-	bool Load(uint64_t key, std::vector<uint32_t>& spirv, ShaderRecompiler::IR::CompiledShaderInfo& info,
-	          double& translate_ms, double& compile_ms);
+	class Decoded {
+        friend class ReuseDisk;
+        const ReuseDisk* owner = nullptr;
+        uint64_t offset = 0;
+        uint32_t bytes = 0;
+        std::vector<uint32_t> words;
+    };
+    bool Load(uint64_t key, std::vector<uint32_t>& spirv, ShaderRecompiler::IR::CompiledShaderInfo& info,
+	          double& translate_ms, double& compile_ms, Decoded* decoded = nullptr);
 	// The saved plan of `program` (the frame of whichever permutation carried it); false: none or damaged.
-	bool LoadPlan(uint64_t program, ShaderRecompiler::IR::ResourcePlan& plan);
+	bool LoadPlan(uint64_t program, ShaderRecompiler::IR::ResourcePlan& plan, Decoded* decoded = nullptr);
+	// Single-lock read + parallel out-of-lock zstd decompression for permutation and (optionally) its program plan.
+	// When the same frame carries both the permutation and the plan, it is read and decompressed only once.
+	bool LoadWithPlan(uint64_t key, uint64_t program, bool want_plan, std::vector<uint32_t>& spirv,
+	                  ShaderRecompiler::IR::CompiledShaderInfo& info, double& translate_ms, double& compile_ms,
+	                  bool& plan_loaded, ShaderRecompiler::IR::ResourcePlan& plan_out);
 	// Appends a frame unless the key is already in the file; `plan`: the program's plan when this permutation carries it.
 	void Store(uint64_t key, uint64_t program, std::span<const uint32_t> spirv,
 	           const ShaderRecompiler::IR::CompiledShaderInfo& info, const ShaderRecompiler::IR::ResourcePlan* plan,
@@ -69,8 +82,11 @@ private:
 		uint32_t bytes  = 0; // stored bytes
 		uint32_t words  = 0; // payload words once decompressed
 	};
-	// The payload words of `frame` (checked), under m_mutex.
-	bool ReadPayload(const Frame& frame, std::vector<uint32_t>& payload);
+	// Reads raw compressed bytes + expected hash of `frame` under m_mutex (no hashing or zstd under lock).
+	bool ReadStoredBytesLocked(const Frame& frame, uint64_t& hash_out, std::vector<uint8_t>& stored_out);
+	// Verifies hash and zstd-decompresses `stored` into `payload` (lock-free, runs in parallel on workers).
+	static bool DecompressPayload(const Frame& frame, uint64_t hash, std::span<const uint8_t> stored,
+	                              std::vector<uint32_t>& payload);
 	// payload: program (2), SPIR-V, info, plan (empty: none), translate us, compile us.
 	struct Payload {
 		std::span<const uint32_t> spirv, info, plan;
@@ -79,8 +95,9 @@ private:
 	static bool SplitPayload(std::span<const uint32_t> payload, Payload& out);
 	std::filesystem::path                  m_path;
 	mutable std::mutex                     m_mutex;
-	std::FILE*                             m_file = nullptr;
-	uint64_t                               m_end  = 0;
+	std::FILE*                             m_file      = nullptr;
+	bool                                   m_read_only = false;
+	uint64_t                               m_end       = 0;
 	std::unordered_map<uint64_t, Frame>    m_index;
 	std::unordered_map<uint64_t, Frame>    m_plans; // program -> the frame carrying its plan
 };
