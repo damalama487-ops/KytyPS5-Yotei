@@ -4,7 +4,7 @@
 // The Yōtei fork's own version and addresses (sidebar footer, About, bug report, update check).
 // Authorship chain: Kyty (InoriRus) -> KytyPS5 -> KytyPS5-Erlou (Erlou93) -> KytyPS5-Yotei (damaLama487), GPL-2.0.
 
-constexpr char FORK_VERSION[] = "v0.5.0";
+constexpr char FORK_VERSION[] = "v0.5.1";
 constexpr char FORK_AUTHOR[]  = "damaLama487";
 
 // The fork's GitHub repository (no trailing slash): the About "Source code" button opens it and the bug report opens
