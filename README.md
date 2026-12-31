@@ -1,10 +1,16 @@
-# KytyPS5 Yōtei v0.5.0
+# KytyPS5 Yōtei v0.5.1
 
-[Windows downloads](https://github.com/damalama487-ops/KytyPS5-Yotei/releases/tag/v0.5.0) · [Player guide](README-YOTEI.md) · [Changes and benchmark details](docs/RELEASE-v0.5.0.md) · [Changelog](CHANGELOG.md)
+[Windows downloads](https://github.com/damalama487-ops/KytyPS5-Yotei/releases/tag/v0.5.1) · [Player guide](README-YOTEI.md) · [Changes and benchmark details](docs/RELEASE-v0.5.1.md) · [Changelog](CHANGELOG.md)
 
 This fork focuses on **Ghost of Yōtei 02.002.000 (PPSA26344)**. Choose AVX2 for most supported PCs or znver5 for AMD Zen 5. Both packages include the English launcher. Supply your own game files.
 
-### Performance since v0.2.1
+### New profile defaults in v0.5.1
+
+New profiles use lighter cloth contact, a one-eighth particle limit and fewer surface particles. They spread out lighting updates, keep gameplay terrain detail in movies and simplify clothing on distant characters. Direct 1440p output starts enabled when the display setting allows it. Existing profiles keep their saved choices.
+
+**Opening cutscene** · Two control runs on a separate diagnostic build reached 25.99 and 27.34 FPS over the first 82 seconds (26.67 FPS mean). These runs used simpler cloth contact and original distant NPC cloth. The final v0.5.1 packages were not benchmarked. [Setup and both measurement windows](docs/RELEASE-v0.5.1.md)
+
+### Historical comparison of v0.5.0 and v0.2.1
 
 | Scene | 0.2.1 FPS | 0.5.0 AVX2 FPS | Change | 0.5.0 Zen 5 FPS | Change |
 | --- | ---: | ---: | ---: | ---: | ---: |
