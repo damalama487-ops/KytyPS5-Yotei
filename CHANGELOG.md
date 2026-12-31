@@ -2,6 +2,14 @@
 
 All notable changes in this fork relative to `Erlou93/KytyPS5-Erlou` (`v0.1.6`).
 
+## [v0.5.0] — 2026-12-31
+
+- English launcher with effect descriptions, separate gameplay and cinematic controls, profile migration and opt-in Debug logging.
+- Graphics scheduling, resource preparation, draw reuse, direct memory access and presentation pacing updates.
+- Local shader translation cache, graphics variants and plans in RAM, scene-specific pipeline loading and compute package preparation.
+- Optional DLSS, frame generation and Reflex controls. Updated wet surfaces, texture views, decals, depth and memory safeguards.
+- Refreshed AVX2 and Zen 5 builds with PGO and ThinLTO. [Full notes and performance compared with v0.2.1](docs/RELEASE-v0.5.0.md).
+
 ## [v0.2.1] — 2026-12-19
 
 ### Added

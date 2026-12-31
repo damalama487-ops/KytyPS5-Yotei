@@ -1,4 +1,22 @@
-> **Ghost of Yōtei Fork (`v0.2.1`):** This repository is [damalama487-ops/KytyPS5-Yotei](https://github.com/damalama487-ops/KytyPS5-Yotei), a focused fork of [Erlou93/KytyPS5-Erlou](https://github.com/Erlou93/KytyPS5-Erlou) (itself based on [KytyPS5](https://github.com/KytyPS5/KytyPS5) and [Kyty](https://github.com/InoriRus/Kyty)). See **[README-YOTEI.md](README-YOTEI.md)** and **[CHANGELOG.md](CHANGELOG.md)** for Yōtei-specific changes, benchmarks, shader precompilation (`.kyhints`), and launcher updates. Licensed under **GPL-2.0**.
+# KytyPS5 Yōtei v0.5.0
+
+[Windows downloads](https://github.com/damalama487-ops/KytyPS5-Yotei/releases/tag/v0.5.0) · [Player guide](README-YOTEI.md) · [Changes and benchmark details](docs/RELEASE-v0.5.0.md) · [Changelog](CHANGELOG.md)
+
+This fork focuses on **Ghost of Yōtei 02.002.000 (PPSA26344)**. Choose AVX2 for most supported PCs or znver5 for AMD Zen 5. Both packages include the English launcher. Supply your own game files.
+
+### Performance since v0.2.1
+
+| Scene | 0.2.1 FPS | 0.5.0 AVX2 FPS | Change | 0.5.0 Zen 5 FPS | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gate | 28.52 | 33.63 | +17.9% | 33.54 | +17.6% |
+| Village | 22.04 | 28.28 | +28.3% | 28.41 | +28.9% |
+| Field | 27.82 | 31.61 | +13.6% | 31.56 | +13.4% |
+| Opening | 12.74 | 19.69 | +54.5% | 19.80 | +55.4% |
+
+Warm-cache tests on a Ryzen 7 9800X3D and RTX 4070 Ti SUPER. The release candidate used DLSS Quality and reduced particle effects. The older profile used default output without DLSS. These results reflect **different play profiles**. See [settings, frame times and the 82-second opening comparison](docs/RELEASE-v0.5.0.md) before comparing hardware.
+
+- **License:** **GPL-2.0** (see [`LICENSE`](LICENSE) and [`LICENSES/`](LICENSES/) for third-party notices including Qt LGPL-3.0, MIT, GPL-3.0, and OFL-1.1 fonts).
+- **Authorship chain:** [Kyty](https://github.com/InoriRus/Kyty) by InoriRus → [KytyPS5](https://github.com/KytyPS5/KytyPS5) → [KytyPS5-Erlou](https://github.com/Erlou93/KytyPS5-Erlou) by Erlou93 → **KytyPS5-Yotei** fork by **damaLama487**.
 
 ---
 
