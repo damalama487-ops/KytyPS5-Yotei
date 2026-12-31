@@ -56,6 +56,10 @@ public:
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 	// Command processor thread.
 	void EmitOperation(GpuOperation&& operation);
+	// Command processor thread: true when the graphics queue is at or beyond the configured lead threshold
+	// (KYTY_PERF_GFX_LEAD_LIMIT / KYTY_PERF_GFX_LEAD_MODE / KYTY_PERF_GFX_LEAD_SOFT_LIMIT) and should yield
+	// back to ThreadRun without flushing.
+	[[nodiscard]] bool ShouldYieldGraphics() noexcept;
 	// Waits until the operations emitted so far executed.
 	void WaitForExecution(GpuDrain reason);
 	// The registers bound while nothing but an operation reads them.
@@ -127,6 +131,7 @@ private:
 		bool                      blocked           = false;
 		uint64_t                  flip_request_id   = 0;
 		uint64_t                  ring_frame        = 0; // the game frame whose data-ring half this work writes (DropDeadRingBytes)
+		int64_t                   enqueue_ns        = 0; // steady clock at GuestGpu::Enqueue (PERF label_by_queue)
 	};
 
 	void              Enqueue(Submission submission);
@@ -232,9 +237,13 @@ private:
 	void                          WaitForOldestWrite();
 	// Puts the pending writes over `value`, read from `address`.
 	void ApplyPendingWrites(const volatile void* address, void* value, size_t size, DecisionRead scope, bool* covered);
+	void              UpdateReadyOtherMaskLocked(uint32_t queue_id) noexcept;
+	void              RefreshReadyOtherMaskLocked() noexcept;
 	// GPU thread, the queue waits guard: when a slice last ran a packet, and whether the current slice did.
 	std::chrono::steady_clock::time_point m_last_progress {};
 	bool                                  m_slice_progressed = false;
+	bool                                  m_slice_yielded    = false;
+	std::atomic_uint64_t                  m_ready_other_mask {0};
 	// Project 15 N2.2: the resolve thread's tasks for the helper (each task holds a slot of the 320-slot ring, so 512 never
 	// fill), the tasks pushed (resolve thread) and finished (helper), and the counters of PERF resolve_helper.
 	Common::SpscQueue<RenderExecutor::ResolveTask> m_tasks {512};

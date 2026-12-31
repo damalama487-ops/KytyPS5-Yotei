@@ -215,13 +215,16 @@ public:
 	// Logs (once per block) a block of waits that still waits 1 s after the guard read a non-zero predicate.
 	static void NoteStuckCondBlock(Pm4Execution& execution, uint32_t queue_id, int64_t now_ns);
 
-	Pm4ProcessResult Process(Pm4Execution& execution, std::span<const uint32_t> commands);
+	Pm4ProcessResult Process(Pm4Execution& execution, std::span<const uint32_t> commands,
+	                         bool allow_gfx_yield = false);
 	void             ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain);
 
 	void SetFlip(const FlipInfo& flip) { m_flip = flip; }
 
 	[[nodiscard]] uint64_t GetSubmitId() const { return m_submit_id; }
 	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; }
+	void                   SetExecEnqueueNs(int64_t enqueue_ns) noexcept { m_exec_enqueue_ns = enqueue_ns; }
+	[[nodiscard]] int64_t  GetExecEnqueueNs() const noexcept { return m_exec_enqueue_ns; }
 	[[nodiscard]] bool     IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 
 private:
@@ -230,7 +233,7 @@ private:
 	                      uint32_t cache_action, uint32_t event_index, uint32_t event_write_source,
 	                      void* dst_gpu_addr, T value, uint32_t interrupt_selector,
 	                      uint32_t interrupt_context_id);
-	void ProcessPm4(Pm4Execution& execution);
+	void ProcessPm4(Pm4Execution& execution, bool allow_gfx_yield);
 	// The queue waits: clears the block of waits once the stream is past it (all its waits passed).
 	static void LeaveCondBlockIfPassed(Pm4Execution& execution);
 	void SuspendPm4();
@@ -342,6 +345,7 @@ private:
 	FlipInfo  m_flip;
 	const int m_interrupt_event_id;
 	uint64_t  m_submit_id                   = 0;
+	int64_t   m_exec_enqueue_ns             = 0; // Execution thread only (set via EmitCallback on first_slice)
 	uint64_t  m_synthetic_occlusion_counter = 0;
 	bool      m_predicate_skip              = false;
 };
