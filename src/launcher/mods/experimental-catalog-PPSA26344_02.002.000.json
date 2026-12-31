@@ -1,0 +1,2093 @@
+{
+  "schema_version": 1,
+  "catalog_id": "yotei-experimental-launcher-spec-2002",
+  "game": {
+    "id": "PPSA26344",
+    "version": "02.002.000",
+    "process": "eboot.bin",
+    "name": "Ghost of Yōtei",
+    "elf_size": 40119475,
+    "elf_sha256": "e03fbf9f24736b69cb294312d8df6bcf3b4a5aa6620b2ad08b8f9f66c6847bd5",
+    "source_base": "0x00100000",
+    "elf_hdr_delta": "0x4000",
+    "address_formula": "JSON_offset = RVA + 0x00100000; ELF_foff = RVA + 0x00004000"
+  },
+  "ui_placement": {
+    "sidebar_nav_id": "nav_experimental",
+    "sidebar_label_en": "Experimental",
+    "sidebar_insert_after": "nav_mods",
+    "sidebar_insert_before": "nav_advanced",
+    "sidebar_accent": true,
+    "page_object_name": "page_experimental",
+    "eyebrow_en": "EXPERIMENTAL · PPSA26344 02.002.000",
+    "title_en": "Experimental",
+    "intro_en": "Game-side graphics tuning and cutscene overrides for Ghost of Yōtei 2.002. Stable base mods stay on the Mods tab. Changes take effect on the next game launch.",
+    "mods_tab_retained_keys": [
+      "render1080",
+      "yotei_perf_pack"
+    ]
+  },
+  "compatibility_policy": {
+    "require_title_id": "PPSA26344",
+    "require_version": "02.002.000",
+    "require_process": "eboot.bin",
+    "mismatch_behavior": "disable_all_controls",
+    "mismatch_banner_en": "Experimental tuning is verified for Ghost of Yōtei (PPSA26344) 02.002.000; installed: {version}. All controls are disabled.",
+    "restart_notice_en": "Changes apply on the next game launch. Live switching during gameplay or cutscenes is not supported by GamePatch.",
+    "double_safety_layer": "UI hides/disables controls on version mismatch, and Loader::GamePatch::Matches() validates TITLE_ID, APP_VER and original off-bytes before patching."
+  },
+  "canonical_notes": {
+    "cutscene_csm_cache_keep": "Unified canonical patch bytes on 0x014c2636 are 660f1f440000 (6-byte multi-byte NOP verified on PC in Balanced 1). The alternative 909090909090 draft from cutscene-quality-patch-candidates-2002.json is retired to avoid duplicate/conflicting writes.",
+    "mist_2002_offset": "Uses field offset +0x48a0 in r14 (a0480000) for Yōtei 2.002. Never reuse +0x47c0 from 1.512.",
+    "scalability_ladder_row0": "Uses JSON_offset 0x021382e0 (RVA 0x020382e0). Never use PS5 SELF container offset 0x02041810.",
+    "env_union_keys": [
+      "KYTY_DIAG_SKIP_CS_HASHES"
+    ],
+    "reference_patch_sources": {
+      "stock_json": "r5-yotei-balanced1-20261222/stock.json",
+      "balanced1_json": "r5-yotei-balanced1-20261222/balanced1.json",
+      "all4_env_json": "r5-combined-all4-20261224/all4-baseline.env.json",
+      "particle_c2_hashes": "r5-cloth-particles-ceiling-20261221/particle_pure_new_2002.json",
+      "particle_ng_ext_hashes": "r5-newgame-cutscene-particles-ceiling-20261221/ng_extended_hashes.json"
+    }
+  },
+  "profiles": [
+    {
+      "id": "stock",
+      "label_en": "Stock",
+      "description_en": "Render at 1080p with the game's usual detail, lighting and cutscene settings.",
+      "verification_status": "verified_on_pc_r5_2002",
+      "reference_json": "r5-yotei-balanced1-20261222/stock.json",
+      "reset_preserves": [
+        "yotei_perf_pack",
+        "user_custom_cheats_from_patches_dialog"
+      ],
+      "values": {
+        "internal_resolution": "1080p",
+        "scalability_ladder": "auto",
+        "row0_overload_cull_flag": false,
+        "world_lod": "stock",
+        "actors_lod": "stock",
+        "lights_lod": "stock",
+        "sun_shadow_cascades": "stock",
+        "csm_distance_scale": "stock",
+        "small_shadow_caster_cull": "stock",
+        "local_light_shadows": "stock",
+        "disable_grass_shadows": false,
+        "disable_particle_shadows": false,
+        "cutscene_csm_cache_keep": false,
+        "mist_resolution": "stock",
+        "render_720p_override": false,
+        "global_lod_04": false,
+        "aggressive_ladder": "none",
+        "aggressive_sun_cascades": "none",
+        "aggressive_shadow_cull": false,
+        "disable_local_light_shadows": false,
+        "dir_shadow_master_off": false,
+        "noparticles_diag_mode": "off",
+        "cutscene_dof": "stock",
+        "cutscene_shadows_lighting": false,
+        "skip_2_cutscene_surface_emitters": false,
+        "terrain_closeup_keep_gameplay": false,
+        "fur_shell_max_cap_16": false,
+        "scaling_direct1440v2": false,
+        "cutscene_display_mode": "stock",
+        "gfx_lead_queue": "0",
+        "cut_economy": false
+      }
+    },
+    {
+      "id": "max_quality",
+      "label_en": "High quality",
+      "description_en": "Render at 1440p for sharper hair and scenery. This takes more graphics power.",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "values": {
+        "internal_resolution": "1440p",
+        "scalability_ladder": "auto",
+        "row0_overload_cull_flag": false,
+        "world_lod": "stock",
+        "actors_lod": "stock",
+        "lights_lod": "stock",
+        "sun_shadow_cascades": "stock",
+        "csm_distance_scale": "stock",
+        "small_shadow_caster_cull": "stock",
+        "local_light_shadows": "stock",
+        "disable_grass_shadows": false,
+        "disable_particle_shadows": false,
+        "cutscene_csm_cache_keep": false,
+        "mist_resolution": "stock",
+        "render_720p_override": false,
+        "global_lod_04": false,
+        "aggressive_ladder": "none",
+        "aggressive_sun_cascades": "none",
+        "aggressive_shadow_cull": false,
+        "disable_local_light_shadows": false,
+        "dir_shadow_master_off": false,
+        "noparticles_diag_mode": "off",
+        "cutscene_dof": "stock",
+        "cutscene_shadows_lighting": false,
+        "skip_2_cutscene_surface_emitters": false,
+        "terrain_closeup_keep_gameplay": false,
+        "fur_shell_max_cap_16": false,
+        "scaling_direct1440v2": false,
+        "cutscene_display_mode": "stock",
+        "cut_economy": false
+      }
+    },
+    {
+      "id": "balanced1",
+      "label_en": "Balanced",
+      "description_en": "Keep 1080p and full character detail. Simplify distant scenery, lamp shadows and mist.",
+      "verification_status": "verified_on_pc_r5_2002",
+      "reference_json": "r5-yotei-balanced1-20261222/balanced1.json",
+      "values": {
+        "internal_resolution": "1080p",
+        "scalability_ladder": "auto",
+        "row0_overload_cull_flag": false,
+        "world_lod": "0.60",
+        "actors_lod": "stock",
+        "lights_lod": "0.50",
+        "sun_shadow_cascades": "3",
+        "csm_distance_scale": "0.75",
+        "small_shadow_caster_cull": "0.05",
+        "local_light_shadows": "4",
+        "disable_grass_shadows": true,
+        "disable_particle_shadows": true,
+        "cutscene_csm_cache_keep": true,
+        "mist_resolution": "quarter",
+        "render_720p_override": false,
+        "global_lod_04": false,
+        "aggressive_ladder": "none",
+        "aggressive_sun_cascades": "none",
+        "aggressive_shadow_cull": false,
+        "disable_local_light_shadows": false,
+        "dir_shadow_master_off": false,
+        "noparticles_diag_mode": "off",
+        "cutscene_dof": "stock",
+        "cutscene_shadows_lighting": false,
+        "skip_2_cutscene_surface_emitters": false,
+        "terrain_closeup_keep_gameplay": false,
+        "fur_shell_max_cap_16": false,
+        "scaling_direct1440v2": false,
+        "cutscene_display_mode": "stock",
+        "cut_economy": false
+      }
+    },
+    {
+      "id": "max_performance",
+      "label_en": "Performance",
+      "description_en": "Lower resolution, reduce distant detail and draw fewer shadows. Objects can change shape as you approach.",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "values": {
+        "internal_resolution": "900p",
+        "scalability_ladder": "auto",
+        "row0_overload_cull_flag": false,
+        "world_lod": "stock",
+        "actors_lod": "stock",
+        "lights_lod": "0.50",
+        "sun_shadow_cascades": "stock",
+        "csm_distance_scale": "stock",
+        "small_shadow_caster_cull": "stock",
+        "local_light_shadows": "2",
+        "disable_grass_shadows": true,
+        "disable_particle_shadows": true,
+        "cutscene_csm_cache_keep": true,
+        "mist_resolution": "quarter",
+        "render_720p_override": false,
+        "global_lod_04": false,
+        "aggressive_ladder": "level8_locked",
+        "aggressive_sun_cascades": "none",
+        "aggressive_shadow_cull": false,
+        "disable_local_light_shadows": false,
+        "dir_shadow_master_off": false,
+        "noparticles_diag_mode": "off",
+        "cutscene_dof": "stock",
+        "cutscene_shadows_lighting": false,
+        "skip_2_cutscene_surface_emitters": false,
+        "terrain_closeup_keep_gameplay": false,
+        "fur_shell_max_cap_16": false,
+        "scaling_direct1440v2": false,
+        "cutscene_display_mode": "stock",
+        "cut_economy": false
+      }
+    }
+  ],
+  "subtabs": [
+    {
+      "id": "graphics",
+      "title_en": "Graphics & Profiles",
+      "banner_notice_en": "Select a preset profile or tune individual settings. Any manual change switches the active profile to Custom.",
+      "toolbar": {
+        "profile_dropdown_label_en": "Profile",
+        "custom_label_en": "Custom",
+        "reset_button_label_en": "Reset to Stock",
+        "reset_button_kind": "secondary"
+      },
+      "sections": [
+        {
+          "id": "queue_scheduling",
+          "title_en": "Smoothness",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "gfx_lead_queue",
+              "type": "dropdown",
+              "label_en": "Frame preparation",
+              "description_en": "Limit how far scenery can be prepared ahead of other effects. A shorter queue may smooth movement but can lower frame rate.",
+              "category": "A",
+              "mutex_group": "gfx_lead_queue",
+              "stock_default": "0",
+              "default_value": "a",
+              "options": [
+                {
+                  "id": "0",
+                  "label_en": "Unlimited",
+                  "mod_keys": [
+                    "gfx_lead_0"
+                  ]
+                },
+                {
+                  "id": "a",
+                  "label_en": "Balanced (default)",
+                  "mod_keys": [
+                    "gfx_lead_a"
+                  ]
+                },
+                {
+                  "id": "b",
+                  "label_en": "Short",
+                  "mod_keys": [
+                    "gfx_lead_b"
+                  ]
+                },
+                {
+                  "id": "d",
+                  "label_en": "Short with earlier planning",
+                  "mod_keys": [
+                    "gfx_lead_d"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "resolution_upscaling",
+          "title_en": "Resolution & Upscaling",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "internal_resolution",
+              "type": "dropdown",
+              "label_en": "Render resolution",
+              "description_en": "Sets how much detail the game draws before upscaling, including in cutscenes. Lower resolutions can soften hair and grass.",
+              "category": "A/C",
+              "mutex_group": "internal_resolution",
+              "synced_with_mods_key": "render1080",
+              "stock_default": "1080p",
+              "verification_status": "mixed_1080p_1440p_verified_900p_elf_only",
+              "options": [
+                {
+                  "id": "dynamic",
+                  "label_en": "Automatic",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "stock_game_default"
+                },
+                {
+                  "id": "1440p",
+                  "label_en": "2560 × 1440",
+                  "category": "C",
+                  "mod_keys": [
+                    "render1440"
+                  ],
+                  "verification_status": "verified_in_elf_2002_historical_1440p"
+                },
+                {
+                  "id": "1080p",
+                  "label_en": "1920 × 1080",
+                  "category": "A",
+                  "mod_keys": [
+                    "render1080"
+                  ],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "900p",
+                  "label_en": "1600 × 900",
+                  "category": "C",
+                  "mod_keys": [
+                    "render900_custom"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                }
+              ]
+            },
+            {
+              "id": "scaling_direct1440v2",
+              "type": "toggle",
+              "label_en": "Use 1440p output",
+              "description_en": "Avoids processing a 4K image on displays set to 1440p or below. This choice pauses at higher output resolutions.",
+              "category": "C",
+              "mod_key": "scaling_direct1440v2",
+              "display_bound_max_extent": [
+                2560,
+                1440
+              ],
+              "stock_default": false,
+              "verification_status": "verified_in_elf_2002_6_sites"
+            }
+          ]
+        },
+        {
+          "id": "detail_lod",
+          "title_en": "Detail distance",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "scalability_ladder",
+              "type": "dropdown",
+              "label_en": "Scene detail",
+              "description_en": "Automatic lets the game respond to load. Reduced keeps distant objects simpler and draws fewer layers of sunlight shadows.",
+              "category": "C",
+              "mutex_group": "scalability_ladder",
+              "stock_default": "auto",
+              "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+              "options": [
+                {
+                  "id": "auto",
+                  "label_en": "Automatic",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "level4_locked",
+                  "label_en": "Reduced",
+                  "category": "C",
+                  "mod_keys": [
+                    "ladder4_locked"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                }
+              ]
+            },
+            {
+              "id": "row0_overload_cull_flag",
+              "type": "toggle",
+              "label_en": "Skip hidden scenery earlier",
+              "description_en": "Avoids drawing some objects and shadows behind walls or terrain. Look for scenery appearing late when you turn.",
+              "category": "B",
+              "mutex_group": null,
+              "stock_default": false,
+              "mod_keys": [
+                "row0_overload_cull_flag"
+              ],
+              "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+            },
+            {
+              "id": "world_lod",
+              "type": "dropdown",
+              "label_en": "Scenery detail distance",
+              "description_en": "Lower values switch trees, buildings and props to simpler shapes closer to you. Character detail is controlled separately.",
+              "category": "C",
+              "mutex_group": "world_lod",
+              "stock_default": "stock",
+              "verification_status": "mixed_060_verified_in_balanced1",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "0.70",
+                  "label_en": "70%",
+                  "category": "C",
+                  "mod_keys": [
+                    "world_lod_070"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+                  "notes_ru": "0x01727aa9 -> 9090c7023333333f."
+                },
+                {
+                  "id": "0.60",
+                  "label_en": "60%",
+                  "category": "C",
+                  "mod_keys": [
+                    "world_lod_060"
+                  ],
+                  "verification_status": "verified_on_pc_balanced1_bundle"
+                },
+                {
+                  "id": "0.50",
+                  "label_en": "50%",
+                  "category": "C",
+                  "mod_keys": [
+                    "world_lod_050"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+                  "notes_ru": "0x01727aa9 -> 9090c7020000003f."
+                }
+              ]
+            },
+            {
+              "id": "actors_lod",
+              "type": "dropdown",
+              "label_en": "Character detail distance",
+              "description_en": "Lower values simplify people and animals sooner. Very short distances can make the change visible as you approach.",
+              "category": "C",
+              "mutex_group": "actors_lod",
+              "stock_default": "stock",
+              "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "0.70",
+                  "label_en": "70%",
+                  "category": "C",
+                  "mod_keys": [
+                    "actors_lod_070"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+                  "notes_ru": "0x01727ab5 -> 9090c7063333333f."
+                },
+                {
+                  "id": "0.50",
+                  "label_en": "50%",
+                  "category": "C",
+                  "mod_keys": [
+                    "actors05"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                }
+              ]
+            },
+            {
+              "id": "lights_lod",
+              "type": "dropdown",
+              "label_en": "Light detail distance",
+              "description_en": "Lower values simplify distant lamps and other small lights. Most noticeable at night.",
+              "category": "C",
+              "mutex_group": "lights_lod",
+              "stock_default": "stock",
+              "verification_status": "mixed_050_verified_in_balanced1",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "0.70",
+                  "label_en": "70%",
+                  "category": "C",
+                  "mod_keys": [
+                    "lights_lod_070"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+                  "notes_ru": "0x01727ac5 -> 9090c787940600003333333f."
+                },
+                {
+                  "id": "0.50",
+                  "label_en": "50%",
+                  "category": "C",
+                  "mod_keys": [
+                    "lights_lod_050"
+                  ],
+                  "verification_status": "verified_on_pc_balanced1_bundle"
+                },
+                {
+                  "id": "0.40",
+                  "label_en": "40%",
+                  "category": "C",
+                  "mod_keys": [
+                    "lights_lod_040"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+                  "notes_ru": "0x01727ac5 -> 9090c78794060000cdcccc3e."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "shadows_lighting",
+          "title_en": "Shadows & Lighting",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "sun_shadow_cascades",
+              "type": "dropdown",
+              "label_en": "Sun shadow detail",
+              "description_en": "Fewer layers reduce the cost of sunlight shadows. Distant shadows may look softer or disappear.",
+              "category": "B",
+              "mutex_group": "sun_csm_cascades",
+              "stock_default": "stock",
+              "verification_status": "mixed_3_verified_in_balanced1",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original (4 layers)",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "3",
+                  "label_en": "3 layers",
+                  "category": "B",
+                  "mod_keys": [
+                    "sun3"
+                  ],
+                  "verification_status": "verified_on_pc_balanced1_bundle"
+                }
+              ]
+            },
+            {
+              "id": "csm_distance_scale",
+              "type": "dropdown",
+              "label_en": "Sun shadow range",
+              "description_en": "Changes how far detailed sunlight shadows extend. Look across open ground to compare the transition.",
+              "category": "C",
+              "mutex_group": "csm_distance_scale",
+              "stock_default": "stock",
+              "verification_status": "mixed_075_verified_in_balanced1",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "0.75",
+                  "label_en": "75%",
+                  "category": "C",
+                  "mod_keys": [
+                    "csm_distance_scale_075"
+                  ],
+                  "verification_status": "verified_on_pc_balanced1_bundle"
+                },
+                {
+                  "id": "0.50",
+                  "label_en": "50%",
+                  "category": "C",
+                  "mod_keys": [
+                    "csm_distance_scale_050"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+                  "notes_ru": "0x0223d788 -> 0000003f."
+                }
+              ]
+            },
+            {
+              "id": "small_shadow_caster_cull",
+              "type": "dropdown",
+              "label_en": "Omit small shadows",
+              "description_en": "Skip shadows cast by small objects such as twigs and stones. Stronger filtering removes more shadows.",
+              "category": "B/C",
+              "mutex_group": "small_shadow_caster_cull",
+              "stock_default": "stock",
+              "verification_status": "mixed_005_verified_in_balanced1",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Off",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "0.05",
+                  "label_en": "Light",
+                  "category": "B",
+                  "mod_keys": [
+                    "cull005"
+                  ],
+                  "verification_status": "verified_on_pc_balanced1_bundle"
+                },
+                {
+                  "id": "0.10",
+                  "label_en": "Moderate",
+                  "category": "C",
+                  "mod_keys": [
+                    "cull010"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                }
+              ]
+            },
+            {
+              "id": "local_light_shadows",
+              "type": "dropdown",
+              "label_en": "Lights that cast shadows",
+              "description_en": "Limits how many lamps, torches and fires can cast shadows at once. The lights stay visible.",
+              "category": "B",
+              "mutex_group": "local_light_shadows",
+              "stock_default": "stock",
+              "verification_status": "mixed_4_verified_in_balanced1",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Up to 8 (original)",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "4",
+                  "label_en": "Up to 4",
+                  "category": "B",
+                  "mod_keys": [
+                    "local4"
+                  ],
+                  "verification_status": "verified_on_pc_balanced1_bundle"
+                },
+                {
+                  "id": "2",
+                  "label_en": "Up to 2",
+                  "category": "B",
+                  "mod_keys": [
+                    "local2"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                },
+                {
+                  "id": "1",
+                  "label_en": "One",
+                  "category": "B",
+                  "mod_keys": [
+                    "local1"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+                  "notes_ru": "0x014b813c -> 41bf0100000083f801."
+                }
+              ]
+            },
+            {
+              "id": "disable_grass_shadows",
+              "type": "toggle",
+              "label_en": "Remove grass shadows",
+              "description_en": "Grass stays visible but no longer casts its own shadows. Fields can look flatter.",
+              "category": "B",
+              "mutex_group": null,
+              "stock_default": false,
+              "mod_keys": [
+                "nograssshadow"
+              ],
+              "verification_status": "verified_on_pc_balanced1_bundle"
+            },
+            {
+              "id": "disable_particle_shadows",
+              "type": "toggle",
+              "label_en": "Remove smoke and fire shadows",
+              "description_en": "Keeps the effects visible but stops smoke, fire and mist from casting shadows.",
+              "category": "B",
+              "mutex_group": null,
+              "stock_default": false,
+              "mod_keys": [
+                "noparticleshadow"
+              ],
+              "verification_status": "verified_on_pc_balanced1_bundle"
+            },
+            {
+              "id": "cutscene_csm_cache_keep",
+              "type": "toggle",
+              "label_en": "Reuse distant sun shadows",
+              "description_en": "Reuses distant sunlight shadows during cutscenes. Changes in distant shadows can take longer to appear.",
+              "category": "B",
+              "mutex_group": null,
+              "synced_with_control_id": "cutscene_shadows_lighting",
+              "stock_default": false,
+              "mod_keys": [
+                "cutscene_csm_cache_keep"
+              ],
+              "verification_status": "verified_on_pc_balanced1_bundle"
+            }
+          ]
+        },
+        {
+          "id": "mist_translucent",
+          "title_en": "Mist & Translucent Effects",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "mist_resolution",
+              "type": "dropdown",
+              "label_en": "Mist and smoke detail",
+              "description_en": "Lower resolutions soften the edges of fog, smoke and other transparent effects, especially close to the camera.",
+              "category": "B",
+              "mutex_group": "mist_resolution",
+              "stock_default": "stock",
+              "verification_status": "mixed_quarter_verified_in_balanced1",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Automatic",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "half",
+                  "label_en": "Half resolution",
+                  "category": "B",
+                  "mod_keys": [
+                    "mist12"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+                  "notes_ru": "0x0134ae62 -> [r14+0x48a0] = 1."
+                },
+                {
+                  "id": "quarter",
+                  "label_en": "Quarter resolution",
+                  "category": "B",
+                  "mod_keys": [
+                    "mist14"
+                  ],
+                  "verification_status": "verified_on_pc_balanced1_bundle"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "in_game_and_env_refs",
+          "title_en": "Related settings",
+          "in_spoiler": false,
+          "read_only": true,
+          "items": [
+            {
+              "id": "ref_perf_mode",
+              "label_en": "Performance mode",
+              "description_en": "Choose Performance in the game settings to favor smoother motion and avoid ray tracing.",
+              "category": "A",
+              "where_configured": "In-game menu / emulator launch args"
+            },
+            {
+              "id": "ref_motion_blur",
+              "label_en": "Motion blur",
+              "description_en": "Turn this off in the game settings if the scene looks smeared when you rotate the camera.",
+              "category": "A",
+              "where_configured": "In-game menu"
+            },
+            {
+              "id": "ref_r5_env",
+              "label_en": "Frame pacing",
+              "description_en": "The performance pack on the Mods page helps deliver finished frames sooner.",
+              "category": "A",
+              "where_configured": "Mods tab / all4-baseline.env.json"
+            }
+          ]
+        },
+        {
+          "id": "aggressive_and_cost",
+          "title_en": "Further quality reductions",
+          "in_spoiler": true,
+          "default_collapsed": true,
+          "warning_en": "These options can visibly reduce image quality.",
+          "controls": [
+            {
+              "id": "render_720p_override",
+              "type": "toggle",
+              "label_en": "Force 720p",
+              "description_en": "Overrides the render resolution. Fine edges on foliage and hair may shimmer.",
+              "category": "D",
+              "mutex_group": "internal_resolution",
+              "overrides_control_id": "internal_resolution",
+              "stock_default": false,
+              "mod_keys": [
+                "render720"
+              ],
+              "verification_status": "verified_in_elf_2002_historical_720p"
+            },
+            {
+              "id": "global_lod_04",
+              "type": "toggle",
+              "label_en": "Shorten all detail distances",
+              "description_en": "Scenery, characters and lights switch to simpler versions at 40% of the usual distance. Combines with individual distance settings.",
+              "category": "D",
+              "mutex_group": "row0_lod_scale",
+              "stock_default": false,
+              "mod_keys": [
+                "lod04"
+              ],
+              "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+            },
+            {
+              "id": "aggressive_ladder",
+              "type": "dropdown",
+              "label_en": "Extra scene simplification",
+              "description_en": "Overrides Scene detail. Stronger settings reduce distant detail and sunlight shadows together.",
+              "category": "D",
+              "mutex_group": "scalability_ladder",
+              "overrides_control_id": "scalability_ladder",
+              "stock_default": "none",
+              "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+              "options": [
+                {
+                  "id": "none",
+                  "label_en": "Use Scene detail",
+                  "category": "D",
+                  "mod_keys": [],
+                  "verification_status": "n/a"
+                },
+                {
+                  "id": "level8_locked",
+                  "label_en": "Low",
+                  "category": "D",
+                  "mod_keys": [
+                    "ladder8_locked"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                },
+                {
+                  "id": "level11_locked",
+                  "label_en": "Very low",
+                  "category": "D",
+                  "mod_keys": [
+                    "ladder11_locked"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                },
+                {
+                  "id": "level15_locked",
+                  "label_en": "Minimum",
+                  "category": "D",
+                  "mod_keys": [
+                    "ladder15_locked"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                }
+              ]
+            },
+            {
+              "id": "aggressive_sun_cascades",
+              "type": "dropdown",
+              "label_en": "Extra sun shadow reduction",
+              "description_en": "Overrides Sun shadow detail. With one layer, shadows may end close to the camera.",
+              "category": "D",
+              "mutex_group": "sun_csm_cascades",
+              "overrides_control_id": "sun_shadow_cascades",
+              "stock_default": "none",
+              "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+              "options": [
+                {
+                  "id": "none",
+                  "label_en": "Use Sun shadow detail",
+                  "category": "D",
+                  "mod_keys": [],
+                  "verification_status": "n/a"
+                },
+                {
+                  "id": "2",
+                  "label_en": "2 layers",
+                  "category": "D",
+                  "mod_keys": [
+                    "sun2"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                },
+                {
+                  "id": "1",
+                  "label_en": "1 layer",
+                  "category": "D",
+                  "mod_keys": [
+                    "sun1"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                }
+              ]
+            },
+            {
+              "id": "aggressive_shadow_cull",
+              "type": "toggle",
+              "label_en": "Omit more object shadows",
+              "description_en": "Overrides Omit small shadows. Some larger props may also stop casting shadows.",
+              "category": "D",
+              "mutex_group": "small_shadow_caster_cull",
+              "overrides_control_id": "small_shadow_caster_cull",
+              "stock_default": false,
+              "mod_keys": [
+                "cull020"
+              ],
+              "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+            },
+            {
+              "id": "disable_local_light_shadows",
+              "type": "toggle",
+              "label_en": "Remove lamp and fire shadows",
+              "description_en": "Overrides the light limit. Torches still light the scene, but nearby objects lose their shadows.",
+              "category": "D",
+              "mutex_group": "local_light_shadows",
+              "overrides_control_id": "local_light_shadows",
+              "stock_default": false,
+              "mod_keys": [
+                "local0"
+              ],
+              "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+            },
+            {
+              "id": "dir_shadow_master_off",
+              "type": "toggle",
+              "label_en": "Remove sunlight shadows",
+              "description_en": "Removes shadows from direct sunlight across the scene. Use this to check how much shadows affect performance.",
+              "category": "E (safe diag)",
+              "mutex_group": null,
+              "stock_default": false,
+              "mod_keys": [
+                "dir_shadow_master_off"
+              ],
+              "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+            },
+            {
+              "id": "noparticles_diag_mode",
+              "type": "dropdown",
+              "label_en": "Reduce particle effects",
+              "description_en": "Skips part of the work that animates particles. Sparks, smoke and similar effects may disappear or stop moving.",
+              "category": "E (safe diag)",
+              "mutex_group": "noparticles_diag_mode",
+              "stock_default": "off",
+              "verification_status": "verified_on_pc_r5_2002",
+              "options": [
+                {
+                  "id": "off",
+                  "label_en": "Original",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "erlou_8",
+                  "label_en": "Reduce for testing",
+                  "category": "E (safe diag)",
+                  "mod_keys": [
+                    "noparticles_erlou_8hashes"
+                  ],
+                  "verification_status": "verified_on_pc_r5_2002"
+                }
+              ],
+              "external_ceiling_lists_note_en": "Full particle ceiling lists (C2: 230 hashes, −7.181 ms Village; e_ng_ext: 382 hashes, −24.37 ms NewGameCutscene) are kept as external JSON files rather than inline in this catalog."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cutscenes",
+      "title_en": "Cutscenes",
+      "banner_status": "warn",
+      "banner_notice_en": "Adjust movies and close-ups. Surface particles and fur also affect gameplay.",
+      "sections": [
+        {
+          "id": "cutscene_3_groups",
+          "title_en": "Picture and lighting",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "cutscene_display_mode",
+              "type": "dropdown",
+              "label_en": "Cutscene graphics mode",
+              "description_en": "Keep Performance to avoid switching to a heavier preset during movies. Replace ray tracing only to leave regular Quality scenes unchanged.",
+              "category": "B (exp)",
+              "mutex_group": "cutscene_display_mode",
+              "stock_default": "stock",
+              "verification_status": "verified_on_pc_r5_2002",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Game default",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "block_rt",
+                  "label_en": "Quality without ray tracing",
+                  "category": "B (exp)",
+                  "mod_keys": [
+                    "cutscene_block_rt_mode_bit"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                },
+                {
+                  "id": "keep_mode2",
+                  "label_en": "Keep Performance",
+                  "category": "B (exp)",
+                  "mod_keys": [
+                    "cutscene_keep_performance_mode2"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                },
+                {
+                  "id": "selective3",
+                  "label_en": "Replace ray tracing only",
+                  "mod_keys": [
+                    "cutscene_performance_only_target3"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "cutscene_dof",
+              "type": "dropdown",
+              "label_en": "Background blur",
+              "description_en": "Changes how much the background blurs behind the subject during cutscenes. Turn both effects off to keep distant details sharper.",
+              "category": "B (exp)",
+              "mutex_group": "cutscene_dof",
+              "stock_default": "stock",
+              "verification_status": "verified_on_pc_r5_2002",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Game default",
+                  "category": "A",
+                  "mod_keys": [],
+                  "verification_status": "verified_on_pc_r5_2002"
+                },
+                {
+                  "id": "cinematic_only",
+                  "label_en": "Remove cinematic focus blur",
+                  "category": "B (exp)",
+                  "mod_keys": [
+                    "dof_skip_cinematic_only_keep_depthblur"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                },
+                {
+                  "id": "disable_all",
+                  "label_en": "Remove all depth blur",
+                  "category": "B (exp)",
+                  "mod_keys": [
+                    "dof_skip_all_keep_gameplay_off"
+                  ],
+                  "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+                }
+              ]
+            },
+            {
+              "id": "cutscene_shadows_lighting",
+              "type": "toggle",
+              "label_en": "Use gameplay lighting",
+              "description_en": "Uses simpler lighting and reuses distant shadows during cutscenes. Faces and scenery may look different in close-ups.",
+              "category": "B (exp)",
+              "mutex_group": null,
+              "stock_default": false,
+              "mod_keys": [
+                "cutscene_csm_cache_keep",
+                "cutscene_shadows_lighting_extra"
+              ],
+              "verification_status": "verified_on_pc_r5_2002"
+            },
+            {
+              "id": "cut_economy",
+              "label_en": "Spread lighting updates",
+              "description_en": "In Performance mode, lighting and reflections update over several frames. Fast cuts may cause flicker or a brief delay.",
+              "type": "toggle",
+              "mod_key": "cut_economy"
+            }
+          ]
+        },
+        {
+          "id": "cutscene_additional",
+          "title_en": "Effects and close-ups",
+          "in_spoiler": true,
+          "default_collapsed": true,
+          "warning_en": "Surface particles and fur change during gameplay as well as movies.",
+          "controls": [
+            {
+              "id": "skip_2_cutscene_surface_emitters",
+              "type": "toggle",
+              "label_en": "Reduce surface particles",
+              "description_en": "Removes some effects that appear on surfaces, such as sparks or ash. This also affects gameplay. Other fire and smoke effects remain.",
+              "category": "B",
+              "mutex_group": null,
+              "stock_default": false,
+              "mod_keys": [
+                "skip_2_cutscene_surface_emitters"
+              ],
+              "verification_status": "verified_on_pc_r5_2002"
+            },
+            {
+              "id": "terrain_closeup_keep_gameplay",
+              "type": "toggle",
+              "label_en": "Use gameplay terrain detail",
+              "description_en": "Keeps the usual ground detail in close-ups. Rocks and soil may look less detailed during cutscenes.",
+              "category": "C (exp)",
+              "mutex_group": null,
+              "stock_default": false,
+              "mod_keys": [
+                "terrain_closeup_keep_gameplay"
+              ],
+              "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+              "notes_ru": "0x0169c16c: 7430 -> eb30."
+            },
+            {
+              "id": "fur_shell_max_cap_16",
+              "type": "toggle",
+              "label_en": "Reduce fur thickness",
+              "description_en": "Draws fewer layers of fur on animals and clothing. Fur may look thinner in gameplay and cutscenes.",
+              "category": "C (global)",
+              "mutex_group": null,
+              "stock_default": false,
+              "mod_keys": [
+                "fur_shell_max_cap_16"
+              ],
+              "verification_status": "verified_in_elf_2002_not_measured_r5_all4"
+            }
+          ]
+        },
+        {
+          "id": "cutscene_cannot_override",
+          "title_en": "Related settings",
+          "in_spoiler": false,
+          "read_only": true,
+          "items": [
+            {
+              "id": "no_hair_flag",
+              "label_en": "Hair detail",
+              "description_en": "Hair is most demanding in close-ups. Lower the render resolution to reduce its cost."
+            },
+            {
+              "id": "no_hero_cloth_skip",
+              "label_en": "Clothing in close-ups",
+              "description_en": "Use Cloth and hair to simplify movement while keeping garments in shape."
+            },
+            {
+              "id": "no_cutscene_lights_disable",
+              "label_en": "Light sources",
+              "description_en": "Change the number of lights that cast shadows under Graphics and Profiles. Scene lighting can still change with each camera cut."
+            },
+            {
+              "id": "no_fliprate0_lock",
+              "label_en": "Frame rate",
+              "description_en": "The game can change its frame rate target during movies. Selecting Performance does not guarantee a fixed frame rate."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diagnostics",
+      "title_en": "Debug",
+      "banner_notice_en": "Detailed recording can reduce performance. Leave these options off during normal play.",
+      "controls": [
+        {
+          "id": "debug_frame",
+          "label_en": "Individual frame times",
+          "description_en": "Records the time between frames. Use this to find a hitch. Long sessions create large logs.",
+          "type": "toggle",
+          "mod_key": "debug_frame"
+        },
+        {
+          "id": "debug_cpu",
+          "label_en": "Processor timing",
+          "description_en": "Records how long it takes to prepare a scene and wait for graphics work. This may slow down the game.",
+          "type": "toggle",
+          "mod_key": "debug_cpu"
+        },
+        {
+          "id": "debug_gpu",
+          "label_en": "Graphics timing",
+          "description_en": "Measures how much time the graphics card spends on individual effects. Use for short tests.",
+          "type": "toggle",
+          "mod_key": "debug_gpu"
+        },
+        {
+          "id": "debug_resources",
+          "label_en": "Detailed graphics logs",
+          "description_en": "Records how graphics resources are prepared and reused. This can produce thousands of entries during loading.",
+          "type": "toggle",
+          "mod_key": "debug_resources"
+        },
+        {
+          "id": "shadow_watch",
+          "label_en": "Shadow capture",
+          "description_en": "Press F9 during play to record details for investigating missing or flickering shadows.",
+          "type": "toggle",
+          "mod_key": "shadow_watch"
+        },
+        {
+          "id": "disable_pf28",
+          "label_en": "Restore original village particles",
+          "description_en": "Use the original particle behavior in the village to check for missing effects.",
+          "type": "toggle",
+          "mod_key": "disable_pf28"
+        },
+        {
+          "id": "disable_ac4",
+          "label_en": "Turn off early data loading",
+          "description_en": "Prepare some graphics data later. This can cause pauses when the camera cuts.",
+          "type": "toggle",
+          "mod_key": "disable_ac4"
+        },
+        {
+          "id": "disable_r8",
+          "label_en": "Turn off the texture mask fix",
+          "description_en": "Use the original texture layout to compare rendering. Patterns and shaded areas may look wrong.",
+          "type": "toggle",
+          "mod_key": "disable_r8"
+        },
+        {
+          "id": "disable_wet",
+          "label_en": "Turn off the wet surface fix",
+          "description_en": "Changes how wet surfaces are cleared between frames. Stray reflections may return.",
+          "type": "toggle",
+          "mod_key": "disable_wet"
+        },
+        {
+          "id": "disable_p3",
+          "label_en": "Turn off automatic cutscene adjustments",
+          "description_en": "Stops extra changes to detail and shadows when a movie begins. Your manual cutscene choices still apply.",
+          "type": "toggle",
+          "mod_key": "disable_p3"
+        }
+      ]
+    },
+    {
+      "id": "cloth",
+      "title_en": "Cloth and hair",
+      "banner_status": "info",
+      "banner_notice_en": "Choose how clothing and hair move. Reset restores only this tab.",
+      "presets": [
+        {
+          "id": "original",
+          "label_en": "Original",
+          "values": {
+            "cloth_simulation": "stock",
+            "cloth_contacts": false,
+            "cloth_solver_iterations": "stock",
+            "cloth_ignore_actor_overrides": false,
+            "cloth_distance": "stock",
+            "cloth_reinit": false,
+            "cloth_disable_all_collisions": false,
+            "cloth_no_edge_collisions": false,
+            "cloth_no_maintain_side": false,
+            "cloth_no_cross_object": false,
+            "cloth_no_ground_plane": false,
+            "cloth_no_static_plane": false,
+            "cloth_cut_lite": false
+          }
+        },
+        {
+          "id": "light",
+          "label_en": "Light",
+          "values": {
+            "cloth_simulation": "stock",
+            "cloth_contacts": true,
+            "cloth_solver_iterations": "stock",
+            "cloth_ignore_actor_overrides": false,
+            "cloth_distance": "stock",
+            "cloth_reinit": false,
+            "cloth_disable_all_collisions": false,
+            "cloth_no_edge_collisions": true,
+            "cloth_no_maintain_side": false,
+            "cloth_no_cross_object": true,
+            "cloth_no_ground_plane": false,
+            "cloth_no_static_plane": false,
+            "cloth_cut_lite": false
+          }
+        },
+        {
+          "id": "medium",
+          "label_en": "Medium",
+          "values": {
+            "cloth_simulation": "stock",
+            "cloth_contacts": true,
+            "cloth_solver_iterations": "cap_2",
+            "cloth_ignore_actor_overrides": false,
+            "cloth_distance": "75",
+            "cloth_reinit": true,
+            "cloth_disable_all_collisions": false,
+            "cloth_no_edge_collisions": true,
+            "cloth_no_maintain_side": false,
+            "cloth_no_cross_object": true,
+            "cloth_no_ground_plane": false,
+            "cloth_no_static_plane": false,
+            "cloth_cut_lite": false
+          }
+        },
+        {
+          "id": "no_collisions",
+          "label_en": "No Collisions",
+          "values": {
+            "cloth_simulation": "stock",
+            "cloth_contacts": false,
+            "cloth_solver_iterations": "stock",
+            "cloth_ignore_actor_overrides": false,
+            "cloth_distance": "stock",
+            "cloth_reinit": false,
+            "cloth_disable_all_collisions": true,
+            "cloth_no_edge_collisions": false,
+            "cloth_no_maintain_side": false,
+            "cloth_no_cross_object": false,
+            "cloth_no_ground_plane": false,
+            "cloth_no_static_plane": false,
+            "cloth_cut_lite": false
+          }
+        },
+        {
+          "id": "physics_off",
+          "label_en": "Physics Off",
+          "warning_en": "This stops clothing and hair motion throughout the game.",
+          "values": {
+            "cloth_simulation": "zero",
+            "cloth_contacts": true,
+            "cloth_solver_iterations": "stock",
+            "cloth_ignore_actor_overrides": false,
+            "cloth_distance": "stock",
+            "cloth_reinit": false,
+            "cloth_disable_all_collisions": false,
+            "cloth_no_edge_collisions": false,
+            "cloth_no_maintain_side": false,
+            "cloth_no_cross_object": false,
+            "cloth_no_ground_plane": false,
+            "cloth_no_static_plane": false,
+            "cloth_cut_lite": false
+          }
+        }
+      ],
+      "sections": [
+        {
+          "id": "cloth_simulation_sec",
+          "title_en": "Movement",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "cloth_simulation",
+              "type": "dropdown",
+              "label_en": "Clothing and hair motion",
+              "description_en": "Limit motion for distant background characters or stop simulation during movies. Turning it off everywhere can freeze clothing and hair.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "mod_keys": []
+                },
+                {
+                  "id": "npc",
+                  "label_en": "Simplify distant characters in movies",
+                  "mod_keys": [
+                    "cutscene_npc_cloth"
+                  ]
+                },
+                {
+                  "id": "cut",
+                  "label_en": "Off in cutscenes",
+                  "mod_keys": [
+                    "cloth_cut_zero"
+                  ]
+                },
+                {
+                  "id": "zero",
+                  "label_en": "Off everywhere",
+                  "mod_keys": [
+                    "cloth_global_zero"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "cloth_contacts",
+              "type": "toggle",
+              "label_en": "Ignore extra obstacles",
+              "description_en": "Clothing still reacts to the character wearing it but may pass through nearby objects.",
+              "mod_key": "cloth_contacts"
+            },
+            {
+              "id": "cloth_cut_lite",
+              "type": "toggle",
+              "label_en": "Simpler contact in cutscenes",
+              "description_en": "Uses simpler shapes to guide clothing around characters. Fabric may clip through detailed outfits during movies.",
+              "mod_key": "cloth_cut_lite"
+            }
+          ]
+        },
+        {
+          "id": "cloth_budget",
+          "title_en": "Simulation quality",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "cloth_solver_iterations",
+              "type": "dropdown",
+              "label_en": "Simulation accuracy",
+              "description_en": "More steps help fabric hold its shape. A limit applies to all characters during gameplay and cutscenes and replaces individual settings.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "mod_keys": []
+                },
+                {
+                  "id": "cap_8",
+                  "label_en": "8 steps",
+                  "mod_keys": [
+                    "cloth_solver_iter_cap_8"
+                  ]
+                },
+                {
+                  "id": "cap_4",
+                  "label_en": "4 steps",
+                  "mod_keys": [
+                    "cloth_solver_iter_cap_4"
+                  ]
+                },
+                {
+                  "id": "cap_2",
+                  "label_en": "2 steps",
+                  "mod_keys": [
+                    "cloth_solver_iter_cap_2"
+                  ]
+                },
+                {
+                  "id": "cap_1",
+                  "label_en": "1 step",
+                  "mod_keys": [
+                    "cloth_solver_iter_cap_1"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "cloth_ignore_actor_overrides",
+              "type": "toggle",
+              "label_en": "Use common accuracy settings",
+              "description_en": "Ignores special accuracy settings for individual characters. The usual distance rules still apply.",
+              "mod_key": "cloth_ignore_actor_overrides"
+            },
+            {
+              "id": "cloth_distance",
+              "type": "dropdown",
+              "label_en": "Clothing motion distance",
+              "description_en": "Shorter distances stop detailed fabric motion sooner as characters move away.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "100% (Original)",
+                  "mod_keys": []
+                },
+                {
+                  "id": "75",
+                  "label_en": "75%",
+                  "mod_keys": [
+                    "cloth_distance_75"
+                  ]
+                },
+                {
+                  "id": "50",
+                  "label_en": "50%",
+                  "mod_keys": [
+                    "cloth_distance_50"
+                  ]
+                },
+                {
+                  "id": "25",
+                  "label_en": "25%",
+                  "mod_keys": [
+                    "cloth_distance_25"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "cloth_reinit",
+              "type": "toggle",
+              "label_en": "Faster clothing reset",
+              "description_en": "Gives clothing less time to settle after a scene change. A garment may jump briefly after a cut.",
+              "mod_key": "cloth_reinit"
+            }
+          ]
+        },
+        {
+          "id": "cloth_collisions",
+          "title_en": "Contact with objects",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "cloth_disable_all_collisions",
+              "type": "toggle",
+              "label_en": "Ignore all collisions",
+              "description_en": "Fabric can pass through characters and the ground. Other contact settings are paused and will return when you turn this off.",
+              "mod_key": "cloth_disable_all_collisions"
+            },
+            {
+              "id": "cloth_no_edge_collisions",
+              "type": "toggle",
+              "label_en": "Ignore cloth edges",
+              "description_en": "Skips contact along the edges of fabric. Hems may pass through other objects.",
+              "mod_key": "cloth_no_edge_collisions"
+            },
+            {
+              "id": "cloth_no_maintain_side",
+              "type": "toggle",
+              "label_en": "Allow fabric to cross surfaces",
+              "description_en": "Stops keeping cloth on the same side of a surface after contact. Fabric may slip through a body or prop.",
+              "mod_key": "cloth_no_maintain_side"
+            },
+            {
+              "id": "cloth_no_cross_object",
+              "type": "toggle",
+              "label_en": "Relax contact between objects",
+              "description_en": "Clothing can slip through another object when several surfaces touch.",
+              "mod_key": "cloth_no_cross_object"
+            },
+            {
+              "id": "cloth_no_ground_plane",
+              "type": "toggle",
+              "label_en": "Ignore ground contact",
+              "description_en": "Long garments may sink into the ground.",
+              "mod_key": "cloth_no_ground_plane"
+            },
+            {
+              "id": "cloth_no_static_plane",
+              "type": "toggle",
+              "label_en": "Ignore fixed surfaces",
+              "description_en": "Clothing may pass through flat obstacles such as floors.",
+              "mod_key": "cloth_no_static_plane"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "fabric",
+      "title_en": "Fabric properties",
+      "banner_status": "info",
+      "banner_notice_en": "Adjust the way fabric hangs, moves and reacts to wind. Reset restores only this tab.",
+      "sections": [
+        {
+          "id": "fabric_material",
+          "title_en": "Weight and movement",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "fabric_density",
+              "type": "dropdown",
+              "label_en": "Fabric weight",
+              "description_en": "Changes how heavy the fabric is. Lighter material may respond more to wind.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original (100%)",
+                  "mod_keys": []
+                },
+                {
+                  "id": "50",
+                  "label_en": "Lighter (50%)",
+                  "mod_keys": [
+                    "fabric_density_50"
+                  ]
+                },
+                {
+                  "id": "200",
+                  "label_en": "Heavier (200%)",
+                  "mod_keys": [
+                    "fabric_density_200"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "fabric_damping",
+              "type": "dropdown",
+              "label_en": "Motion damping",
+              "description_en": "Controls how quickly fabric settles after movement. Off lets it keep swinging longer.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "mod_keys": []
+                },
+                {
+                  "id": "0",
+                  "label_en": "Off (0%)",
+                  "mod_keys": [
+                    "fabric_damping_0"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "fabric_root_inertia",
+              "type": "dropdown",
+              "label_en": "Character movement",
+              "description_en": "Changes how motion from running or turning carries over to clothing.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "mod_keys": []
+                },
+                {
+                  "id": "0",
+                  "label_en": "Off (0%)",
+                  "mod_keys": [
+                    "fabric_root_inertia_0"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "fabric_spring_to_skin",
+              "type": "dropdown",
+              "label_en": "Pull toward the body",
+              "description_en": "Higher values keep fabric closer to the body. Lower values let it swing more freely.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original (100%)",
+                  "mod_keys": []
+                },
+                {
+                  "id": "25",
+                  "label_en": "25%",
+                  "mod_keys": [
+                    "fabric_spring_to_skin_25"
+                  ]
+                },
+                {
+                  "id": "50",
+                  "label_en": "50%",
+                  "mod_keys": [
+                    "fabric_spring_to_skin_50"
+                  ]
+                },
+                {
+                  "id": "150",
+                  "label_en": "150%",
+                  "mod_keys": [
+                    "fabric_spring_to_skin_150"
+                  ]
+                },
+                {
+                  "id": "200",
+                  "label_en": "200%",
+                  "mod_keys": [
+                    "fabric_spring_to_skin_200"
+                  ]
+                },
+                {
+                  "id": "0",
+                  "label_en": "Off (0%)",
+                  "mod_keys": [
+                    "fabric_spring_to_skin_0"
+                  ]
+                }
+              ]
+            }
+          ],
+          "items": [
+            {
+              "id": "fabric_baked_limitations",
+              "label_en": "Fabric shape",
+              "description_en": "The game defines how each garment stretches and bends. These settings affect movement."
+            }
+          ]
+        },
+        {
+          "id": "fabric_forces",
+          "title_en": "Wind and gravity",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "cloth_wind_off",
+              "type": "toggle",
+              "label_en": "Ignore wind",
+              "description_en": "Stops wind from moving clothing. Wind still affects the environment and particles.",
+              "mod_key": "cloth_wind_off"
+            },
+            {
+              "id": "fabric_air_drag",
+              "type": "dropdown",
+              "label_en": "Air resistance",
+              "description_en": "Higher resistance slows moving fabric. Lower resistance lets it swing more freely.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original (100%)",
+                  "mod_keys": []
+                },
+                {
+                  "id": "25",
+                  "label_en": "25%",
+                  "mod_keys": [
+                    "fabric_air_drag_25"
+                  ]
+                },
+                {
+                  "id": "50",
+                  "label_en": "50%",
+                  "mod_keys": [
+                    "fabric_air_drag_50"
+                  ]
+                },
+                {
+                  "id": "150",
+                  "label_en": "150%",
+                  "mod_keys": [
+                    "fabric_air_drag_150"
+                  ]
+                },
+                {
+                  "id": "200",
+                  "label_en": "200%",
+                  "mod_keys": [
+                    "fabric_air_drag_200"
+                  ]
+                },
+                {
+                  "id": "0",
+                  "label_en": "Off (0%)",
+                  "mod_keys": [
+                    "fabric_air_drag_0"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "fabric_gravity",
+              "type": "dropdown",
+              "label_en": "Gravity",
+              "description_en": "Lower values make clothing fall more slowly and float longer.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original (100%)",
+                  "mod_keys": []
+                },
+                {
+                  "id": "25",
+                  "label_en": "25%",
+                  "mod_keys": [
+                    "fabric_gravity_25"
+                  ]
+                },
+                {
+                  "id": "50",
+                  "label_en": "50%",
+                  "mod_keys": [
+                    "fabric_gravity_50"
+                  ]
+                },
+                {
+                  "id": "0",
+                  "label_en": "Off (0%)",
+                  "mod_keys": [
+                    "fabric_gravity_0"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "fabric_remove_downward_gravity",
+              "type": "toggle",
+              "label_en": "Remove downward pull",
+              "description_en": "Cancels the downward pull on fabric. Clothing may appear to float.",
+              "mod_key": "fabric_remove_downward_gravity"
+            },
+            {
+              "id": "fabric_flutter_amplitude",
+              "type": "dropdown",
+              "label_en": "Ripple size",
+              "description_en": "Higher values make wind ripples in clothing larger.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original (100%)",
+                  "mod_keys": []
+                },
+                {
+                  "id": "25",
+                  "label_en": "25%",
+                  "mod_keys": [
+                    "fabric_flutter_amplitude_25"
+                  ]
+                },
+                {
+                  "id": "50",
+                  "label_en": "50%",
+                  "mod_keys": [
+                    "fabric_flutter_amplitude_50"
+                  ]
+                },
+                {
+                  "id": "150",
+                  "label_en": "150%",
+                  "mod_keys": [
+                    "fabric_flutter_amplitude_150"
+                  ]
+                },
+                {
+                  "id": "200",
+                  "label_en": "200%",
+                  "mod_keys": [
+                    "fabric_flutter_amplitude_200"
+                  ]
+                },
+                {
+                  "id": "0",
+                  "label_en": "Off (0%)",
+                  "mod_keys": [
+                    "fabric_flutter_amplitude_0"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "fabric_flutter_frequency",
+              "type": "dropdown",
+              "label_en": "Ripple motion",
+              "description_en": "Freeze stops the ripple pattern from advancing. Other clothing movement continues.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "mod_keys": []
+                },
+                {
+                  "id": "0",
+                  "label_en": "Freeze ripples",
+                  "mod_keys": [
+                    "fabric_flutter_frequency_0"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "fabric_contacts",
+          "title_en": "Contact with surfaces",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "fabric_inflate_collisions",
+              "type": "dropdown",
+              "label_en": "Contact margin",
+              "description_en": "Removes the extra space around objects. Fabric can sit closer but may clip through them.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "mod_keys": []
+                },
+                {
+                  "id": "0",
+                  "label_en": "No extra margin",
+                  "mod_keys": [
+                    "fabric_inflate_collisions_0"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "fabric_plane_offset",
+              "type": "dropdown",
+              "label_en": "Surface clearance",
+              "description_en": "Removes the extra gap between cloth and flat surfaces.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "mod_keys": []
+                },
+                {
+                  "id": "0",
+                  "label_en": "No extra gap",
+                  "mod_keys": [
+                    "fabric_plane_offset_0"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "fabric_plane_sticky",
+              "type": "dropdown",
+              "label_en": "Surface grip",
+              "description_en": "Turning grip off lets fabric slide more freely across flat surfaces.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "mod_keys": []
+                },
+                {
+                  "id": "0",
+                  "label_en": "No grip",
+                  "mod_keys": [
+                    "fabric_plane_sticky_0"
+                  ]
+                }
+              ]
+            }
+          ],
+          "items": [
+            {
+              "id": "fabric_categories_note",
+              "label_en": "Contact settings",
+              "description_en": "These controls apply while cloth collisions are enabled on the Cloth and hair tab."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "particles",
+      "title_en": "Particles",
+      "banner_status": "info",
+      "banner_notice_en": "Density changes how many particles appear. The limit controls how many can stay visible at once.",
+      "sections": [
+        {
+          "id": "particles_options",
+          "title_en": "Amount and timing",
+          "in_spoiler": false,
+          "controls": [
+            {
+              "id": "particle_density",
+              "type": "dropdown",
+              "label_en": "New particle density",
+              "description_en": "Changes how many particles appear at once. Low values may remove individual sparks. Zero stops new particles from affected sources.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "100% (Original)",
+                  "mod_keys": []
+                },
+                {
+                  "id": "75",
+                  "label_en": "75%",
+                  "mod_keys": [
+                    "particle_density_75"
+                  ]
+                },
+                {
+                  "id": "50",
+                  "label_en": "50%",
+                  "mod_keys": [
+                    "particle_density_50"
+                  ]
+                },
+                {
+                  "id": "25",
+                  "label_en": "25%",
+                  "mod_keys": [
+                    "particle_density_25"
+                  ]
+                },
+                {
+                  "id": "10",
+                  "label_en": "10%",
+                  "mod_keys": [
+                    "particle_density_10"
+                  ]
+                },
+                {
+                  "id": "0",
+                  "label_en": "0% (diagnostic)",
+                  "mod_keys": [
+                    "particle_density_0"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "particle_density_cut",
+              "type": "toggle",
+              "label_en": "Change density in cutscenes only",
+              "description_en": "Leave this off to apply the selected density during gameplay as well.",
+              "mod_key": "particle_density_cut"
+            },
+            {
+              "id": "particle_limit",
+              "type": "dropdown",
+              "label_en": "Particle limit",
+              "description_en": "Limits how many particles each effect can keep at once. Existing particles may remain until they fade.",
+              "options": [
+                {
+                  "id": "stock",
+                  "label_en": "Original",
+                  "mod_keys": []
+                },
+                {
+                  "id": "2",
+                  "label_en": "Half",
+                  "mod_keys": [
+                    "particle_limit_2"
+                  ]
+                },
+                {
+                  "id": "4",
+                  "label_en": "One quarter",
+                  "mod_keys": [
+                    "particle_limit_4"
+                  ]
+                },
+                {
+                  "id": "8",
+                  "label_en": "One eighth",
+                  "mod_keys": [
+                    "particle_limit_8"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "particle_limit_cut",
+              "type": "toggle",
+              "label_en": "Limit particles in cutscenes only",
+              "description_en": "Leave this off to apply the limit during gameplay as well.",
+              "mod_key": "particle_limit_cut"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "forbidden_anti_patches": [
+    {
+      "id": "anti_ladder_emergency_16_21",
+      "target": "0x00ee6e76 (values 0x10..0x15) / Ladder +0x10 PRNG drop"
+    },
+    {
+      "id": "anti_skip_cloth_cs_shaders",
+      "target": "KYTY_DIAG_SKIP_CS_HASHES (4 gameplay / 6 cutscene CS Cloth hashes)"
+    },
+    {
+      "id": "anti_force_fliprate0_lock",
+      "target": "RVA 0x00de0723 / JSON 0x00ee0723 (native_fliprate0_lock / RateZero)"
+    },
+    {
+      "id": "anti_zero_active_cinematic_global",
+      "target": "QWORD PTR [0x06b6e1e0] (ActiveCinematic)"
+    },
+    {
+      "id": "anti_lod_fov_scale_in_cutscenes",
+      "target": "RVA 0x016278a0 / JSON 0x017278a0 (off=754a)"
+    },
+    {
+      "id": "anti_disable_param_override_manager",
+      "target": "0x04de2e90 / 0x04de2fa0 (dynamic parameter override stack)"
+    },
+    {
+      "id": "anti_cutscene_lights_disable",
+      "target": "RVA 0x013b83f6 ([ActiveCinematic+0x230])"
+    },
+    {
+      "id": "anti_cloth_packet_const_0xdb_4",
+      "target": "JSON 0x00bf4816 ([r9+0xdb]: 10 -> 4)"
+    }
+  ]
+}

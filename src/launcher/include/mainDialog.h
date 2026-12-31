@@ -26,6 +26,8 @@ public:
 
 	static void WriteSettings(QSettings& s);
 	static void ReadSettings(QSettings& s);
+	static int  VerifyExperimentalDryRun(const QString& report_path, const QString& old_profile_path);
+	static int  MigrateProfileOnly(const QString& title_id, const QString& game_version);
 
 	void resizeEvent(QResizeEvent* event) override;
 

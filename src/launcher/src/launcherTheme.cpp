@@ -1,20 +1,31 @@
 #include "launcherTheme.h"
 
+#include <QAbstractItemView>
+#include <QAbstractSpinBox>
 #include <QApplication>
+#include <QComboBox>
+#include <QCoreApplication>
 #include <QDirIterator>
+#include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFile>
 #include <QFontDatabase>
+#include <QFrame>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QListView>
 #include <QObject>
 #include <QPalette>
 #include <QRegularExpression>
+#include <QScrollArea>
+#include <QSlider>
+#include <QSpinBox>
 #include <QStyleFactory>
 #include <QTimer>
 #include <QVariant>
+#include <QWheelEvent>
 #include <QWidget>
 
 namespace {
@@ -41,6 +52,87 @@ private:
 	QApplication& m_application;
 	bool          m_refresh_pending = false;
 };
+
+void ApplyTransparentComboPopup(QWidget* popup, bool update_window_flags) {
+	if (popup == nullptr) {
+		return;
+	}
+	if (popup->objectName() != QLatin1String("kyty_combo_popup")) {
+		popup->setObjectName(QStringLiteral("kyty_combo_popup"));
+	}
+	if (update_window_flags) {
+		constexpr Qt::WindowFlags required_flags = Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint;
+		if ((popup->windowFlags() & required_flags) != required_flags) {
+			popup->setWindowFlags(popup->windowFlags() | required_flags);
+		}
+	}
+	if (!popup->testAttribute(Qt::WA_TranslucentBackground)) {
+		popup->setAttribute(Qt::WA_TranslucentBackground, true);
+	}
+	if (auto* frame = qobject_cast<QFrame*>(popup); frame != nullptr) {
+		frame->setFrameShape(QFrame::NoFrame);
+	}
+	// Never call popup->setStyleSheet("background: transparent; border: none;") without a selector:
+	// in Qt an unscoped stylesheet cascades into QListView and wipes out its background and border.
+	if (!popup->styleSheet().isEmpty()) {
+		popup->setStyleSheet(QString());
+	}
+}
+
+class ComboPopupStyleFilter final: public QObject {
+public:
+	explicit ComboPopupStyleFilter(QObject* parent = nullptr): QObject(parent) {}
+
+protected:
+	bool eventFilter(QObject* watched, QEvent* event) override {
+		if (event->type() == QEvent::Polish || event->type() == QEvent::Show) {
+			if (auto* popup = qobject_cast<QWidget*>(watched); popup != nullptr) {
+				ApplyTransparentComboPopup(popup, false);
+			}
+		}
+		return QObject::eventFilter(watched, event);
+	}
+};
+
+class NoWheelGuardFilter final: public QObject {
+public:
+	explicit NoWheelGuardFilter(QObject* parent = nullptr): QObject(parent) {}
+
+protected:
+	bool eventFilter(QObject* watched, QEvent* event) override {
+		if (event->type() != QEvent::Wheel) {
+			return QObject::eventFilter(watched, event);
+		}
+		if (m_forwarding) {
+			return false;
+		}
+		if (auto* widget = qobject_cast<QWidget*>(watched); widget != nullptr) {
+			for (auto* parent = widget->parentWidget(); parent != nullptr; parent = parent->parentWidget()) {
+				if (auto* scroll = qobject_cast<QScrollArea*>(parent);
+				    scroll != nullptr && scroll->viewport() != nullptr) {
+					m_forwarding = true;
+					QCoreApplication::sendEvent(scroll->viewport(), event);
+					m_forwarding = false;
+					break;
+				}
+			}
+		}
+		return true;
+	}
+
+private:
+	bool m_forwarding = false;
+};
+
+ComboPopupStyleFilter* SharedComboPopupFilter() {
+	static ComboPopupStyleFilter* filter = new ComboPopupStyleFilter(qApp);
+	return filter;
+}
+
+NoWheelGuardFilter* SharedNoWheelGuardFilter() {
+	static NoWheelGuardFilter* filter = new NoWheelGuardFilter(qApp);
+	return filter;
+}
 
 struct Tokens {
 	QHash<QString, QColor>      colors;   // palette names and semantic names ("text/secondary" and "text-secondary")
@@ -197,8 +289,62 @@ QFont TextStyle(const QString& name) {
 	return font;
 }
 
+void StyleComboBox(QComboBox* combo) {
+	if (combo == nullptr) {
+		return;
+	}
+	const auto body_font   = TextStyle(QStringLiteral("Body/Default"));
+	auto*      popup_guard = SharedComboPopupFilter();
+	auto*      list_view   = qobject_cast<QListView*>(combo->view());
+	if (list_view == nullptr) {
+		list_view = new QListView(combo);
+		combo->setView(list_view);
+	}
+	if (list_view->objectName() != QLatin1String("kyty_combo_list")) {
+		list_view->setObjectName(QStringLiteral("kyty_combo_list"));
+	}
+	list_view->setFont(body_font);
+	list_view->setFrameShape(QFrame::NoFrame);
+	list_view->setSpacing(2);
+	list_view->setUniformItemSizes(true);
+	list_view->setMouseTracking(true);
+	list_view->setAutoFillBackground(false);
+	if (auto* vp = list_view->viewport(); vp != nullptr) {
+		vp->setAutoFillBackground(false);
+		const auto vp_css = QStringLiteral("background: transparent;");
+		if (vp->styleSheet() != vp_css) {
+			vp->setStyleSheet(vp_css);
+		}
+	}
+	if (auto* popup = combo->view() != nullptr ? combo->view()->window() : nullptr;
+	    popup != nullptr && popup != combo->window()) {
+		ApplyTransparentComboPopup(popup, !popup->isVisible());
+		if (!popup->property("kytyComboPopupGuard").toBool()) {
+			popup->setProperty("kytyComboPopupGuard", true);
+			popup->installEventFilter(popup_guard);
+		}
+	}
+}
+
 void ApplyTextStyles(QWidget* root) {
+	if (root == nullptr) {
+		return;
+	}
+	auto* wheel_guard = SharedNoWheelGuardFilter();
 	for (auto* widget: root->findChildren<QWidget*>()) {
+		if (auto* spin = qobject_cast<QAbstractSpinBox*>(widget); spin != nullptr) {
+			spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+		}
+		if (qobject_cast<QSlider*>(widget) != nullptr || qobject_cast<QComboBox*>(widget) != nullptr ||
+		    qobject_cast<QSpinBox*>(widget) != nullptr || qobject_cast<QDoubleSpinBox*>(widget) != nullptr) {
+			if (!widget->property("kytyNoWheelGuard").toBool()) {
+				widget->setProperty("kytyNoWheelGuard", true);
+				widget->installEventFilter(wheel_guard);
+			}
+		}
+		if (auto* combo = qobject_cast<QComboBox*>(widget); combo != nullptr) {
+			StyleComboBox(combo);
+		}
 		const auto name = widget->property("textStyle");
 		if (name.isValid()) {
 			// A style-sheet-polished widget without a font rule takes its parent's font, so the family, size and

@@ -33,25 +33,26 @@ QLabel#footer_keys {
 
 QWidget#page_play,
 QWidget#page_display,
-QWidget#page_graphics,
 QWidget#page_first_start,
 QWidget#display_body,
-QWidget#graphics_body,
+QWidget#dlss_settings_container,
 QWidget#page_shaders,
 QWidget#page_advanced,
 QWidget#page_controls,
 QWidget#controls_body,
 QWidget#shaders_body,
 QWidget#advanced_body,
-QWidget#updates_section {
+QWidget#updates_section,
+QWidget#page_dev_saves,
+QWidget#dev_saves_body {
     background: @bg-page;
 }
 
 QScrollArea#display_scroll,
-QScrollArea#graphics_scroll,
 QScrollArea#shaders_scroll,
 QScrollArea#controls_scroll,
-QScrollArea#advanced_scroll {
+QScrollArea#advanced_scroll,
+QScrollArea#dev_saves_scroll {
     background: @bg-page;
     border: none;
 }
@@ -150,46 +151,104 @@ QLabel[field="true"][error="true"] {
     border-color: @border-error;
 }
 
-/* ---- Controls ---- */
+/* ---- Controls (v0.3.0: unified warm QComboBox + popup styling, drops strictly below field, no native white popup on Win11) ---- */
 
-/* Figma Select: paper-light field, 1 px mist border (ink when open), chevron. */
+QComboBox,
 QComboBox[select="true"] {
+    combobox-popup: 0;
     background: @bg-field;
     color: @text-primary;
     border: 1px solid @border-default;
     border-radius: 8px;
-    padding: 0 12px;
+    padding: 4px 32px 4px 12px;
+    min-height: 32px;
+    outline: 0;
+    font-family: "Manrope", "Segoe UI", Arial, sans-serif;
 }
 
+QComboBox:hover,
+QComboBox[select="true"]:hover {
+    border-color: @stone;
+    background: #F8F5F0;
+}
+
+QComboBox:on,
+QComboBox:focus,
 QComboBox[select="true"]:on,
 QComboBox[select="true"]:focus {
     border-color: @border-strong;
+    outline: 0;
 }
 
+QComboBox:disabled,
 QComboBox[select="true"]:disabled {
     color: @text-secondary;
+    background: @bg-page;
 }
 
+QComboBox::drop-down,
 QComboBox[select="true"]::drop-down {
     subcontrol-origin: padding;
     subcontrol-position: center right;
-    width: 24px;
+    width: 26px;
     border: none;
+    background: transparent;
 }
 
+QComboBox::down-arrow,
 QComboBox[select="true"]::down-arrow {
     image: url(:/icons/chevron-down.svg);
     width: 10px;
     height: 6px;
 }
 
+QFrame#kyty_combo_popup {
+    background: transparent;
+    border: none;
+}
+
+QListView#kyty_combo_list,
+QComboBox QAbstractItemView,
 QComboBox[select="true"] QAbstractItemView {
-    background: @bg-field;
+    background-color: @bg-field;
     color: @text-primary;
-    border: 1px solid @border-strong;
+    border: 1px solid @stone;
+    border-radius: 8px;
+    padding: 4px;
     outline: 0;
+    font-family: "Manrope", "Segoe UI", Arial, sans-serif;
     selection-background-color: @mist;
     selection-color: @text-primary;
+}
+
+QListView#kyty_combo_list::item,
+QComboBox QAbstractItemView::item,
+QComboBox[select="true"] QAbstractItemView::item {
+    background-color: @bg-field;
+    color: @text-primary;
+    border: none;
+    outline: 0;
+    padding: 7px 12px;
+    border-radius: 6px;
+    min-height: 24px;
+}
+
+QListView#kyty_combo_list::item:hover,
+QComboBox QAbstractItemView::item:hover,
+QComboBox[select="true"] QAbstractItemView::item:hover {
+    background-color: @mist;
+    color: @text-primary;
+    border: none;
+    outline: 0;
+}
+
+QListView#kyty_combo_list::item:selected,
+QComboBox QAbstractItemView::item:selected,
+QComboBox[select="true"] QAbstractItemView::item:selected {
+    background-color: @mist;
+    color: @text-primary;
+    border: none;
+    outline: 0;
 }
 
 QProgressBar#precompile_progress {
@@ -203,50 +262,70 @@ QProgressBar#precompile_progress::chunk {
     border-radius: 3px;
 }
 
+/* v0.3.0: all QSpinBox and QDoubleSpinBox use clean manual numeric input with no up/down arrows */
+QSpinBox,
+QDoubleSpinBox,
 QSpinBox#precompile_threads {
     background: @bg-field;
     color: @text-primary;
     border: 1px solid @border-default;
     border-radius: 8px;
-    padding: 0 8px 0 12px;
+    padding: 0 12px;
+    min-height: 34px;
     selection-background-color: @mist;
     selection-color: @text-primary;
 }
 
+QSpinBox:focus,
+QDoubleSpinBox:focus,
 QSpinBox#precompile_threads:focus {
     border-color: @border-strong;
 }
 
+QSpinBox:disabled,
+QDoubleSpinBox:disabled,
 QSpinBox#precompile_threads:disabled {
     color: @text-secondary;
+    background: @bg-page;
 }
 
+QSpinBox::up-button,
+QSpinBox::down-button,
+QDoubleSpinBox::up-button,
+QDoubleSpinBox::down-button,
 QSpinBox#precompile_threads::up-button,
 QSpinBox#precompile_threads::down-button {
-    subcontrol-origin: border;
-    width: 24px;
+    width: 0px;
+    height: 0px;
     border: none;
     background: transparent;
 }
 
-QSpinBox#precompile_threads::up-button {
-    subcontrol-position: top right;
+QSpinBox::up-arrow,
+QSpinBox::down-arrow,
+QDoubleSpinBox::up-arrow,
+QDoubleSpinBox::down-arrow {
+    image: none;
+    width: 0px;
+    height: 0px;
 }
 
-QSpinBox#precompile_threads::down-button {
-    subcontrol-position: bottom right;
+/* DLSS settings inputs */
+QLineEdit#dlss_dll_dir {
+    background: @bg-field;
+    color: @text-primary;
+    border: 1px solid @border-default;
+    border-radius: 8px;
+    padding: 0 12px;
+    min-height: 38px;
 }
 
-QSpinBox#precompile_threads::up-arrow {
-    image: url(:/icons/chevron-up.svg);
-    width: 10px;
-    height: 6px;
+QLineEdit#dlss_dll_dir:focus {
+    border-color: @border-strong;
 }
 
-QSpinBox#precompile_threads::down-arrow {
-    image: url(:/icons/chevron-down.svg);
-    width: 10px;
-    height: 6px;
+QLabel#dlss_download_hint {
+    color: @text-secondary;
 }
 
 QCheckBox#check_updates_on_startup {
@@ -527,7 +606,10 @@ QSlider#controls_speaker_volume::handle:horizontal:hover {
     background: @accent-default;
 }
 
-QTreeWidget#controls_bindings_tree {
+QTreeWidget#controls_bindings_tree,
+QTreeWidget#dev_library_tree,
+QTreeWidget#dev_slots_tree,
+QTreeWidget#dev_profiles_tree {
     background: @bg-field;
     alternate-background-color: @bg-page;
     color: @text-primary;
@@ -536,18 +618,27 @@ QTreeWidget#controls_bindings_tree {
     outline: 0;
 }
 
-QTreeWidget#controls_bindings_tree::item {
+QTreeWidget#controls_bindings_tree::item,
+QTreeWidget#dev_library_tree::item,
+QTreeWidget#dev_slots_tree::item,
+QTreeWidget#dev_profiles_tree::item {
     color: @text-primary;
     padding: 6px 8px;
     border: none;
 }
 
-QTreeWidget#controls_bindings_tree::item:selected {
+QTreeWidget#controls_bindings_tree::item:selected,
+QTreeWidget#dev_library_tree::item:selected,
+QTreeWidget#dev_slots_tree::item:selected,
+QTreeWidget#dev_profiles_tree::item:selected {
     background: @ink;
     color: @paper-light;
 }
 
-QTreeWidget#controls_bindings_tree QHeaderView::section {
+QTreeWidget#controls_bindings_tree QHeaderView::section,
+QTreeWidget#dev_library_tree QHeaderView::section,
+QTreeWidget#dev_slots_tree QHeaderView::section,
+QTreeWidget#dev_profiles_tree QHeaderView::section {
     background: @ink;
     color: @paper-light;
     border: none;
@@ -558,6 +649,8 @@ QTreeWidget#controls_bindings_tree QHeaderView::section {
 
 QSpinBox#controls_rumble_floor,
 QDoubleSpinBox#controls_mouse_sensitivity,
+QSpinBox#controls_vibration_value,
+QSpinBox#controls_speaker_volume_value,
 QLineEdit#controls_lightbar_color,
 QLineEdit#controls_mic_device {
     background: @bg-field;
@@ -570,6 +663,8 @@ QLineEdit#controls_mic_device {
 
 QSpinBox#controls_rumble_floor:focus,
 QDoubleSpinBox#controls_mouse_sensitivity:focus,
+QSpinBox#controls_vibration_value:focus,
+QSpinBox#controls_speaker_volume_value:focus,
 QLineEdit#controls_lightbar_color:focus,
 QLineEdit#controls_mic_device:focus {
     border-color: @border-strong;
@@ -582,4 +677,101 @@ QCheckBox {
 QCheckBox[toggle="true"] {
     color: @text-primary;
     spacing: 12px;
+}
+
+/* ---- Experimental page (strictly @token colours from tokens.json) ---- */
+
+QWidget#page_experimental,
+QWidget#experimental_body,
+QWidget#experimental_subtab_graphics,
+QWidget#experimental_subtab_cutscenes,
+QWidget#experimental_subtab_diagnostics {
+    background: @bg-page;
+}
+
+QScrollArea#experimental_scroll_graphics,
+QScrollArea#experimental_scroll_cutscenes,
+QScrollArea#experimental_scroll_diagnostics {
+    background: @bg-page;
+    border: none;
+}
+
+QTabWidget#experimental_tabs::pane {
+    border: none;
+    border-top: 1px solid @border-default;
+    background: @bg-page;
+    margin-top: -1px;
+}
+
+QTabWidget#experimental_tabs QTabBar::tab {
+    background: transparent;
+    color: @text-secondary;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 10px 18px;
+    margin-right: 4px;
+    font-family: "Manrope", "Segoe UI", Arial, sans-serif;
+    font-size: 14px;
+    font-weight: 500;
+}
+
+QTabWidget#experimental_tabs QTabBar::tab:hover {
+    color: @text-primary;
+    background: @bg-card;
+}
+
+QTabWidget#experimental_tabs QTabBar::tab:selected {
+    color: @text-primary;
+    border-bottom: 2px solid @ink;
+    font-weight: 600;
+}
+
+QToolButton[spoilerToggle="true"] {
+    background: @bg-card;
+    color: @text-primary;
+    border: 1px solid @border-default;
+    border-radius: 8px;
+    padding: 10px 14px;
+    text-align: left;
+    font-family: "Manrope", "Segoe UI", Arial, sans-serif;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+QToolButton[spoilerToggle="true"]:hover {
+    border-color: @stone;
+    background: @bg-field;
+}
+
+QFrame[banner="warning"] {
+    background: @bg-card;
+    border: 1px solid @ochre;
+    border-left: 3px solid @ochre;
+    border-radius: 6px;
+}
+
+QFrame[banner="error"] {
+    background: @bg-card;
+    border: 1px solid @border-error;
+    border-left: 3px solid @error;
+    border-radius: 6px;
+}
+
+QFrame[banner="info"] {
+    background: @bg-card;
+    border: 1px solid @border-default;
+    border-left: 3px solid @ink;
+    border-radius: 6px;
+}
+
+QPlainTextEdit#experimental_json_preview {
+    background: @bg-field;
+    color: @text-primary;
+    border: 1px solid @border-default;
+    border-radius: 8px;
+    padding: 10px;
+    font-family: "JetBrains Mono", "Consolas", "Courier New", monospace;
+    font-size: 12px;
+    selection-background-color: @mist;
+    selection-color: @text-primary;
 }

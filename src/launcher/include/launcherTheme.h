@@ -6,6 +6,7 @@
 #include <QString>
 
 class QApplication;
+class QComboBox;
 class QWidget;
 
 namespace LauncherTheme {
@@ -17,6 +18,9 @@ QColor Color(const QString& token);
 
 // A text style of styles/tokens.json ("Heading/Title"): family with fallbacks, weight, pixel size, tracking.
 QFont TextStyle(const QString& name);
+
+// Styles a QComboBox popup view and container without cascading transparent background into QListView.
+void StyleComboBox(QComboBox* combo);
 
 // Sets the font of every child widget that has a "textStyle" property (forms/*.ui).
 void ApplyTextStyles(QWidget* root);

@@ -1,9 +1,11 @@
 #include "inputMappingDialog.h"
 
 #include "common/hostGamepadBindings.h"
+#include "launcherTheme.h"
 #include <SDL3/SDL.h>
 
 #include <QAbstractItemView>
+#include <QAbstractSpinBox>
 #include <QComboBox>
 #include <QCheckBox>
 #include <QDialogButtonBox>
@@ -47,7 +49,6 @@ constexpr PadControl PAD_CONTROLS[] = {
     {"Down", "D-pad Down", "Down"},
     {"Left", "D-pad Left", "Left"},
     {"Right", "D-pad Right", "Right"},
-    {SWIPE_MODIFIER, "Touchpad modifier (hold)", ""},
     {"LeftStickUp", "Left stick Up", "W"},
     {"LeftStickDown", "Left stick Down", "S"},
     {"LeftStickLeft", "Left stick Left", "A"},
@@ -75,6 +76,7 @@ constexpr PadControl PAD_CONTROLS[] = {
     {"GyroToggle", "Emulated gyro (toggle)", ""},
     {"GyroHoldModifier", "Emulated gyro (hold)", ""},
     {"TouchPadMode", "Touchpad mode (toggle)", "F6"},
+    {SWIPE_MODIFIER, "Touchpad modifier (hold)", ""},
 };
 
 QString KeypadName(int key) {
@@ -233,14 +235,16 @@ class GamepadCaptureDialog final: public QDialog {
 public:
 	explicit GamepadCaptureDialog(QWidget* parent, const QString& binding): QDialog(parent) {
 		setWindowTitle(tr("Set Gamepad Binding"));
-		setStyleSheet(QStringLiteral("QDialog { background: #F4F1EB; color: #171513; } QLabel { color: #171513; } QCheckBox { color: #171513; } QComboBox { background: #FFFFFF; color: #171513; border: 1px solid #C9C6BF; border-radius: 6px; padding: 4px 8px; } QPushButton { background: #ECE8E0; color: #171513; border: 1px solid #171513; border-radius: 6px; padding: 4px 12px; }"));
+		setStyleSheet(QStringLiteral("QDialog { background: #F4F1EB; color: #171513; } QLabel { color: #171513; } QCheckBox { color: #171513; } QPushButton { background: #ECE8E0; color: #171513; border: 1px solid #171513; border-radius: 6px; padding: 4px 12px; }"));
 		auto* layout = new QVBoxLayout(this);
 		m_status = new QLabel(this);
 		layout->addWidget(m_status);
 		m_sources = new QComboBox(this);
+		m_sources->setProperty("select", true);
 		for (const auto& source: Pad::Sources) m_sources->addItem(tr(source.label), QString::fromLatin1(source.name));
 		m_sources->setCurrentIndex(std::max(0, m_sources->findData(binding)));
 		layout->addWidget(m_sources);
+		LauncherTheme::ApplyTextStyles(this);
 		m_use_combination = new QCheckBox(tr("Button combination"), this);
 		layout->addWidget(m_use_combination);
 		m_combination_label = new QLabel(this);
@@ -456,6 +460,7 @@ InputMappingWidget::InputMappingWidget(const QStringList& mapping, QWidget* pare
 	mouse_label->setProperty("textStyle", QStringLiteral("Body/Strong"));
 	m_sensitivity = new QDoubleSpinBox(this);
 	m_sensitivity->setObjectName(QStringLiteral("controls_mouse_sensitivity"));
+	m_sensitivity->setButtonSymbols(QAbstractSpinBox::NoButtons);
 	m_sensitivity->setRange(0.1, 5.0);
 	m_sensitivity->setSingleStep(0.1);
 	m_sensitivity->setDecimals(1);
@@ -469,6 +474,7 @@ InputMappingWidget::InputMappingWidget(const QStringList& mapping, QWidget* pare
 	vibration_label->setProperty("textStyle", QStringLiteral("Body/Strong"));
 	m_rumble_floor = new QSpinBox(this);
 	m_rumble_floor->setObjectName(QStringLiteral("controls_rumble_floor"));
+	m_rumble_floor->setButtonSymbols(QAbstractSpinBox::NoButtons);
 	m_rumble_floor->setRange(0, 100);
 	m_rumble_floor->setSuffix(QStringLiteral("%"));
 	m_rumble_floor->setToolTip(tr("Ignore Xbox rumble when both motors are at or below this level. 0% disables filtering."));
@@ -537,6 +543,7 @@ InputMappingWidget::InputMappingWidget(const QStringList& mapping, QWidget* pare
 	connect(m_sensitivity, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double) { EmitChanged(); });
 	connect(m_rumble_floor, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { EmitChanged(); });
 	connect(m_touchpad_source, &QComboBox::activated, this, [this](int) { EmitChanged(); });
+	LauncherTheme::ApplyTextStyles(this);
 	UpdateButtons();
 }
 
@@ -590,6 +597,7 @@ void InputMappingWidget::LoadMapping(const QStringList& mapping) {
 		m_bindings->setCurrentItem(m_bindings->topLevelItem(0));
 	}
 	m_loading = false;
+	LauncherTheme::ApplyTextStyles(this);
 	UpdateButtons();
 }
 
@@ -705,6 +713,7 @@ void InputMappingWidget::SetBinding(QTreeWidgetItem* item, int column, const QSt
 	}
 	item->setData(column, Qt::UserRole, binding);
 	item->setText(column, binding.isEmpty() ? tr("None") : column == GAMEPAD_COLUMN ? PadLabel(binding) : binding);
+	LauncherTheme::ApplyTextStyles(this);
 	UpdateButtons();
 }
 
@@ -733,6 +742,7 @@ InputMappingDialog::InputMappingDialog(const QStringList& mapping, QWidget* pare
 	connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
 	connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 	layout->addWidget(buttons);
+	LauncherTheme::ApplyTextStyles(this);
 }
 
 QStringList InputMappingDialog::Mapping() const {

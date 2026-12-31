@@ -300,7 +300,10 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 		m_compatibility->Load();
 	}
 	ScanGameDirectory();
-	if (!m_compatibility->IsLocal()) {
+	// Headless verification must not queue a network job that can outlive the Qt event loop.
+	if (!m_compatibility->IsLocal() &&
+	    !QCoreApplication::arguments().contains(QStringLiteral("--verify-experimental-dry-run")) &&
+	    qEnvironmentVariableIsEmpty("KYTY_LAUNCHER_SCREENSHOT_DIR")) {
 		m_compatibility->Load();
 	}
 }
@@ -472,14 +475,11 @@ void ConfigurationListWidget::ApplyCompatibility() {
 
 std::unique_ptr<Configuration>
 ConfigurationListWidget::CreateConfiguration(const ConfigurationItem& item) const {
-	auto        info   = std::make_unique<Configuration>();
-	const auto* custom = m_custom_infos.value(item.GetInfo().game_path);
+	auto info = std::make_unique<Configuration>();
 	info->CopyGameInfoFrom(item.GetInfo());
-	info->CopyEmulatorSettingsFrom(custom != nullptr ? *custom : m_global_info);
-	info->controller = m_global_info.controller;
-	if (custom != nullptr && !custom->elf.isEmpty()) {
-		info->elf = custom->elf;
-	}
+	// v0.3.0: unified settings for the Ghost of Yotei fork (no per-game UI overrides).
+	info->CopyEmulatorSettingsFrom(m_global_info);
+	info->controller         = m_global_info.controller;
 	info->host_input_mapping = m_global_info.host_input_mapping;
 	return info;
 }
@@ -618,16 +618,11 @@ static Configuration* FindCustomInfo(QMap<QString, Configuration*>* custom_infos
 }
 
 Configuration* ConfigurationListWidget::EditableConfiguration() {
-	if (m_selected_item != nullptr) {
-		if (auto* custom = m_custom_infos.value(m_selected_item->GetInfo().game_path); custom != nullptr) {
-			return custom;
-		}
-	}
 	return &m_global_info;
 }
 
 bool ConfigurationListWidget::EditsGameSettings() const {
-	return m_selected_item != nullptr && m_custom_infos.contains(m_selected_item->GetInfo().game_path);
+	return false;
 }
 
 void ConfigurationListWidget::CommitSettings() {

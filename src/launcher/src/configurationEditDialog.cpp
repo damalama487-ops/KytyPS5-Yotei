@@ -2,6 +2,7 @@
 
 #include "common/emulatorConfig.h"
 #include "configuration.h"
+#include "launcherTheme.h"
 #include "mandatoryLineEdit.h"
 #include <SDL3/SDL.h>
 
@@ -125,6 +126,7 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
     : QDialog(parent, Qt::WindowCloseButtonHint), m_ui(new Ui::ConfigurationEditDialog),
       m_info(info) {
 	m_ui->setupUi(this);
+	LauncherTheme::ApplyTextStyles(this);
 	setMinimumWidth(width());
 	InitGameDirectories();
 	m_ui->controller_group->setVisible(false);

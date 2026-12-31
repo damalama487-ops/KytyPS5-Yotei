@@ -10,6 +10,7 @@ namespace Cheats {
 
 [[nodiscard]] bool    IsSupportedTitleId(const QString& title_id);
 [[nodiscard]] QString PlanPath(const QString& title_id);
+void                  SetPlanDirOverride(const QString& dir);
 
 // Local files retain their existing defaults; remote imports receive additional validation.
 [[nodiscard]] QString       ParseDocument(const QByteArray& data, QJsonDocument* document);

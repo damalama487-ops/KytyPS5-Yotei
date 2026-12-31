@@ -17,14 +17,8 @@
   <file alias="status-ok-glyph.svg">icons/status-ok-glyph.svg</file>
   <file alias="status-warn-glyph.svg">icons/status-warn-glyph.svg</file>
   <file alias="status-error-glyph.svg">icons/status-error-glyph.svg</file>
- </qresource>
- <qresource prefix="/images">
-  <file alias="ukiyoe-play.jpg">images/ukiyoe-play.jpg</file>
-  <file alias="ukiyoe-display.jpg">images/ukiyoe-display.jpg</file>
-  <file alias="ukiyoe-graphics.jpg">images/ukiyoe-graphics.jpg</file>
-  <file alias="ukiyoe-first-start.jpg">images/ukiyoe-first-start.jpg</file>
-  <file alias="ukiyoe-shaders.jpg">images/ukiyoe-shaders.jpg</file>
-  <file alias="ukiyoe-advanced.jpg">images/ukiyoe-advanced.jpg</file>
+  <file alias="launcher.png">icons/launcher.png</file>
+  <file alias="launcher.ico">icons/launcher.ico</file>
  </qresource>
  <qresource prefix="/fonts">
   <file alias="CormorantGaramond-SemiBold.ttf">fonts/CormorantGaramond-SemiBold.ttf</file>
@@ -41,5 +35,6 @@
  <qresource prefix="/mods">
   <file alias="PPSA26344.json">mods/PPSA26344.json</file>
   <file alias="PPSA26344_02.002.000.json">mods/PPSA26344_02.002.000.json</file>
+  <file alias="experimental-catalog-PPSA26344_02.002.000.json">mods/experimental-catalog-PPSA26344_02.002.000.json</file>
  </qresource>
 </RCC>

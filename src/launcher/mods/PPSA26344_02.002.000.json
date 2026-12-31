@@ -1,48 +1,2764 @@
 {
- "id": "PPSA26344",
- "version": "02.002.000",
- "process": "eboot.bin",
- "mods": [
-  {
-   "key": "render1080",
-   "name": "Render 1080p (dynamic-resolution index locked at 15 = 1920x1080, also in cutscenes)",
-   "title": "Render at 1080p",
-   "gain": "faster cutscenes",
-   "description": "The game renders at 1920x1080, also in cutscenes, where it would go up to 3584x2016.",
-   "default": true,
-   "memory": [
+  "id": "PPSA26344",
+  "version": "02.002.000",
+  "process": "eboot.bin",
+  "_comment": "Unified test build catalog (R5 + all4 + ram_lazy/softfail + Frame Pacing P1+P2 + R6 + VMM L1 Cache v2 + Experimental + Direct1440V2 + VRAM Anomaly Logger).",
+  "mods": [
     {
-     "offset": "0x00ee01ec",
-     "off": "8b8b10ee3200",
-     "on": "b90f00000090"
+      "key": "render1080",
+      "surface": "mods",
+      "name": "Render 1080p (dynamic-resolution index locked at 15 = 1920x1080, also in cutscenes)",
+      "title": "Render at 1080p",
+      "gain": "Lower graphics load",
+      "description": "Keeps the game at 1080p even in cutscenes. Fine details may look softer.",
+      "default": true,
+      "category": "A",
+      "mutex_group": "internal_resolution",
+      "verification_status": "verified_on_pc_r5_2002",
+      "memory": [
+        {
+          "offset": "0x00ee01ec",
+          "off": "8b8b10ee3200",
+          "on": "b90f00000090"
+        }
+      ]
+    },
+    {
+      "key": "yotei_perf_pack",
+      "surface": "mods",
+      "name": "Yotei performance & anti-hitch pack v0.5.0",
+      "replaces": [
+        "Yotei performance & anti-hitch pack (v0.2.0)",
+        "Yotei performance & anti-hitch pack (v0.2.1)",
+        "Yotei performance & anti-hitch pack"
+      ],
+      "title": "Smoother gameplay",
+      "gain": "Uses more memory",
+      "description": "Prepares effects while the game loads and as you enter new areas. This can reduce pauses when the camera moves.",
+      "default": true,
+      "category": "A",
+      "verification_status": "verified_on_pc_r5_2002",
+      "env": {
+        "KYTY_BAR_READS": "1",
+        "KYTY_PERF_BAR_LIMIT_KIB": "1024",
+        "KYTY_VMA_BLOCK_MB": "0",
+        "KYTY_VMA_BUFFER_POOL": "0",
+        "KYTY_VRAM_BUDGET_MB": "13312",
+        "KYTY_GPU_THREAD_CPUS": "off",
+        "KYTY_PERF_VRR_IMMEDIATE_FLIP": "1",
+        "KYTY_PERF_ZM_CPU": "0",
+        "KYTY_PERF_ZM_SRT_ADDRS": "1",
+        "KYTY_PERF_ZM_BDA_FILTER": "1",
+        "KYTY_PERF_ZM_TARGET_FAST": "1",
+        "KYTY_PERF_ZM_OW_FAST": "0",
+        "KYTY_PERF_ZM_REGION_PROOF": "0",
+        "KYTY_PERF_CPU_WAVE1": "1",
+        "KYTY_PERF_COALESCE_AND_KEY": "1",
+        "KYTY_PERF_CPU_PACK2": "0",
+        "KYTY_PERF_T6_COPY_FAST": "1",
+        "KYTY_PERF_ZERO_STAGING_DEPTH": "1",
+        "KYTY_PERF_AC_META_HOIST": "1",
+        "KYTY_PERF_BUFFER_ADDR_REUSE": "1",
+        "KYTY_PERF_DIRECT_SUBWORD_STORE": "1",
+        "KYTY_PERF_SPIRV_OPT_DISK_CACHE": "1",
+        "KYTY_BDA_MAPTIME_SPAN": "128",
+        "KYTY_BDA_MAPTIME_UPFRONT": "0",
+        "KYTY_DIAG_OCCLUSION_DUMP": "0",
+        "KYTY_PERF_DIRECT_RANGES": "0x2010000000-0x2015e00000",
+        "KYTY_PERF_WAVE64_FORCE_PAIR": "825e5c8ef128d7b3,9a3b6ccf01234419,c090c3b09e01e362",
+        "KYTY_PERF_WAVE64_FORCE_LANES": "373f8dca356439bb,d0bbff78032edd55,e9e71fa1331091b0,f166de5295d00708",
+        "KYTY_PERF_SPIRV_OPT": "0867a684b8afe55f,373f8dca356439bb,9a3b6ccf01234419,aa5cc4c83f4329a6,c090c3b09e01e362,c7d0fb51c6c469e9,c979f9f43c0dacb3,e10e9cb1b1d29914",
+        "KYTY_PERF_COMPUTE_CCT": "0",
+        "KYTY_PERF_COMPUTE_RUN": "0",
+        "KYTY_PERF_COMPUTE_DWB": "1",
+        "KYTY_PERF_VEH_WRITE_OVERLAY": "1",
+        "KYTY_PERF_DEAD_PF_ELISION": "0",
+        "KYTY_ADOPT_EVENT_GUARD": "1",
+        "KYTY_ADOPT_EVENT_GUARD_CHECK": "0",
+        "KYTY_ADOPT_EVENT_GUARD_STATS": "0",
+        "KYTY_ADOPT_EVENT_GUARD_SETTLE": "30",
+        "KYTY_ADOPT_EVENT_GUARD_STREAM_SETTLE": "2",
+        "KYTY_VMA_BAR_POOL": "256",
+        "KYTY_BATCH_MAP_COALESCE": "1",
+        "KYTY_PSO_SYNC_CACHE_HIT": "2",
+        "KYTY_PERF_TABLE_ASYNC_THREADS": "6",
+        "KYTY_PSO_AHEAD_PREWARM": "1",
+        "KYTY_PSO_AHEAD_QUEUE_LIMIT": "64",
+        "KYTY_PSO_SCENE_PRELOAD": "1",
+        "KYTY_PSO_HOT_PRELOAD": "0",
+        "KYTY_PERF_IR_DISK": "4",
+        "KYTY_PERF_GFX_REUSE_RAM": "1",
+        "KYTY_PSO_PRELOAD_POOL_MAX": "10000",
+        "KYTY_PSO_LIVE_BUDGET": "12000",
+        "KYTY_PERF_SHADER_REUSE_LAZY": "1",
+        "KYTY_PERF_PRESENT_DEDICATED_QUEUE": "1",
+        "KYTY_PERF_PRESENT_UNLOCK_RENDER": "1",
+        "KYTY_PERF_VIDEOOUT_PACING": "1",
+        "KYTY_PERF_VMM_L1_CACHE": "2",
+        "KYTY_PERF_VMM_PAIR_NOATOMIC": "1",
+        "KYTY_PERF_DIRECT_AUTO": "1",
+        "KYTY_DIAG_VRAM_ANOMALY": "1",
+        "KYTY_DIAG_VRAM_ANOMALY_MIB": "256",
+        "KYTY_PERF_REBIND_SINGLE_MAP": "1",
+        "KYTY_PERF_DESC_ZERO_COPY": "1",
+        "KYTY_PERF_TARGET_ACQUIRE_FAST": "1",
+        "KYTY_PERF_SCAN_TRANSIT_FAST": "1",
+        "KYTY_WG_R8_LAYOUT": "2",
+        "KYTY_WG_WET_CLEAR": "2",
+        "KYTY_BAR_MIN_BLOCKS": "6",
+        "KYTY_BAR_KEEP60": "0",
+        "KYTY_BAR_STATS": "0",
+        "KYTY_BDA_AC": "4",
+        "KYTY_VRAM_MAKEROOM_SPAN": "1",
+        "KYTY_VRAM_RECLAIM_WAIT": "0",
+        "KYTY_VRAM_HEADROOM_FLOOR": "1",
+        "KYTY_VRAM_HEADROOM_MB": "1024",
+        "KYTY_VRAM_DEVICE_LOCAL_STRICT": "0",
+        "KYTY_CUTSCENE_PROFILE": "1",
+        "KYTY_CUTSCENE_EXIT_FRAMES": "3",
+        "KYTY_CUTSCENE_OVERLOAD": "1",
+        "KYTY_CUTSCENE_LOD_SCALE": "0.5",
+        "KYTY_CUTSCENE_CSM_DELTA": "0",
+        "KYTY_CUTSCENE_SHADOW_CULL": "0.10",
+        "KYTY_CUTSCENE_CSM_DIST": "0.75",
+        "KYTY_CUTSCENE_SKIP_CS_HASHES": "",
+        "KYTY_PF28_VILLAGE": "1",
+        "KYTY_SHADOW_WATCH": "0",
+        "KYTY_SHADOW_WATCH_TEST": "0",
+        "KYTY_PERF_EARLY_SUBMIT_CMDS": "0",
+        "KYTY_PERF_APPEND_RANGE": "0",
+        "KYTY_WG_R8_LOG": "0",
+        "KYTY_TEST_TERRAIN_PAIR": "0",
+        "KYTY_TEST_BC_STAGE": "0",
+        "KYTY_TEST_BC_STAGE_LOG": "0",
+        "KYTY_PERF_IMAGE_READ_CHAIN": "1",
+        "KYTY_TEST_VM_RANGE": "1",
+        "KYTY_TEST_VM_AHEAD": "1",
+        "KYTY_TEST_REGIONS": "1",
+        "KYTY_TEST_LARGE_OWNERS": "1",
+        "KYTY_VRAM_PREFLIGHT": "1",
+        "KYTY_TEST_DECAL_EMPTY": "1",
+        "KYTY_CS_PACKAGE_POOL": "2",
+        "KYTY_PERF_DIRECT_AUTO_PRESYNC_RATIO": "24",
+        "KYTY_PERF_DIRECT_AUTO_PRESYNC_MIN_MOD_KIB": "0",
+        "KYTY_PF_MODE": "off",
+        "KYTY_PF_LOG": "off"
+      }
+    },
+    {
+      "key": "render1440",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "resolution_upscaling",
+      "spoiler": false,
+      "control_id": "internal_resolution",
+      "mutex_group": "internal_resolution",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_historical_1440p",
+      "name": "Render 1440p (dynamic-resolution index locked at 10 = 2560x1440)",
+      "title": "Render resolution",
+      "gain": "sharper than 1080p, caps cutscenes below 3584x2016",
+      "description": "Sets how much detail the game draws before upscaling, including in cutscenes. Lower resolutions can soften hair and grass.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00ee01ec",
+          "off": "8b8b10ee3200",
+          "on": "b90a00000090"
+        }
+      ]
+    },
+    {
+      "key": "render900_custom",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "resolution_upscaling",
+      "spoiler": false,
+      "control_id": "internal_resolution",
+      "mutex_group": "internal_resolution",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Render 900p (idx 15 locked and resized to 1600x900)",
+      "title": "Render resolution",
+      "gain": "lower GPU load (-30.6% pixels vs 1080p)",
+      "description": "Sets how much detail the game draws before upscaling, including in cutscenes. Lower resolutions can soften hair and grass.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00ee01ec",
+          "off": "8b8b10ee3200",
+          "on": "b90f00000090"
+        },
+        {
+          "offset": "0x01bf8208",
+          "off": "8007000038040000",
+          "on": "4006000084030000"
+        }
+      ]
+    },
+    {
+      "key": "render720",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "aggressive_and_cost",
+      "spoiler": true,
+      "control_id": "render_720p_override",
+      "mutex_group": "internal_resolution",
+      "category": "D",
+      "verification_status": "verified_in_elf_2002_historical_720p",
+      "name": "Render 720p (idx 15 locked and resized to 1280x720)",
+      "title": "Force 1280x720 internal render",
+      "gain": "minimum GPU pixel load (-55.6% vs 1080p)",
+      "description": "Locks dynamic resolution index to 15 and changes table slot 15 from 1920x1080 to 1280x720. Noticeable blur/shimmering on grass and hair.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00ee01ec",
+          "off": "8b8b10ee3200",
+          "on": "b90f00000090"
+        },
+        {
+          "offset": "0x01bf8208",
+          "off": "8007000038040000",
+          "on": "00050000d0020000"
+        }
+      ]
+    },
+    {
+      "key": "ladder4_locked",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "detail_lod",
+      "spoiler": false,
+      "control_id": "scalability_ladder",
+      "mutex_group": "scalability_ladder",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Scalability ladder Level 4 locked (LOD 0.7, 3 CSM, flag=1, no-decay)",
+      "title": "Scene detail",
+      "gain": "not measured on R5 2.002 (1.512 ref: +13% FPS)",
+      "description": "Automatic lets the game respond to load. Reduced keeps distant objects simpler and draws fewer layers of sunlight shadows.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00ee6e76",
+          "off": "48c7052f732b0400000000",
+          "on": "48c7052f732b0404000000"
+        },
+        {
+          "offset": "0x00ee2bdb",
+          "off": "ffc941898d30ac0000",
+          "on": "909041898d30ac0000"
+        }
+      ]
+    },
+    {
+      "key": "ladder8_locked",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "aggressive_and_cost",
+      "spoiler": true,
+      "control_id": "aggressive_ladder",
+      "mutex_group": "scalability_ladder",
+      "category": "D",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Scalability ladder Level 8 locked (LOD 0.4, 3 CSM, flag=1, no-decay)",
+      "title": "Extra scene simplification",
+      "gain": "not measured on R5 2.002 (1.512 ref: +17% FPS)",
+      "description": "Overrides Scene detail. Stronger settings reduce distant detail and sunlight shadows together.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00ee6e76",
+          "off": "48c7052f732b0400000000",
+          "on": "48c7052f732b0408000000"
+        },
+        {
+          "offset": "0x00ee2bdb",
+          "off": "ffc941898d30ac0000",
+          "on": "909041898d30ac0000"
+        }
+      ]
+    },
+    {
+      "key": "ladder11_locked",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "aggressive_and_cost",
+      "spoiler": true,
+      "control_id": "aggressive_ladder",
+      "mutex_group": "scalability_ladder",
+      "category": "D",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Scalability ladder Level 11 locked (LOD 0.2, 2 CSM, flag=1, no-decay)",
+      "title": "Extra scene simplification",
+      "gain": "not measured on R5 2.002 (1.512 ref: +59% FPS)",
+      "description": "Overrides Scene detail. Stronger settings reduce distant detail and sunlight shadows together.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00ee6e76",
+          "off": "48c7052f732b0400000000",
+          "on": "48c7052f732b040b000000"
+        },
+        {
+          "offset": "0x00ee2bdb",
+          "off": "ffc941898d30ac0000",
+          "on": "909041898d30ac0000"
+        }
+      ]
+    },
+    {
+      "key": "ladder15_locked",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "aggressive_and_cost",
+      "spoiler": true,
+      "control_id": "aggressive_ladder",
+      "mutex_group": "scalability_ladder",
+      "category": "D",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Scalability ladder Level 15 locked (LOD 0.1, 1 CSM, cull 0.20, no-decay)",
+      "title": "Extra scene simplification",
+      "gain": "not measured on R5 2.002 (1.512 ref: +79% FPS)",
+      "description": "Overrides Scene detail. Stronger settings reduce distant detail and sunlight shadows together.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00ee6e76",
+          "off": "48c7052f732b0400000000",
+          "on": "48c7052f732b040f000000"
+        },
+        {
+          "offset": "0x00ee2bdb",
+          "off": "ffc941898d30ac0000",
+          "on": "909041898d30ac0000"
+        }
+      ]
+    },
+    {
+      "key": "row0_overload_cull_flag",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "detail_lod",
+      "spoiler": false,
+      "control_id": "row0_overload_cull_flag",
+      "mutex_group": null,
+      "category": "B",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Early proxy & shadow occlusion cull (Scalability Ladder Row 0 +0x00 = 1)",
+      "title": "Early proxy & shadow occlusion cull",
+      "gain": "not measured on R5 2.002",
+      "description": "Sets overload_detail_cull_flag=1 in Row 0 (matches Level 1 ProxySet Cull and Dirshadow occlusion behavior). Byte-safe with lod04/sun/cull on 0x021382e0.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x021382e0",
+          "off": "000000000000803f000000000000000000000000010000000000803f000000000000000000000000",
+          "on": "010000000000803f000000000000000000000000010000000000803f000000000000000000000000"
+        }
+      ]
+    },
+    {
+      "key": "lod04",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "aggressive_and_cost",
+      "spoiler": true,
+      "control_id": "global_lod_04",
+      "mutex_group": "row0_lod_scale",
+      "category": "D",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Global LOD scale 0.40 (Scalability Ladder Row 0 +0x04)",
+      "title": "Global LOD scale 0.40",
+      "gain": "not measured on R5 2.002 (1.512 ref: +16% FPS, +29% walking)",
+      "description": "Multiplies world, actors and lights LOD by 0.40x. Byte-safe with other Row 0 fields on 0x021382e0.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x021382e0",
+          "off": "000000000000803f000000000000000000000000010000000000803f000000000000000000000000",
+          "on": "00000000cdcccc3e000000000000000000000000010000000000803f000000000000000000000000"
+        }
+      ]
+    },
+    {
+      "key": "world_lod_070",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "detail_lod",
+      "spoiler": false,
+      "control_id": "world_lod",
+      "mutex_group": "world_lod",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "World LOD 0.70 (LodAdjust [rdi+0x688])",
+      "title": "Scenery detail distance",
+      "gain": "not measured on R5 2.002",
+      "description": "Lower values switch trees, buildings and props to simpler shapes closer to you. Character detail is controlled separately.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x01727aa9",
+          "off": "7206c702cdcc4c3d",
+          "on": "9090c7023333333f"
+        }
+      ]
+    },
+    {
+      "key": "world_lod_060",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "detail_lod",
+      "spoiler": false,
+      "control_id": "world_lod",
+      "mutex_group": "world_lod",
+      "category": "C",
+      "verification_status": "verified_on_pc_balanced1_bundle",
+      "name": "World LOD 0.60 (LodAdjust [rdi+0x688], Balanced 1)",
+      "title": "Scenery detail distance",
+      "gain": "included in Balanced 1",
+      "description": "Lower values switch trees, buildings and props to simpler shapes closer to you. Character detail is controlled separately.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x01727aa9",
+          "off": "7206c702cdcc4c3d",
+          "on": "9090c7029a99193f"
+        }
+      ]
+    },
+    {
+      "key": "world_lod_050",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "detail_lod",
+      "spoiler": false,
+      "control_id": "world_lod",
+      "mutex_group": "world_lod",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "World LOD 0.50 (LodAdjust [rdi+0x688])",
+      "title": "Scenery detail distance",
+      "gain": "not measured on R5 2.002",
+      "description": "Lower values switch trees, buildings and props to simpler shapes closer to you. Character detail is controlled separately.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x01727aa9",
+          "off": "7206c702cdcc4c3d",
+          "on": "9090c7020000003f"
+        }
+      ]
+    },
+    {
+      "key": "actors_lod_070",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "detail_lod",
+      "spoiler": false,
+      "control_id": "actors_lod",
+      "mutex_group": "actors_lod",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Actors LOD 0.70 (LodAdjustActors [rdi+0x690])",
+      "title": "Character detail distance",
+      "gain": "not measured on R5 2.002",
+      "description": "Lower values simplify people and animals sooner. Very short distances can make the change visible as you approach.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x01727ab5",
+          "off": "7206c706cdcc4c3d",
+          "on": "9090c7063333333f"
+        }
+      ]
+    },
+    {
+      "key": "actors05",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "detail_lod",
+      "spoiler": false,
+      "control_id": "actors_lod",
+      "mutex_group": "actors_lod",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Actors LOD 0.50 (LodAdjustActors [rdi+0x690], Erlou actors05)",
+      "title": "Character detail distance",
+      "gain": "not measured on R5 2.002 (1.512 ref: +2% FPS)",
+      "description": "Lower values simplify people and animals sooner. Very short distances can make the change visible as you approach.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x01727ab5",
+          "off": "7206c706cdcc4c3d",
+          "on": "9090c7060000003f"
+        }
+      ]
+    },
+    {
+      "key": "lights_lod_070",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "detail_lod",
+      "spoiler": false,
+      "control_id": "lights_lod",
+      "mutex_group": "lights_lod",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Lights LOD 0.70 (LodAdjustLights [rdi+0x694])",
+      "title": "Light detail distance",
+      "gain": "not measured on R5 2.002",
+      "description": "Lower values simplify distant lamps and other small lights. Most noticeable at night.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x01727ac5",
+          "off": "720ac78794060000cdcc4c3d",
+          "on": "9090c787940600003333333f"
+        }
+      ]
+    },
+    {
+      "key": "lights_lod_050",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "detail_lod",
+      "spoiler": false,
+      "control_id": "lights_lod",
+      "mutex_group": "lights_lod",
+      "category": "C",
+      "verification_status": "verified_on_pc_balanced1_bundle",
+      "name": "Lights LOD 0.50 (LodAdjustLights [rdi+0x694], Balanced 1)",
+      "title": "Light detail distance",
+      "gain": "included in Balanced 1",
+      "description": "Lower values simplify distant lamps and other small lights. Most noticeable at night.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x01727ac5",
+          "off": "720ac78794060000cdcc4c3d",
+          "on": "9090c787940600000000003f"
+        }
+      ]
+    },
+    {
+      "key": "lights_lod_040",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "detail_lod",
+      "spoiler": false,
+      "control_id": "lights_lod",
+      "mutex_group": "lights_lod",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Lights LOD 0.40 (LodAdjustLights [rdi+0x694])",
+      "title": "Light detail distance",
+      "gain": "not measured on R5 2.002",
+      "description": "Lower values simplify distant lamps and other small lights. Most noticeable at night.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x01727ac5",
+          "off": "720ac78794060000cdcc4c3d",
+          "on": "9090c78794060000cdcccc3e"
+        }
+      ]
+    },
+    {
+      "key": "sun3",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "shadows_lighting",
+      "spoiler": false,
+      "control_id": "sun_shadow_cascades",
+      "mutex_group": "sun_csm_cascades",
+      "category": "B",
+      "verification_status": "verified_on_pc_balanced1_bundle",
+      "name": "Sun shadows: 3 cascades (Ladder Row 0 +0x08 = -1, Balanced 1)",
+      "title": "Sun shadow detail",
+      "gain": "included in Balanced 1",
+      "description": "Fewer layers reduce the cost of sunlight shadows. Distant shadows may look softer or disappear.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x021382e0",
+          "off": "000000000000803f000000000000000000000000010000000000803f000000000000000000000000",
+          "on": "000000000000803fffffffff0000000000000000010000000000803f000000000000000000000000"
+        }
+      ]
+    },
+    {
+      "key": "sun2",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "aggressive_and_cost",
+      "spoiler": true,
+      "control_id": "aggressive_sun_cascades",
+      "mutex_group": "sun_csm_cascades",
+      "category": "D",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Sun shadows: 2 cascades (Ladder Row 0 +0x08 = -2)",
+      "title": "Extra sun shadow reduction",
+      "gain": "not measured on R5 2.002",
+      "description": "Overrides Sun shadow detail. With one layer, shadows may end close to the camera.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x021382e0",
+          "off": "000000000000803f000000000000000000000000010000000000803f000000000000000000000000",
+          "on": "000000000000803ffeffffff0000000000000000010000000000803f000000000000000000000000"
+        }
+      ]
+    },
+    {
+      "key": "sun1",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "aggressive_and_cost",
+      "spoiler": true,
+      "control_id": "aggressive_sun_cascades",
+      "mutex_group": "sun_csm_cascades",
+      "category": "D",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Sun shadows: 1 cascade (Ladder Row 0 +0x08 = -3)",
+      "title": "Extra sun shadow reduction",
+      "gain": "not measured on R5 2.002",
+      "description": "Overrides Sun shadow detail. With one layer, shadows may end close to the camera.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x021382e0",
+          "off": "000000000000803f000000000000000000000000010000000000803f000000000000000000000000",
+          "on": "000000000000803ffdffffff0000000000000000010000000000803f000000000000000000000000"
+        }
+      ]
+    },
+    {
+      "key": "csm_distance_scale_075",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "shadows_lighting",
+      "spoiler": false,
+      "control_id": "csm_distance_scale",
+      "mutex_group": "csm_distance_scale",
+      "category": "C",
+      "verification_status": "verified_on_pc_balanced1_bundle",
+      "name": "CSM distance scale 0.75 (.data CVAR 0x0223d788, Balanced 1)",
+      "title": "Sun shadow range",
+      "gain": "included in Balanced 1",
+      "description": "Changes how far detailed sunlight shadows extend. Look across open ground to compare the transition.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x0223d788",
+          "off": "0000803f",
+          "on": "0000403f"
+        }
+      ]
+    },
+    {
+      "key": "csm_distance_scale_050",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "shadows_lighting",
+      "spoiler": false,
+      "control_id": "csm_distance_scale",
+      "mutex_group": "csm_distance_scale",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "CSM distance scale 0.50 (.data CVAR 0x0223d788)",
+      "title": "Sun shadow range",
+      "gain": "not measured on R5 2.002",
+      "description": "Changes how far detailed sunlight shadows extend. Look across open ground to compare the transition.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x0223d788",
+          "off": "0000803f",
+          "on": "0000003f"
+        }
+      ]
+    },
+    {
+      "key": "cull005",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "shadows_lighting",
+      "spoiler": false,
+      "control_id": "small_shadow_caster_cull",
+      "mutex_group": "small_shadow_caster_cull",
+      "category": "B",
+      "verification_status": "verified_on_pc_balanced1_bundle",
+      "name": "Small shadow caster cull 0.05 (Ladder Row 0 +0x0c, Balanced 1)",
+      "title": "Omit small shadows",
+      "gain": "included in Balanced 1 (1.512 ref: +4% FPS)",
+      "description": "Skip shadows cast by small objects such as twigs and stones. Stronger filtering removes more shadows.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x021382e0",
+          "off": "000000000000803f000000000000000000000000010000000000803f000000000000000000000000",
+          "on": "000000000000803f00000000cdcc4c3d00000000010000000000803f000000000000000000000000"
+        }
+      ]
+    },
+    {
+      "key": "cull010",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "shadows_lighting",
+      "spoiler": false,
+      "control_id": "small_shadow_caster_cull",
+      "mutex_group": "small_shadow_caster_cull",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Small shadow caster cull 0.10 (Ladder Row 0 +0x0c)",
+      "title": "Omit small shadows",
+      "gain": "not measured on R5 2.002",
+      "description": "Skip shadows cast by small objects such as twigs and stones. Stronger filtering removes more shadows.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x021382e0",
+          "off": "000000000000803f000000000000000000000000010000000000803f000000000000000000000000",
+          "on": "000000000000803f00000000cdcccc3d00000000010000000000803f000000000000000000000000"
+        }
+      ]
+    },
+    {
+      "key": "cull020",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "aggressive_and_cost",
+      "spoiler": true,
+      "control_id": "aggressive_shadow_cull",
+      "mutex_group": "small_shadow_caster_cull",
+      "category": "D",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Small shadow caster cull 0.20 (Ladder Row 0 +0x0c)",
+      "title": "Aggressive small shadow cull 0.20",
+      "gain": "not measured on R5 2.002",
+      "description": "Aggressively drops medium-small shadow casters (matches Level 15 value).",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x021382e0",
+          "off": "000000000000803f000000000000000000000000010000000000803f000000000000000000000000",
+          "on": "000000000000803f00000000cdcc4c3e00000000010000000000803f000000000000000000000000"
+        }
+      ]
+    },
+    {
+      "key": "local4",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "shadows_lighting",
+      "spoiler": false,
+      "control_id": "local_light_shadows",
+      "mutex_group": "local_light_shadows",
+      "category": "B",
+      "verification_status": "verified_on_pc_balanced1_bundle",
+      "name": "Local light shadows: max 4 (Balanced 1)",
+      "title": "Lights that cast shadows",
+      "gain": "included in Balanced 1",
+      "description": "Limits how many lamps, torches and fires can cast shadows at once. The lights stay visible.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x014b813c",
+          "off": "41bf0800000083f808",
+          "on": "41bf0400000083f804"
+        }
+      ]
+    },
+    {
+      "key": "local2",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "shadows_lighting",
+      "spoiler": false,
+      "control_id": "local_light_shadows",
+      "mutex_group": "local_light_shadows",
+      "category": "B",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Local light shadows: max 2 (Erlou local2)",
+      "title": "Lights that cast shadows",
+      "gain": "not measured on R5 2.002",
+      "description": "Limits how many lamps, torches and fires can cast shadows at once. The lights stay visible.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x014b813c",
+          "off": "41bf0800000083f808",
+          "on": "41bf0200000083f802"
+        }
+      ]
+    },
+    {
+      "key": "local1",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "shadows_lighting",
+      "spoiler": false,
+      "control_id": "local_light_shadows",
+      "mutex_group": "local_light_shadows",
+      "category": "B",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Local light shadows: max 1",
+      "title": "Lights that cast shadows",
+      "gain": "not measured on R5 2.002",
+      "description": "Limits how many lamps, torches and fires can cast shadows at once. The lights stay visible.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x014b813c",
+          "off": "41bf0800000083f808",
+          "on": "41bf0100000083f801"
+        }
+      ]
+    },
+    {
+      "key": "local0",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "aggressive_and_cost",
+      "spoiler": true,
+      "control_id": "disable_local_light_shadows",
+      "mutex_group": "local_light_shadows",
+      "category": "D",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Local light shadows: off (max 0)",
+      "title": "Disable all local lamp shadows",
+      "gain": "not measured on R5 2.002 (1.512 ref: +4% FPS)",
+      "description": "Disables shadow maps for all local lamps, fires and torches.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x014b813c",
+          "off": "41bf0800000083f808",
+          "on": "41bf0000000083f800"
+        }
+      ]
+    },
+    {
+      "key": "nograssshadow",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "shadows_lighting",
+      "spoiler": false,
+      "control_id": "disable_grass_shadows",
+      "mutex_group": null,
+      "category": "B",
+      "verification_status": "verified_on_pc_balanced1_bundle",
+      "name": "No grass shadows (Balanced 1)",
+      "title": "Disable grass shadows",
+      "gain": "included in Balanced 1 (1.512 ref: +2% FPS)",
+      "description": "Skips submitting procedural grass into shadow views (5-byte NOP over call 0x00dfb200).",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x014cd0f4",
+          "off": "e807e1a2ff",
+          "on": "0f1f440000"
+        }
+      ]
+    },
+    {
+      "key": "noparticleshadow",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "shadows_lighting",
+      "spoiler": false,
+      "control_id": "disable_particle_shadows",
+      "mutex_group": null,
+      "category": "B",
+      "verification_status": "verified_on_pc_balanced1_bundle",
+      "name": "No particle shadows (2 sites, Balanced 1)",
+      "title": "Disable particle shadows",
+      "gain": "included in Balanced 1",
+      "description": "Skips Particle Finalize and particle draws in shadow maps. First rollback candidate for Balanced 1 cost evaluation.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x014ccef2",
+          "off": "740f488d3d959d7a054c",
+          "on": "eb0f488d3d959d7a054c"
+        },
+        {
+          "offset": "0x014cec51",
+          "off": "7464488b83e00000008078650075",
+          "on": "eb64488b83e00000008078650075"
+        }
+      ]
+    },
+    {
+      "key": "mist12",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "mist_translucent",
+      "spoiler": false,
+      "control_id": "mist_resolution",
+      "mutex_group": "mist_resolution",
+      "category": "B",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Mist at 1/2 resolution (2.002 field offset r14+0x48a0 = 1)",
+      "title": "Mist and smoke detail",
+      "gain": "not measured on R5 2.002",
+      "description": "Lower resolutions soften the edges of fog, smoke and other transparent effects, especially close to the camera.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x0134ae62",
+          "off": "8b1510bc92058d7201893507bc920585d20f8ec0000000",
+          "on": "41c786a048000001000000e9c70000000f1f8000000000"
+        }
+      ]
+    },
+    {
+      "key": "mist14",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "mist_translucent",
+      "spoiler": false,
+      "control_id": "mist_resolution",
+      "mutex_group": "mist_resolution",
+      "category": "B",
+      "verification_status": "verified_on_pc_balanced1_bundle",
+      "name": "Mist at 1/4 resolution (2.002 field offset r14+0x48a0 = 2, Balanced 1)",
+      "title": "Mist and smoke detail",
+      "gain": "included in Balanced 1",
+      "description": "Lower resolutions soften the edges of fog, smoke and other transparent effects, especially close to the camera.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x0134ae62",
+          "off": "8b1510bc92058d7201893507bc920585d20f8ec0000000",
+          "on": "41c786a048000002000000e9c70000000f1f8000000000"
+        }
+      ]
+    },
+    {
+      "key": "dir_shadow_master_off",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "aggressive_and_cost",
+      "spoiler": true,
+      "control_id": "dir_shadow_master_off",
+      "mutex_group": null,
+      "category": "E (safe diag)",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Disable all sun shadows (dir_shadow_enable = 0, diagnostic ceiling)",
+      "title": "Disable all sun shadows",
+      "gain": "diagnostic ceiling only",
+      "description": "Master .data CVAR switch for all directional sun shadows. Use only for CSM cost measurement.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x0223d790",
+          "off": "01000000",
+          "on": "00000000"
+        }
+      ]
+    },
+    {
+      "key": "noparticles_erlou_8hashes",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "aggressive_and_cost",
+      "spoiler": true,
+      "control_id": "noparticles_diag_mode",
+      "mutex_group": "noparticles_diag_mode",
+      "category": "E (safe diag)",
+      "verification_status": "verified_on_pc_r5_2002",
+      "name": "Diagnostic: skip 8 Erlou particle CS hashes (4 active Finalize in 2.002)",
+      "title": "Reduce particle effects",
+      "gain": "+4.0-4.5% FPS in Village (R5 2.002)",
+      "description": "Skips part of the work that animates particles. Sparks, smoke and similar effects may disappear or stop moving.",
+      "default": false,
+      "env": {
+        "KYTY_DIAG_SKIP_CS_HASHES": "142383a7de1e5111,525a55d3242304c9,d96ad85984ac34b8,68beec32ff5a4bab,01025cd5c3102c4c,b629e5773956d33c,1dd50834d0980aa4,b74bf13aec182bfb"
+      }
+    },
+    {
+      "key": "cutscene_csm_cache_keep",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "also_used_by_subtab": "cutscenes",
+      "section": "shadows_lighting",
+      "spoiler": false,
+      "control_id": "cutscene_csm_cache_keep",
+      "shared_with_control_id": "cutscene_shadows_lighting",
+      "mutex_group": null,
+      "category": "B",
+      "verification_status": "verified_on_pc_balanced1_bundle",
+      "name": "Keep far CSM cache in cutscenes (canonical 660f1f440000, Balanced 1)",
+      "title": "Keep far CSM cache in cutscenes",
+      "gain": "included in Balanced 1",
+      "description": "6-byte canonical NOP on 0x014c2636 keeping far directional shadow caching active during cutscenes. Shared across Graphics and Cutscenes tabs with zero duplication.",
+      "default": true,
+      "memory": [
+        {
+          "off": "0f854f090000",
+          "on": "909090909090",
+          "offset": "0x014c2636"
+        }
+      ]
+    },
+    {
+      "key": "cutscene_shadows_lighting_extra",
+      "surface": "experimental",
+      "subtab": "cutscenes",
+      "section": "cutscene_3_groups",
+      "spoiler": false,
+      "control_id": "cutscene_shadows_lighting",
+      "paired_with_key": "cutscene_csm_cache_keep",
+      "mutex_group": null,
+      "category": "B (exp)",
+      "verification_status": "verified_on_pc_r5_2002",
+      "name": "Cutscene gameplay shadows & lighting extras (shadow_map_lod + lighting_probes_cap128)",
+      "title": "Shadow-map LOD & lighting probe cap 128",
+      "gain": "~0 ms extra CSM delta over Mode 2 in Gate/NewGame A/B",
+      "description": "Paired in UI with cutscene_csm_cache_keep under one checkbox (Gameplay shadows & lighting in cutscenes) so 0x014c2636 can never be emitted twice.",
+      "default": true,
+      "memory": [
+        {
+          "off": "7423",
+          "on": "eb23",
+          "offset": "0x00d40174"
+        },
+        {
+          "off": "7520",
+          "on": "9090",
+          "offset": "0x014f160c"
+        }
+      ]
+    },
+    {
+      "key": "dof_skip_cinematic_only_keep_depthblur",
+      "surface": "experimental",
+      "subtab": "cutscenes",
+      "section": "cutscene_3_groups",
+      "spoiler": false,
+      "control_id": "cutscene_dof",
+      "mutex_group": "cutscene_dof",
+      "category": "B (exp)",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Cutscene DoF: skip cinematic DoF only (keep Depth Blur)",
+      "title": "Background blur",
+      "gain": "not measured on R5 + all4",
+      "description": "Changes how much the background blurs behind the subject during cutscenes. Turn both effects off to keep distant details sharper.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00d2aae6",
+          "off": "0f86b3000000",
+          "on": "909090909090"
+        },
+        {
+          "offset": "0x00d2ab99",
+          "off": "0f8340320000",
+          "on": "e94132000090"
+        }
+      ]
+    },
+    {
+      "key": "dof_skip_all_keep_gameplay_off",
+      "surface": "experimental",
+      "subtab": "cutscenes",
+      "section": "cutscene_3_groups",
+      "spoiler": false,
+      "control_id": "cutscene_dof",
+      "mutex_group": "cutscene_dof",
+      "category": "B (exp)",
+      "verification_status": "verified_on_pc_r5_2002",
+      "name": "Cutscene DoF: disable DoF & Depth Blur completely",
+      "title": "Background blur",
+      "gain": "-0.25..-0.32 ms GPU (DoF & Depth Blur -> 0.00 ms)",
+      "description": "Changes how much the background blurs behind the subject during cutscenes. Turn both effects off to keep distant details sharper.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00d2a9dc",
+          "off": "8b05c6851b04",
+          "on": "e9fe33000090"
+        }
+      ]
+    },
+    {
+      "key": "cutscene_npc_cloth",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_simulation_sec",
+      "spoiler": false,
+      "control_id": "cloth_simulation",
+      "mutex_group": null,
+      "category": "B (exp)",
+      "verification_status": "verified_on_pc_r5_2002",
+      "name": "Gameplay NPC cloth distance cull in cutscenes (CLOTH_MAX_DISTANCE)",
+      "title": "Clothing and hair motion",
+      "gain": "distant NPC cloth cull only (minimal in hero close-ups)",
+      "description": "Limit motion for distant background characters or stop simulation during movies. Turning it off everywhere can freeze clothing and hair.",
+      "default": true,
+      "memory": [
+        {
+          "off": "0f8545010000",
+          "on": "909090909090",
+          "offset": "0x00bf3755"
+        }
+      ]
+    },
+    {
+      "key": "cutscene_block_rt_mode_bit",
+      "surface": "experimental",
+      "subtab": "cutscenes",
+      "section": "cutscene_3_groups",
+      "spoiler": false,
+      "control_id": "cutscene_display_mode",
+      "mutex_group": "cutscene_display_mode",
+      "category": "B (exp)",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Cutscene display mode: block hidden RT mode bit (Mode 3 -> Mode 0)",
+      "title": "Cutscene graphics mode",
+      "gain": "not measured on R5 + all4",
+      "description": "Keep Performance to avoid switching to a heavier preset during movies. Replace ray tracing only to leave regular Quality scenes unchanged.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00ee0e76",
+          "off": "4183cc08",
+          "on": "90909090"
+        }
+      ]
+    },
+    {
+      "key": "cutscene_keep_performance_mode2",
+      "surface": "experimental",
+      "subtab": "cutscenes",
+      "section": "cutscene_3_groups",
+      "spoiler": false,
+      "control_id": "cutscene_display_mode",
+      "mutex_group": "cutscene_display_mode",
+      "category": "B (exp)",
+      "verification_status": "verified_on_pc_r5_2002",
+      "name": "Cutscene display mode: keep Performance Mode 2 (60 Hz preset, no RT)",
+      "title": "Cutscene graphics mode",
+      "gain": "Measured A/B (with cutscene pack): +2.2..5.9% FPS in GateCutscene, +5.9% in NewGameCutscene",
+      "description": "Keep Performance to avoid switching to a heavier preset during movies. Replace ray tracing only to leave regular Quality scenes unchanged.",
+      "default": true,
+      "memory": [
+        {
+          "off": "0f84ad000000",
+          "on": "e9ae00000090",
+          "offset": "0x00ee0dc9"
+        },
+        {
+          "off": "0f84b3000000",
+          "on": "e9b400000090",
+          "offset": "0x00ee0e09"
+        }
+      ]
+    },
+    {
+      "key": "cloth_solver_iter_cap_4",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_budget",
+      "spoiler": false,
+      "control_id": "cloth_solver_iterations",
+      "mutex_group": "cloth_solver_iterations",
+      "category": "B (global)",
+      "verification_status": "verified_on_pc_r5_2002",
+      "name": "Cloth solver iterations cap: max 4 (global: heroes + NPCs)",
+      "title": "Simulation accuracy",
+      "gain": "CS Cloth -0.48 ms (-2.7%) in NewGameCutscene, ~0 ms in GateCutscene",
+      "description": "More steps help fabric hold its shape. A limit applies to all characters during gameplay and cutscenes and replaces individual settings.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf3927",
+          "off": "b91400000083fa140f4dd185f60f4fd6",
+          "on": "b90400000083fa040f4dd185f6909090"
+        },
+        {
+          "offset": "0x00bf47e8",
+          "off": "ba1400000083f914",
+          "on": "ba0400000083f904"
+        },
+        {
+          "offset": "0x00bf4802",
+          "off": "0f4fce",
+          "on": "909090"
+        }
+      ]
+    },
+    {
+      "key": "cloth_solver_iter_cap_2",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_budget",
+      "spoiler": false,
+      "control_id": "cloth_solver_iterations",
+      "mutex_group": "cloth_solver_iterations",
+      "category": "C (global)",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Cloth solver iterations cap: max 2 (aggressive, global: heroes + NPCs)",
+      "title": "Simulation accuracy",
+      "gain": "not measured on R5 + all4",
+      "description": "More steps help fabric hold its shape. A limit applies to all characters during gameplay and cutscenes and replaces individual settings.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf3927",
+          "off": "b91400000083fa140f4dd185f60f4fd6",
+          "on": "b90200000083fa020f4dd185f6909090"
+        },
+        {
+          "offset": "0x00bf47e8",
+          "off": "ba1400000083f914",
+          "on": "ba0200000083f902"
+        },
+        {
+          "offset": "0x00bf4802",
+          "off": "0f4fce",
+          "on": "909090"
+        }
+      ]
+    },
+    {
+      "key": "skip_2_cutscene_surface_emitters",
+      "surface": "experimental",
+      "subtab": "cutscenes",
+      "section": "cutscene_additional",
+      "spoiler": true,
+      "control_id": "skip_2_cutscene_surface_emitters",
+      "mutex_group": null,
+      "category": "B",
+      "verification_status": "verified_on_pc_r5_2002",
+      "name": "Skip heavy surface emitters — all 9 permutations (KYTY_DIAG_SKIP_CS_HASHES)",
+      "title": "Skip heavy surface emitters (9 hashes)",
+      "gain": "-15.46 ms NewGameCutscene, -35.21 ms ManualB gameplay",
+      "description": "Skips all 9 Wave64-Pair surface Particle Emit permutations (b578/75cf in intro, a218/1d1b 35.2 ms in ManualB, plus 5 207k-254k SPIR-V siblings). Fire/smoke stay; union-merged.",
+      "default": false,
+      "env": {
+        "KYTY_DIAG_SKIP_CS_HASHES": "b5783df99a323e43,75cf672acfbe7444,a2188b457ca2bb00,1d1b6de62e16a046,3402c3cea968b158,c1989e057150728f,66d0192953156863,c249c7687ba0ffba,32550923a1864a8d"
+      }
+    },
+    {
+      "key": "terrain_closeup_keep_gameplay",
+      "surface": "experimental",
+      "subtab": "cutscenes",
+      "section": "cutscene_additional",
+      "spoiler": true,
+      "control_id": "terrain_closeup_keep_gameplay",
+      "mutex_group": null,
+      "category": "C (exp)",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Keep gameplay TerrainCloseupMode in cutscenes",
+      "title": "Keep gameplay terrain mode",
+      "gain": "not measured on R5 + all4 (low expected impact)",
+      "description": "Routes TerrainCloseupMode (param 0x120) to its gameplay branch during active cutscenes.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x0169c16c",
+          "off": "7430",
+          "on": "eb30"
+        }
+      ]
+    },
+    {
+      "key": "fur_shell_max_cap_16",
+      "surface": "experimental",
+      "subtab": "cutscenes",
+      "section": "cutscene_additional",
+      "spoiler": true,
+      "control_id": "fur_shell_max_cap_16",
+      "mutex_group": null,
+      "category": "C (global)",
+      "verification_status": "verified_in_elf_2002_not_measured_r5_all4",
+      "name": "Cap FurShellCountMax at 16 layers (global: gameplay + cutscenes)",
+      "title": "Cap FurShellCountMax at 16 (global!)",
+      "gain": "not measured on R5 + all4",
+      "description": "Lowers global fur shell clamp from 128.0 to 16.0 layers. Affects both gameplay and cutscenes.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x01b9c124",
+          "off": "00000043",
+          "on": "00008041"
+        }
+      ]
+    },
+    {
+      "key": "pso_no_skip_draw",
+      "surface": "mods",
+      "name": "Wait for missing PSO instead of skipping draw",
+      "title": "Wait for missing effects",
+      "gain": "Fewer missing objects",
+      "description": "Waits for an effect to be ready before drawing the scene. The first appearance of a new effect may briefly pause the game.",
+      "default": true,
+      "category": "A",
+      "verification_status": "verified_r5_launcher_patch",
+      "env": {
+        "KYTY_FIX_NO_SKIP_DRAW_PSO": "1"
+      }
+    },
+    {
+      "key": "scaling_direct1440v2",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "resolution_upscaling",
+      "spoiler": false,
+      "control_id": "scaling_direct1440v2",
+      "category": "C",
+      "verification_status": "verified_in_elf_2002_6_sites",
+      "name": "Direct 1440p guest output (V2)",
+      "title": "Use 1440p output",
+      "gain": "-55.6% output pixels vs 4K",
+      "description": "Avoids processing a 4K image on displays set to 1440p or below. This choice pauses at higher output resolutions.",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00ede5e7",
+          "off": "000f000070080000",
+          "on": "000a0000a0050000"
+        },
+        {
+          "offset": "0x00ede9c6",
+          "off": "70080000",
+          "on": "a0050000"
+        },
+        {
+          "offset": "0x00ede9d0",
+          "off": "000f0000",
+          "on": "000a0000"
+        },
+        {
+          "offset": "0x00ee020c",
+          "off": "000f0000",
+          "on": "000a0000"
+        },
+        {
+          "offset": "0x00ee0221",
+          "off": "70080000",
+          "on": "a0050000"
+        },
+        {
+          "offset": "0x00ee0273",
+          "off": "000f000070080000",
+          "on": "000a0000a0050000"
+        }
+      ]
+    },
+    {
+      "key": "vram_anomaly_log",
+      "surface": "experimental",
+      "subtab": "diagnostics",
+      "section": "diagnostics_logging",
+      "spoiler": false,
+      "control_id": "vram_anomaly_log",
+      "category": "A",
+      "verification_status": "unified_test_build_default_on",
+      "name": "VRAM anomaly & crash logger (KYTY_DIAG_VRAM_ANOMALY)",
+      "title": "VRAM anomaly & crash logger",
+      "gain": "near-zero overhead",
+      "description": "Logs descriptor provenance (shader hash, origin, T# words, VRAM budget) to _Logs/vram-anomaly-*.jsonl on >=256 MiB or >=4x image expansions, and writes top-15 images/buffers crash dump to _Logs/vram-crash-dump-*.log on device lost/OOM/fatal exit.",
+      "default": true,
+      "env": {
+        "KYTY_DIAG_VRAM_ANOMALY": "1"
+      }
+    },
+    {
+      "key": "cutscene_performance_only_target3",
+      "name": "cutscene_performance_only_target3",
+      "title": "Cutscene graphics mode",
+      "description": "Keep Performance to avoid switching to a heavier preset during movies. Replace ray tracing only to leave regular Quality scenes unchanged.",
+      "surface": "experimental",
+      "subtab": "cutscenes",
+      "control_id": "cutscene_display_mode",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00705ab2",
+          "off": "cccccccccccccccccccccccc",
+          "on": "4863c1458b2487890c24eb04"
+        },
+        {
+          "offset": "0x00705ac2",
+          "off": "cccccccccccccccccccc",
+          "on": "0f9f442403e9edb27d00"
+        },
+        {
+          "offset": "0x00705b22",
+          "off": "cccccccccccccccccccccccccc",
+          "on": "83f903756b833c24027565eb13"
+        },
+        {
+          "offset": "0x00705b42",
+          "off": "cccccccccccccccccccccccc",
+          "on": "48833d96865606007446eb04"
+        },
+        {
+          "offset": "0x00705b52",
+          "off": "cccccccccccccccccccccccc",
+          "on": "488904248b8320eb3200eb04"
+        },
+        {
+          "offset": "0x00705b62",
+          "off": "cccccccccccccccccccccccccc",
+          "on": "83f807771b85c07417ffc8eb03"
+        },
+        {
+          "offset": "0x00705b72",
+          "off": "cccccccccccccccccccccccccccc",
+          "on": "83bc8304eb32000275e6ffc9eb02"
+        },
+        {
+          "offset": "0x00705b82",
+          "off": "cccccccccccc",
+          "on": "488b0424eb0a"
+        },
+        {
+          "offset": "0x00705b92",
+          "off": "cccccccccccccccccccccc",
+          "on": "898bfcea3200e9d6b37d00"
+        },
+        {
+          "offset": "0x00ee0db2",
+          "off": "4863c1458b2487",
+          "on": "e9fb4c82ff9090"
+        },
+        {
+          "offset": "0x00ee0f6d",
+          "off": "898bfcea3200",
+          "on": "e9b04b82ff90"
+        }
+      ]
+    },
+    {
+      "key": "cut_economy",
+      "name": "Cutscene GPU economy",
+      "title": "Spread lighting updates",
+      "description": "In Performance mode, lighting and reflections update over several frames. Fast cuts may cause flicker or a brief delay.",
+      "surface": "experimental",
+      "subtab": "cutscenes",
+      "control_id": "cut_economy",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00ee6239",
+          "off": "7570",
+          "on": "9090"
+        },
+        {
+          "offset": "0x00ee628d",
+          "off": "740a",
+          "on": "7417"
+        },
+        {
+          "offset": "0x00ee628f",
+          "off": "837844ff",
+          "on": "83784400"
+        },
+        {
+          "offset": "0x014f1657",
+          "off": "83f978",
+          "on": "83f908"
+        },
+        {
+          "offset": "0x00c03d49",
+          "off": "83f978",
+          "on": "83f908"
+        },
+        {
+          "offset": "0x00a48582",
+          "off": "83fe78",
+          "on": "83fe08"
+        },
+        {
+          "offset": "0x014c2b4f",
+          "off": "83f978",
+          "on": "83f908"
+        }
+      ]
+    },
+    {
+      "key": "cloth_global_zero",
+      "name": "Zero cloth weight everywhere",
+      "title": "Clothing and hair motion",
+      "description": "Limit motion for distant background characters or stop simulation during movies. Turning it off everywhere can freeze clothing and hair.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "control_id": "cloth_simulation",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf3755",
+          "off": "0f8545010000",
+          "on": "e92001000090"
+        }
+      ],
+      "section": "cloth_simulation_sec"
+    },
+    {
+      "key": "cloth_cut_zero",
+      "name": "Zero cloth weight during cinematics",
+      "title": "Clothing and hair motion",
+      "description": "Limit motion for distant background characters or stop simulation during movies. Turning it off everywhere can freeze clothing and hair.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "control_id": "cloth_simulation",
+      "default": false,
+      "env": {
+        "KYTY_CLOTH_CUT_ZERO": "1"
+      },
+      "section": "cloth_simulation_sec"
+    },
+    {
+      "key": "cloth_cut_lite",
+      "name": "Lite cloth solvers in cutscenes (skip BVH colliders)",
+      "title": "Simpler contact in cutscenes",
+      "description": "Uses simpler shapes to guide clothing around characters. Fabric may clip through detailed outfits during movies.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "control_id": "cloth_cut_lite",
+      "default": false,
+      "env": {
+        "KYTY_CLOTH_CUT_LITE": "1"
+      },
+      "section": "cloth_simulation_sec"
+    },
+    {
+      "key": "cloth_solver_iter_cap_8",
+      "name": "Cloth solver cap 8",
+      "title": "Simulation accuracy",
+      "description": "More steps help fabric hold its shape. A limit applies to all characters during gameplay and cutscenes and replaces individual settings.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "control_id": "cloth_solver_iterations",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf3927",
+          "off": "b91400000083fa140f4dd185f60f4fd6",
+          "on": "b90800000083fa080f4dd185f6909090"
+        },
+        {
+          "offset": "0x00bf47e8",
+          "off": "ba1400000083f914",
+          "on": "ba0800000083f908"
+        },
+        {
+          "offset": "0x00bf4802",
+          "off": "0f4fce",
+          "on": "909090"
+        }
+      ],
+      "section": "cloth_budget",
+      "mutex_group": "cloth_solver_iterations"
+    },
+    {
+      "key": "cloth_solver_iter_cap_1",
+      "name": "Cloth solver cap 1",
+      "title": "Simulation accuracy",
+      "description": "More steps help fabric hold its shape. A limit applies to all characters during gameplay and cutscenes and replaces individual settings.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "control_id": "cloth_solver_iterations",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf3927",
+          "off": "b91400000083fa140f4dd185f60f4fd6",
+          "on": "b90100000083fa010f4dd185f6909090"
+        },
+        {
+          "offset": "0x00bf47e8",
+          "off": "ba1400000083f914",
+          "on": "ba0100000083f901"
+        },
+        {
+          "offset": "0x00bf4802",
+          "off": "0f4fce",
+          "on": "909090"
+        }
+      ],
+      "section": "cloth_budget",
+      "mutex_group": "cloth_solver_iterations"
+    },
+    {
+      "key": "cloth_distance_75",
+      "name": "Simulation distance 75%",
+      "title": "Clothing motion distance",
+      "description": "Shorter distances stop detailed fabric motion sooner as characters move away.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "control_id": "cloth_distance",
+      "default": false,
+      "env": {
+        "KYTY_CLOTH_DISTANCE": "75"
+      },
+      "section": "cloth_budget"
+    },
+    {
+      "key": "cloth_distance_50",
+      "name": "Simulation distance 50%",
+      "title": "Clothing motion distance",
+      "description": "Shorter distances stop detailed fabric motion sooner as characters move away.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "control_id": "cloth_distance",
+      "default": false,
+      "env": {
+        "KYTY_CLOTH_DISTANCE": "50"
+      },
+      "section": "cloth_budget"
+    },
+    {
+      "key": "cloth_distance_25",
+      "name": "Simulation distance 25%",
+      "title": "Clothing motion distance",
+      "description": "Shorter distances stop detailed fabric motion sooner as characters move away.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "control_id": "cloth_distance",
+      "default": false,
+      "env": {
+        "KYTY_CLOTH_DISTANCE": "25"
+      },
+      "section": "cloth_budget"
+    },
+    {
+      "key": "cloth_reinit",
+      "name": "Reduce initial cloth steps",
+      "title": "Faster clothing reset",
+      "description": "Gives clothing less time to settle after a scene change. A garment may jump briefly after a cut.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "control_id": "cloth_reinit",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf3445",
+          "off": "41b832000000",
+          "on": "41b802000000"
+        },
+        {
+          "offset": "0x00bf346c",
+          "off": "41b80a000000",
+          "on": "41b802000000"
+        }
+      ],
+      "section": "cloth_budget"
+    },
+    {
+      "key": "cloth_contacts",
+      "name": "Skip extra collision objects",
+      "title": "Ignore extra obstacles",
+      "description": "Clothing still reacts to the character wearing it but may pass through nearby objects.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "control_id": "cloth_contacts",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf3cca",
+          "off": "0f857c000000",
+          "on": "e97d00000090"
+        }
+      ],
+      "section": "cloth_simulation_sec"
+    },
+    {
+      "key": "cloth_wind_off",
+      "name": "Disable wind response for cloth",
+      "title": "Ignore wind",
+      "description": "Stops wind from moving clothing. Wind still affects the environment and particles.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "control_id": "cloth_wind_off",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf2d7b",
+          "off": "c53859c2",
+          "on": "c53857c0"
+        },
+        {
+          "offset": "0x00bf5f49",
+          "off": "c5f25902",
+          "on": "c5f857c0"
+        }
+      ],
+      "section": "fabric_forces"
+    },
+    {
+      "key": "particle_density_75",
+      "name": "New particle density 75%",
+      "title": "New particle density",
+      "description": "Changes how many particles appear at once. Low values may remove individual sparks. Zero stops new particles from affected sources.",
+      "surface": "experimental",
+      "subtab": "particles",
+      "control_id": "particle_density",
+      "default": false,
+      "env": {
+        "KYTY_PARTICLE_DENSITY": "75"
+      }
+    },
+    {
+      "key": "particle_density_50",
+      "name": "New particle density 50%",
+      "title": "New particle density",
+      "description": "Changes how many particles appear at once. Low values may remove individual sparks. Zero stops new particles from affected sources.",
+      "surface": "experimental",
+      "subtab": "particles",
+      "control_id": "particle_density",
+      "default": false,
+      "env": {
+        "KYTY_PARTICLE_DENSITY": "50"
+      }
+    },
+    {
+      "key": "particle_density_25",
+      "name": "New particle density 25%",
+      "title": "New particle density",
+      "description": "Changes how many particles appear at once. Low values may remove individual sparks. Zero stops new particles from affected sources.",
+      "surface": "experimental",
+      "subtab": "particles",
+      "control_id": "particle_density",
+      "default": false,
+      "env": {
+        "KYTY_PARTICLE_DENSITY": "25"
+      }
+    },
+    {
+      "key": "particle_density_10",
+      "name": "New particle density 10%",
+      "title": "New particle density",
+      "description": "Changes how many particles appear at once. Low values may remove individual sparks. Zero stops new particles from affected sources.",
+      "surface": "experimental",
+      "subtab": "particles",
+      "control_id": "particle_density",
+      "default": false,
+      "env": {
+        "KYTY_PARTICLE_DENSITY": "10"
+      }
+    },
+    {
+      "key": "particle_density_0",
+      "name": "New particle density 0% (diagnostic)",
+      "title": "New particle density",
+      "description": "Changes how many particles appear at once. Low values may remove individual sparks. Zero stops new particles from affected sources.",
+      "surface": "experimental",
+      "subtab": "particles",
+      "control_id": "particle_density",
+      "default": false,
+      "env": {
+        "KYTY_PARTICLE_DENSITY": "0"
+      }
+    },
+    {
+      "key": "particle_density_cut",
+      "name": "New particle density in cutscenes only",
+      "title": "Change density in cutscenes only",
+      "description": "Leave this off to apply the selected density during gameplay as well.",
+      "surface": "experimental",
+      "subtab": "particles",
+      "control_id": "particle_density_cut",
+      "default": false,
+      "env": {
+        "KYTY_PARTICLE_DENSITY_CUT": "1"
+      }
+    },
+    {
+      "key": "particle_limit_2",
+      "name": "Particle limit Divide by 2",
+      "title": "Particle limit",
+      "description": "Limits how many particles each effect can keep at once. Existing particles may remain until they fade.",
+      "surface": "experimental",
+      "subtab": "particles",
+      "control_id": "particle_limit",
+      "default": false,
+      "env": {
+        "KYTY_PARTICLE_LIMIT_DIV": "2"
+      }
+    },
+    {
+      "key": "particle_limit_4",
+      "name": "Particle limit Divide by 4",
+      "title": "Particle limit",
+      "description": "Limits how many particles each effect can keep at once. Existing particles may remain until they fade.",
+      "surface": "experimental",
+      "subtab": "particles",
+      "control_id": "particle_limit",
+      "default": false,
+      "env": {
+        "KYTY_PARTICLE_LIMIT_DIV": "4"
+      }
+    },
+    {
+      "key": "particle_limit_8",
+      "name": "Particle limit Divide by 8",
+      "title": "Particle limit",
+      "description": "Limits how many particles each effect can keep at once. Existing particles may remain until they fade.",
+      "surface": "experimental",
+      "subtab": "particles",
+      "control_id": "particle_limit",
+      "default": false,
+      "env": {
+        "KYTY_PARTICLE_LIMIT_DIV": "8"
+      }
+    },
+    {
+      "key": "particle_limit_cut",
+      "name": "Particle limit in cutscenes only",
+      "title": "Limit particles in cutscenes only",
+      "description": "Leave this off to apply the limit during gameplay as well.",
+      "surface": "experimental",
+      "subtab": "particles",
+      "control_id": "particle_limit_cut",
+      "default": false,
+      "env": {
+        "KYTY_PARTICLE_LIMIT_CUT": "1"
+      }
+    },
+    {
+      "key": "shadow_watch",
+      "name": "Shadow Watch (F9)",
+      "title": "Shadow capture",
+      "description": "Press F9 during play to record details for investigating missing or flickering shadows.",
+      "surface": "experimental",
+      "subtab": "diagnostics",
+      "control_id": "shadow_watch",
+      "default": false,
+      "env": {
+        "KYTY_SHADOW_WATCH": "1"
+      }
+    },
+    {
+      "key": "disable_pf28",
+      "name": "Restore original Village particles",
+      "title": "Restore original village particles",
+      "description": "Use the original particle behavior in the village to check for missing effects.",
+      "surface": "experimental",
+      "subtab": "diagnostics",
+      "control_id": "disable_pf28",
+      "default": false,
+      "env": {
+        "KYTY_PF28_VILLAGE": "0"
+      }
+    },
+    {
+      "key": "disable_ac4",
+      "name": "Disable early memory import (AC4)",
+      "title": "Turn off early data loading",
+      "description": "Prepare some graphics data later. This can cause pauses when the camera cuts.",
+      "surface": "experimental",
+      "subtab": "diagnostics",
+      "control_id": "disable_ac4",
+      "default": false,
+      "env": {
+        "KYTY_BDA_AC": "0"
+      }
+    },
+    {
+      "key": "disable_r8",
+      "name": "Disable R8 mask fix",
+      "title": "Turn off the texture mask fix",
+      "description": "Use the original texture layout to compare rendering. Patterns and shaded areas may look wrong.",
+      "surface": "experimental",
+      "subtab": "diagnostics",
+      "control_id": "disable_r8",
+      "default": false,
+      "env": {
+        "KYTY_WG_R8_LAYOUT": "0"
+      }
+    },
+    {
+      "key": "disable_wet",
+      "name": "Disable wetness depth fix",
+      "title": "Turn off the wet surface fix",
+      "description": "Changes how wet surfaces are cleared between frames. Stray reflections may return.",
+      "surface": "experimental",
+      "subtab": "diagnostics",
+      "control_id": "disable_wet",
+      "default": false,
+      "env": {
+        "KYTY_WG_WET_CLEAR": "0"
+      }
+    },
+    {
+      "key": "disable_p3",
+      "name": "Disable dynamic cutscene settings",
+      "title": "Turn off automatic cutscene adjustments",
+      "description": "Stops extra changes to detail and shadows when a movie begins. Your manual cutscene choices still apply.",
+      "surface": "experimental",
+      "subtab": "diagnostics",
+      "control_id": "disable_p3",
+      "default": false,
+      "env": {
+        "KYTY_CUTSCENE_PROFILE": "0"
+      }
+    },
+    {
+      "key": "gfx_lead_0",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "queue_scheduling",
+      "control_id": "gfx_lead_queue",
+      "mutex_group": "gfx_lead_queue",
+      "category": "A",
+      "name": "GFX Lead v3: Standard (0, Hard 0 / PM32)",
+      "title": "Frame preparation",
+      "gain": "control & rollback",
+      "description": "Limit how far scenery can be prepared ahead of other effects. A shorter queue may smooth movement but can lower frame rate.",
+      "default": false,
+      "env": {
+        "KYTY_PERF_GFX_LEAD_MODE": "hard",
+        "KYTY_PERF_GFX_LEAD_LIMIT": "0",
+        "KYTY_PERF_PLAN_MARGIN": "32"
+      }
+    },
+    {
+      "key": "gfx_lead_a",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "queue_scheduling",
+      "control_id": "gfx_lead_queue",
+      "mutex_group": "gfx_lead_queue",
+      "category": "A",
+      "name": "GFX Lead v3: Candidate A (Hard 256 / PM32)",
+      "title": "Frame preparation",
+      "gain": "default (owner decision 28.12)",
+      "description": "Limit how far scenery can be prepared ahead of other effects. A shorter queue may smooth movement but can lower frame rate.",
+      "default": true,
+      "env": {
+        "KYTY_PERF_GFX_LEAD_MODE": "hard",
+        "KYTY_PERF_GFX_LEAD_LIMIT": "256",
+        "KYTY_PERF_PLAN_MARGIN": "32"
+      }
+    },
+    {
+      "key": "gfx_lead_b",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "queue_scheduling",
+      "control_id": "gfx_lead_queue",
+      "mutex_group": "gfx_lead_queue",
+      "category": "B (exp)",
+      "name": "GFX Lead v3: Compromise B (Hard 128 / PM32)",
+      "title": "Frame preparation",
+      "gain": "lower queue tail",
+      "description": "Limit how far scenery can be prepared ahead of other effects. A shorter queue may smooth movement but can lower frame rate.",
+      "default": false,
+      "env": {
+        "KYTY_PERF_GFX_LEAD_MODE": "hard",
+        "KYTY_PERF_GFX_LEAD_LIMIT": "128",
+        "KYTY_PERF_PLAN_MARGIN": "32"
+      }
+    },
+    {
+      "key": "gfx_lead_d",
+      "surface": "experimental",
+      "subtab": "graphics",
+      "section": "queue_scheduling",
+      "control_id": "gfx_lead_queue",
+      "mutex_group": "gfx_lead_queue",
+      "category": "B (exp)",
+      "name": "GFX Lead v3: Motion candidate D (Hard 128 / PM8)",
+      "title": "Frame preparation",
+      "gain": "strongest Field motion in v3 screen",
+      "description": "Limit how far scenery can be prepared ahead of other effects. A shorter queue may smooth movement but can lower frame rate.",
+      "default": false,
+      "env": {
+        "KYTY_PERF_GFX_LEAD_MODE": "hard",
+        "KYTY_PERF_GFX_LEAD_LIMIT": "128",
+        "KYTY_PERF_PLAN_MARGIN": "8"
+      }
+    },
+    {
+      "key": "cloth_ignore_actor_overrides",
+      "name": "Cloth: ignore per-character iteration overrides",
+      "title": "Use common accuracy settings",
+      "description": "Ignores special accuracy settings for individual characters. The usual distance rules still apply.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_budget",
+      "control_id": "cloth_ignore_actor_overrides",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf3934",
+          "off": "0f4fd6",
+          "on": "909090"
+        },
+        {
+          "offset": "0x00bf4802",
+          "off": "0f4fce",
+          "on": "909090"
+        }
+      ]
+    },
+    {
+      "key": "cloth_disable_all_collisions",
+      "name": "Cloth: disable all collisions",
+      "title": "Ignore all collisions",
+      "description": "Fabric can pass through characters and the ground. Other contact settings are paused and will return when you turn this off.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_collisions",
+      "control_id": "cloth_disable_all_collisions",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf3cca",
+          "off": "0f857c000000",
+          "on": "e97d00000090"
+        },
+        {
+          "offset": "0x00bf324d",
+          "off": "0f857c000000",
+          "on": "909090909090"
+        },
+        {
+          "offset": "0x00bf3255",
+          "off": "0f849e000000",
+          "on": "e99f00000090"
+        },
+        {
+          "offset": "0x00bf4835",
+          "off": "0fb7483c89c883c840c5f82ef10f46c1",
+          "on": "0fb7403c83c84825effdffff0f1f4000"
+        },
+        {
+          "offset": "0x00bf49bd",
+          "off": "7456",
+          "on": "eb56"
+        }
+      ]
+    },
+    {
+      "key": "cloth_no_edge_cpu",
+      "name": "Cloth: skip edge collision buffer reservation",
+      "title": "Disable edge collisions",
+      "description": "Skips CPU edge-collision range reservation (0xaf49bd) when edge collisions are disabled.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_collisions",
+      "control_id": "cloth_no_edge_collisions",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf49bd",
+          "off": "7456",
+          "on": "eb56"
+        }
+      ]
+    },
+    {
+      "key": "cloth_mask_no_edge",
+      "name": "Cloth: clear edge collision bit (S+0x108)",
+      "title": "Clear edge bit",
+      "description": "Clears bit 0x200 in packet S+0x108.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_collisions",
+      "control_id": "cloth_no_edge_collisions",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4845",
+          "off": "41898108010000",
+          "on": "e9572a00006690"
+        },
+        {
+          "offset": "0x00bf72a1",
+          "off": "cccccccccccccccccccc",
+          "on": "25fffdffffe946020000"
+        },
+        {
+          "offset": "0x00bf74f1",
+          "off": "cccccccccccccccccccccccc",
+          "on": "41898108010000e94fd3ffff"
+        }
+      ]
+    },
+    {
+      "key": "cloth_mask_no_cross",
+      "name": "Cloth: clear cross-object maintain-side bit (S+0x108)",
+      "title": "Clear cross-object bit",
+      "description": "Clears bit 0x10 in packet S+0x108.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_collisions",
+      "control_id": "cloth_no_cross_object",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4845",
+          "off": "41898108010000",
+          "on": "e9572a00006690"
+        },
+        {
+          "offset": "0x00bf72a1",
+          "off": "cccccccccccccccccccc",
+          "on": "25efffffffe946020000"
+        },
+        {
+          "offset": "0x00bf74f1",
+          "off": "cccccccccccccccccccccccc",
+          "on": "41898108010000e94fd3ffff"
+        }
+      ]
+    },
+    {
+      "key": "cloth_mask_no_edge_cross",
+      "name": "Cloth: clear edge and cross-object bits (S+0x108)",
+      "title": "Clear edge + cross-object bits",
+      "description": "Clears bits 0x200 and 0x10 in packet S+0x108 in one atomic mask.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_collisions",
+      "control_id": "cloth_no_edge_collisions",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4845",
+          "off": "41898108010000",
+          "on": "e9572a00006690"
+        },
+        {
+          "offset": "0x00bf72a1",
+          "off": "cccccccccccccccccccc",
+          "on": "25effdffffe946020000"
+        },
+        {
+          "offset": "0x00bf74f1",
+          "off": "cccccccccccccccccccccccc",
+          "on": "41898108010000e94fd3ffff"
+        }
+      ]
+    },
+    {
+      "key": "cloth_no_maintain_side",
+      "name": "Cloth: disable maintain-side flag",
+      "title": "Allow fabric to cross surfaces",
+      "description": "Stops keeping cloth on the same side of a surface after contact. Fabric may slip through a body or prop.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_collisions",
+      "control_id": "cloth_no_maintain_side",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4842",
+          "off": "0f46c1",
+          "on": "909090"
+        }
+      ]
+    },
+    {
+      "key": "cloth_no_ground_plane",
+      "name": "Cloth: disable ground plane collision",
+      "title": "Ignore ground contact",
+      "description": "Long garments may sink into the ground.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_collisions",
+      "control_id": "cloth_no_ground_plane",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf324d",
+          "off": "0f857c000000",
+          "on": "909090909090"
+        }
+      ]
+    },
+    {
+      "key": "cloth_no_static_plane",
+      "name": "Cloth: disable static physics plane collision",
+      "title": "Ignore fixed surfaces",
+      "description": "Clothing may pass through flat obstacles such as floors.",
+      "surface": "experimental",
+      "subtab": "cloth",
+      "section": "cloth_collisions",
+      "control_id": "cloth_no_static_plane",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf3255",
+          "off": "0f849e000000",
+          "on": "e99f00000090"
+        }
+      ]
+    },
+    {
+      "key": "fabric_density_50",
+      "name": "Fabric: density 50% (lighter)",
+      "title": "Fabric weight",
+      "description": "Changes how heavy the fabric is. Lighter material may respond more to wind.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_material",
+      "control_id": "fabric_density",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4491",
+          "off": "c5fa5e4028",
+          "on": "e99b310000"
+        },
+        {
+          "offset": "0x00bf7631",
+          "off": "cccccccccccccccccccc",
+          "on": "c5fa5e4028e976010000"
+        },
+        {
+          "offset": "0x00bf77b1",
+          "off": "cccccccccccccccccccccccccc",
+          "on": "c5fa59051bfbfa00e9d8ccffff"
+        }
+      ]
+    },
+    {
+      "key": "fabric_density_200",
+      "name": "Fabric: density 200% (heavier)",
+      "title": "Fabric weight",
+      "description": "Changes how heavy the fabric is. Lighter material may respond more to wind.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_material",
+      "control_id": "fabric_density",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4491",
+          "off": "c5fa5e4028",
+          "on": "e99b310000"
+        },
+        {
+          "offset": "0x00bf7631",
+          "off": "cccccccccccccccccccc",
+          "on": "c5fa5e4028e976010000"
+        },
+        {
+          "offset": "0x00bf77b1",
+          "off": "cccccccccccccccccccccccccc",
+          "on": "c5fa590517fafa00e9d8ccffff"
+        }
+      ]
+    },
+    {
+      "key": "fabric_damping_0",
+      "name": "Fabric: damping off (0%)",
+      "title": "Motion damping",
+      "description": "Controls how quickly fabric settles after movement. Off lets it keep swinging longer.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_material",
+      "control_id": "fabric_damping",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4712",
+          "off": "c5ca5fca",
+          "on": "c5f057c9"
+        }
+      ]
+    },
+    {
+      "key": "fabric_root_inertia_0",
+      "name": "Fabric: root velocity inertia off (0%)",
+      "title": "Character movement",
+      "description": "Changes how motion from running or turning carries over to clothing.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_material",
+      "control_id": "fabric_root_inertia",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf465b",
+          "off": "c5da59d2",
+          "on": "c5e857d2"
+        },
+        {
+          "offset": "0x00bf465f",
+          "off": "c4e27918dc",
+          "on": "c5e057db90"
+        }
+      ]
+    },
+    {
+      "key": "fabric_spring_to_skin_25",
+      "name": "Fabric: spring to skin 25%",
+      "title": "Pull toward the body",
+      "description": "Higher values keep fabric closer to the body. Lower values let it swing more freely.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_material",
+      "control_id": "fabric_spring_to_skin",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4500",
+          "off": "c5fa10053c31fb00",
+          "on": "c5fa1005703afb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_spring_to_skin_50",
+      "name": "Fabric: spring to skin 50%",
+      "title": "Pull toward the body",
+      "description": "Higher values keep fabric closer to the body. Lower values let it swing more freely.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_material",
+      "control_id": "fabric_spring_to_skin",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4500",
+          "off": "c5fa10053c31fb00",
+          "on": "c5fa1005883efb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_spring_to_skin_150",
+      "name": "Fabric: spring to skin 150%",
+      "title": "Pull toward the body",
+      "description": "Higher values keep fabric closer to the body. Lower values let it swing more freely.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_material",
+      "control_id": "fabric_spring_to_skin",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4500",
+          "off": "c5fa10053c31fb00",
+          "on": "c5fa1005f832fb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_spring_to_skin_200",
+      "name": "Fabric: spring to skin 200%",
+      "title": "Pull toward the body",
+      "description": "Higher values keep fabric closer to the body. Lower values let it swing more freely.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_material",
+      "control_id": "fabric_spring_to_skin",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4500",
+          "off": "c5fa10053c31fb00",
+          "on": "c5fa1005a039fb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_spring_to_skin_0",
+      "name": "Fabric: spring to skin 0% (off)",
+      "title": "Pull toward the body",
+      "description": "Higher values keep fabric closer to the body. Lower values let it swing more freely.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_material",
+      "control_id": "fabric_spring_to_skin",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4500",
+          "off": "c5fa10053c31fb00",
+          "on": "c5fa1005fd1afb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_air_drag_25",
+      "name": "Fabric: air drag 25%",
+      "title": "Air resistance",
+      "description": "Higher resistance slows moving fabric. Lower resistance lets it swing more freely.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_air_drag",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4480",
+          "off": "c5fa1005dc30fb00",
+          "on": "c5fa1005d81bfb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_air_drag_50",
+      "name": "Fabric: air drag 50%",
+      "title": "Air resistance",
+      "description": "Higher resistance slows moving fabric. Lower resistance lets it swing more freely.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_air_drag",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4480",
+          "off": "c5fa1005dc30fb00",
+          "on": "c5fa1005c41dfb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_air_drag_150",
+      "name": "Fabric: air drag 150%",
+      "title": "Air resistance",
+      "description": "Higher resistance slows moving fabric. Lower resistance lets it swing more freely.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_air_drag",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4480",
+          "off": "c5fa1005dc30fb00",
+          "on": "c5fa1005b82afb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_air_drag_200",
+      "name": "Fabric: air drag 200%",
+      "title": "Air resistance",
+      "description": "Higher resistance slows moving fabric. Lower resistance lets it swing more freely.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_air_drag",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4480",
+          "off": "c5fa1005dc30fb00",
+          "on": "c5fa1005e026fb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_air_drag_0",
+      "name": "Fabric: air drag 0% (off)",
+      "title": "Air resistance",
+      "description": "Higher resistance slows moving fabric. Lower resistance lets it swing more freely.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_air_drag",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4480",
+          "off": "c5fa1005dc30fb00",
+          "on": "c5fa10057d1bfb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_gravity_25",
+      "name": "Fabric: gravity 25%",
+      "title": "Gravity",
+      "description": "Lower values make clothing fall more slowly and float longer.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_gravity",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf44a6",
+          "off": "c5fa10057234fb00",
+          "on": "c5fa10057e25fb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_gravity_50",
+      "name": "Fabric: gravity 50%",
+      "title": "Gravity",
+      "description": "Lower values make clothing fall more slowly and float longer.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_gravity",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf44a6",
+          "off": "c5fa10057234fb00",
+          "on": "c5fa10054e3dfb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_gravity_0",
+      "name": "Fabric: gravity 0% (off)",
+      "title": "Gravity",
+      "description": "Lower values make clothing fall more slowly and float longer.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_gravity",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf44a6",
+          "off": "c5fa10057234fb00",
+          "on": "c5fa1005b11bfb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_remove_downward_gravity",
+      "name": "Fabric: remove downward gravity",
+      "title": "Remove downward pull",
+      "description": "Cancels the downward pull on fabric. Clothing may appear to float.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_remove_downward_gravity",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf44c3",
+          "off": "0fb788d4000000",
+          "on": "b9003c00006690"
+        }
+      ]
+    },
+    {
+      "key": "fabric_flutter_amplitude_25",
+      "name": "Fabric: flutter amplitude 25%",
+      "title": "Ripple size",
+      "description": "Higher values make wind ripples in clothing larger.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_flutter_amplitude",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf50f2",
+          "off": "c5ea590d9630fb00",
+          "on": "c5ea590de60ffb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_flutter_amplitude_50",
+      "name": "Fabric: flutter amplitude 50%",
+      "title": "Ripple size",
+      "description": "Higher values make wind ripples in clothing larger.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_flutter_amplitude",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf50f2",
+          "off": "c5ea590d9630fb00",
+          "on": "c5ea590d9213fb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_flutter_amplitude_150",
+      "name": "Fabric: flutter amplitude 150%",
+      "title": "Ripple size",
+      "description": "Higher values make wind ripples in clothing larger.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_flutter_amplitude",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf50f2",
+          "off": "c5ea590d9630fb00",
+          "on": "c5ea590de610fb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_flutter_amplitude_200",
+      "name": "Fabric: flutter amplitude 200%",
+      "title": "Ripple size",
+      "description": "Higher values make wind ripples in clothing larger.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_flutter_amplitude",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf50f2",
+          "off": "c5ea590d9630fb00",
+          "on": "c5ea590d2614fb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_flutter_amplitude_0",
+      "name": "Fabric: flutter amplitude 0% (off)",
+      "title": "Ripple size",
+      "description": "Higher values make wind ripples in clothing larger.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_flutter_amplitude",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf50f2",
+          "off": "c5ea590d9630fb00",
+          "on": "c5ea590d0b0ffb00"
+        }
+      ]
+    },
+    {
+      "key": "fabric_flutter_frequency_0",
+      "name": "Fabric: freeze flutter phase (0%)",
+      "title": "Ripple motion",
+      "description": "Freeze stops the ripple pattern from advancing. Other clothing movement continues.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_forces",
+      "control_id": "fabric_flutter_frequency",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf5158",
+          "off": "c5fa108d28dfffff",
+          "on": "c5f057c90f1f4000"
+        }
+      ]
+    },
+    {
+      "key": "fabric_inflate_collisions_0",
+      "name": "Fabric: zero extra collision margin",
+      "title": "Contact margin",
+      "description": "Removes the extra space around objects. Fabric can sit closer but may clip through them.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_contacts",
+      "control_id": "fabric_inflate_collisions",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf4568",
+          "off": "c5fa104030",
+          "on": "c5f857c090"
+        }
+      ]
+    },
+    {
+      "key": "fabric_plane_offset_0",
+      "name": "Fabric: zero collision plane offset",
+      "title": "Surface clearance",
+      "description": "Removes the extra gap between cloth and flat surfaces.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_contacts",
+      "control_id": "fabric_plane_offset",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf32e1",
+          "off": "c4e279184e40",
+          "on": "c5f057c96690"
+        }
+      ]
+    },
+    {
+      "key": "fabric_plane_sticky_0",
+      "name": "Fabric: disable collision plane stickiness",
+      "title": "Surface grip",
+      "description": "Turning grip off lets fabric slide more freely across flat surfaces.",
+      "surface": "experimental",
+      "subtab": "fabric",
+      "section": "fabric_contacts",
+      "control_id": "fabric_plane_sticky",
+      "default": false,
+      "memory": [
+        {
+          "offset": "0x00bf488e",
+          "off": "c5fa104144",
+          "on": "c5f857c090"
+        }
+      ]
+    },
+    {
+      "key": "debug_resources",
+      "name": "Detailed graphics logs",
+      "title": "Detailed graphics logs",
+      "description": "Records how graphics resources are prepared and reused. This can produce thousands of entries during loading.",
+      "surface": "experimental",
+      "subtab": "diagnostics",
+      "control_id": "debug_resources",
+      "default": false,
+      "env": {
+        "KYTY_DETAIL_RESOURCES": "1",
+        "KYTY_BAR_STATS": "1",
+        "KYTY_WG_R8_LOG": "1"
+      }
+    },
+    {
+      "key": "debug_gpu",
+      "name": "Graphics timing",
+      "title": "Graphics timing",
+      "description": "Measures how much time the graphics card spends on individual effects. Use for short tests.",
+      "surface": "experimental",
+      "subtab": "diagnostics",
+      "control_id": "debug_gpu",
+      "default": false,
+      "env": {
+        "KYTY_TRACE_GPU_TIME": "1"
+      }
+    },
+    {
+      "key": "debug_cpu",
+      "name": "Processor timing",
+      "title": "Processor timing",
+      "description": "Records how long it takes to prepare a scene and wait for graphics work. This may slow down the game.",
+      "surface": "experimental",
+      "subtab": "diagnostics",
+      "control_id": "debug_cpu",
+      "default": false,
+      "env": {
+        "KYTY_TRACE_PERF": "1"
+      }
+    },
+    {
+      "key": "debug_frame",
+      "name": "Individual frame times",
+      "title": "Individual frame times",
+      "description": "Records the time between frames. Use this to find a hitch. Long sessions create large logs.",
+      "surface": "experimental",
+      "subtab": "diagnostics",
+      "control_id": "debug_frame",
+      "default": false,
+      "env": {
+        "KYTY_TRACE_FRAMETIME": "1"
+      }
     }
-   ]
-  },
-  {
-   "key": "yotei_perf_pack",
-   "name": "Yotei performance & anti-hitch pack (v0.2.1)",
-   "title": "Yotei performance & anti-hitch pack (v0.2.1)",
-   "gain": "higher FPS & fewer hitches",
-   "description": "Applies tuned v0.2.1 emulator environment settings (ReBAR readback 1024 KiB, VRR immediate flip, zero-staging depth, direct subword stores, SPIR-V opt disk cache, Wave64 and BDA MapTime span=128 tuning).",
-   "default": true,
-   "env": {
-    "KYTY_BAR_READS": "1",
-    "KYTY_PERF_BAR_LIMIT_KIB": "1024",
-    "KYTY_PERF_DIRECT_RANGES": "0x2010000000-0x2015e00000,0x5033380000-0x5033480000,0x503386c000-0x503396c000",
-    "KYTY_GPU_THREAD_CPUS": "off",
-    "KYTY_PERF_VRR_IMMEDIATE_FLIP": "1",
-    "KYTY_PERF_ZERO_STAGING_DEPTH": "1",
-    "KYTY_PERF_AC_META_HOIST": "1",
-    "KYTY_PERF_BUFFER_ADDR_REUSE": "1",
-    "KYTY_PERF_DIRECT_SUBWORD_STORE": "1",
-    "KYTY_PERF_WAVE64_FORCE_PAIR": "825e5c8ef128d7b3,9a3b6ccf01234419,c090c3b09e01e362",
-    "KYTY_PERF_WAVE64_FORCE_LANES": "373f8dca356439bb,d0bbff78032edd55,e9e71fa1331091b0,f166de5295d00708",
-    "KYTY_PERF_SPIRV_OPT": "0867a684b8afe55f,373f8dca356439bb,9a3b6ccf01234419,aa5cc4c83f4329a6,c090c3b09e01e362,c7d0fb51c6c469e9,c979f9f43c0dacb3,e10e9cb1b1d29914",
-    "KYTY_PERF_SPIRV_OPT_DISK_CACHE": "1",
-    "KYTY_BDA_MAPTIME_SPAN": "128",
-    "KYTY_BDA_MAPTIME_UPFRONT": "0",
-    "KYTY_DIAG_OCCLUSION_DUMP": "0"
-   }
-  }
- ]
+  ]
 }

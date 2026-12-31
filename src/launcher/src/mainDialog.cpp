@@ -1,3 +1,4 @@
+// Modified 2026-12-20: DLFAIL public DLSS gate + MOD migration + READY save_ok guard (GPL-2.0-only).
 #include "mainDialog.h"
 
 #include "bugReport.h"
@@ -6,6 +7,7 @@
 #include "configurationItem.h"
 #include "configurationListWidget.h"
 #include "controllerLightbar.h"
+#include "experimentalGraphicsWidget.h"
 #include "forkInfo.h"
 #include "gameContent.h"
 #include "gameTileView.h"
@@ -14,7 +16,11 @@
 #include "launcherTheme.h"
 #include "launcherWidgets.h"
 #include "updateChecker.h"
+#ifdef KYTY_LAUNCHER_DEV_PAGE
+#include "devSaveManagerWidget.h"
+#endif
 
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QButtonGroup>
 #include <QBoxLayout>
@@ -45,10 +51,13 @@
 #include <QIODevice>
 #include <QImage>
 #include <QLabel>
+#include <QTabWidget>
+#include <QPlainTextEdit>
 #include <QLocale>
 #include <QMap>
 #include <QMessageBox>
 #include <QObject>
+#include <QPainter>
 #include <QPixmap>
 #include <QPointer>
 #include <QProcess>
@@ -65,13 +74,16 @@
 #include <QStyle>
 #include <QTreeWidget>
 #include <QTextStream>
+#include <QTemporaryDir>
 #include <QUrl>
 #include <QVariant>
 #include <QtConcurrentRun>
 #include <QtCore>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 
 #include "common/systemInfo.h"
@@ -112,6 +124,158 @@ constexpr char SETTINGS_PRECOMPILE_PROGRESS[] = "PrecompileProgress";
 // One log per game run (the emulator's stderr, after a header with the command line), next to the emulator.
 constexpr char LOG_DIR[]       = "_Logs";
 constexpr char LOG_PREFIX[]    = "kyty-";
+
+namespace {
+
+#if defined(_WIN32)
+struct SavedDisplayMode {
+	bool     active = false;
+	wchar_t  device[CCHDEVICENAME] {};
+	DEVMODEW orig {};
+};
+
+SavedDisplayMode g_saved_display;
+
+void RestoreSavedDisplayMode() {
+	if (!g_saved_display.active) {
+		return;
+	}
+	g_saved_display.active = false;
+	const wchar_t* dev     = g_saved_display.device[0] != L'\0' ? g_saved_display.device : nullptr;
+	(void)ChangeDisplaySettingsExW(dev, nullptr, nullptr, 0, nullptr);
+	DEVMODEW cur {};
+	cur.dmSize = sizeof(cur);
+	if (EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &cur)) {
+		const auto orig_hz = static_cast<long long>(g_saved_display.orig.dmDisplayFrequency);
+		const auto cur_hz  = static_cast<long long>(cur.dmDisplayFrequency);
+		if (cur.dmPelsWidth != g_saved_display.orig.dmPelsWidth ||
+		    cur.dmPelsHeight != g_saved_display.orig.dmPelsHeight || std::llabs(cur_hz - orig_hz) > 1) {
+			DEVMODEW restore = g_saved_display.orig;
+			restore.dmFields &= (DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY);
+			(void)ChangeDisplaySettingsExW(dev, &restore, nullptr, CDS_FULLSCREEN, nullptr);
+		}
+	}
+}
+
+void SwitchDisplayModeForGame(QWidget* parent_window, const Configuration& info) {
+	if (!info.fullscreen_enabled || info.screen_resolution == Configuration::Resolution::Auto) {
+		return;
+	}
+	DWORD target_w = 0;
+	DWORD target_h = 0;
+	switch (info.screen_resolution) {
+		case Configuration::Resolution::R1280X720:
+			target_w = 1280;
+			target_h = 720;
+			break;
+		case Configuration::Resolution::R1920X1080:
+			target_w = 1920;
+			target_h = 1080;
+			break;
+		case Configuration::Resolution::R2560X1440:
+			target_w = 2560;
+			target_h = 1440;
+			break;
+		case Configuration::Resolution::R3840X2160:
+			target_w = 3840;
+			target_h = 2160;
+			break;
+		case Configuration::Resolution::Auto:
+		default: return;
+	}
+
+	wchar_t        device_buf[CCHDEVICENAME] {};
+	const wchar_t* dev = nullptr;
+	if (parent_window != nullptr) {
+		const HMONITOR mon = MonitorFromWindow(reinterpret_cast<HWND>(parent_window->winId()),
+		                                       MONITOR_DEFAULTTONEAREST);
+		MONITORINFOEXW mi {};
+		mi.cbSize = sizeof(mi);
+		if (mon != nullptr && GetMonitorInfoW(mon, &mi)) {
+			wcsncpy_s(device_buf, mi.szDevice, _TRUNCATE);
+			dev = device_buf;
+		}
+	}
+
+	DEVMODEW orig {};
+	orig.dmSize = sizeof(orig);
+	if (!EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &orig)) {
+		return;
+	}
+	if (orig.dmPelsWidth == target_w && orig.dmPelsHeight == target_h) {
+		return;
+	}
+
+	DEVMODEW chosen {};
+	bool     found      = false;
+	bool     found_ge60 = false;
+	long long best_diff = 0;
+	for (DWORD i = 0;; ++i) {
+		DEVMODEW cand {};
+		cand.dmSize = sizeof(cand);
+		if (!EnumDisplaySettingsW(dev, i, &cand)) {
+			break;
+		}
+		if (cand.dmPelsWidth != target_w || cand.dmPelsHeight != target_h ||
+		    cand.dmBitsPerPel != orig.dmBitsPerPel ||
+		    cand.dmDisplayOrientation != orig.dmDisplayOrientation ||
+		    cand.dmDisplayFlags != orig.dmDisplayFlags) {
+			continue;
+		}
+		if (cand.dmDisplayFrequency == orig.dmDisplayFrequency) {
+			chosen = cand;
+			found  = true;
+			break;
+		}
+		const long long diff = std::llabs(static_cast<long long>(cand.dmDisplayFrequency) -
+		                                  static_cast<long long>(orig.dmDisplayFrequency));
+		if (!found) {
+			chosen     = cand;
+			found      = true;
+			found_ge60 = cand.dmDisplayFrequency >= 60;
+			best_diff  = diff;
+		} else if (diff <= 1 && best_diff > 1) {
+			chosen     = cand;
+			found_ge60 = cand.dmDisplayFrequency >= 60;
+			best_diff  = diff;
+		} else if (best_diff > 1) {
+			const bool cand_ge60 = cand.dmDisplayFrequency >= 60;
+			if (cand_ge60 && (!found_ge60 || diff < best_diff ||
+			                  (diff == best_diff && cand.dmDisplayFrequency > chosen.dmDisplayFrequency))) {
+				chosen     = cand;
+				found_ge60 = true;
+				best_diff  = diff;
+			} else if (!found_ge60 && cand.dmDisplayFrequency > chosen.dmDisplayFrequency) {
+				chosen    = cand;
+				best_diff = diff;
+			}
+		}
+	}
+	if (!found) {
+		return;
+	}
+	chosen.dmFields &= (DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY);
+	if (ChangeDisplaySettingsExW(dev, &chosen, nullptr, CDS_TEST, nullptr) != DISP_CHANGE_SUCCESSFUL) {
+		return;
+	}
+	if (ChangeDisplaySettingsExW(dev, &chosen, nullptr, CDS_FULLSCREEN, nullptr) != DISP_CHANGE_SUCCESSFUL) {
+		return;
+	}
+	static bool atexit_registered = false;
+	if (!atexit_registered) {
+		std::atexit(RestoreSavedDisplayMode);
+		atexit_registered = true;
+	}
+	g_saved_display.active = true;
+	wcsncpy_s(g_saved_display.device, dev != nullptr ? dev : L"", _TRUNCATE);
+	g_saved_display.orig = orig;
+}
+#else
+void RestoreSavedDisplayMode() {}
+void SwitchDisplayModeForGame(QWidget*, const Configuration&) {}
+#endif
+
+} // namespace
 constexpr int  LOG_KEEP        = 10;
 constexpr int  BUG_REPORT_LOGS = 3; // newest run logs in a bug report
 // The emulator's stderr of a shader precompile (kyty_emulator --precompile-only), next to the emulator.
@@ -125,26 +289,16 @@ constexpr char HINTS_DIR[] = "hints";
 // the Figma frames, docs/launcher/DESIGN-SPEC.md).
 constexpr char SCREENSHOT_DIR_ENV[] = "KYTY_LAUNCHER_SCREENSHOT_DIR";
 
-// Normalised crops of the ukiyo-e images, as in the Figma frames (docs/launcher/DESIGN-SPEC.md).
-constexpr QRectF ART_PLAY_BACKGROUND {0.0, 0.0, 1.0, 1.0};              // image B whole, as cover (style v08)
-constexpr QRectF ART_GINKGO_BRANCH {0.6171, 0.0826, 0.3639, 0.1238};   // image B in the buttons
-constexpr QRectF ART_DISPLAY_BANNER {0.0, 0.1786, 1.0, 0.4568};         // 1032x200
-constexpr QRectF ART_GRAPHICS_BANNER {0.0, 0.1935, 1.0, 0.4568};        // 1032x200
-constexpr QRectF ART_SHADERS_BANNER {0.0, 0.2976, 1.0, 0.4568};         // 1032x200
-constexpr QRectF ART_ADVANCED_BANNER {0.0, 0.1190, 1.0, 0.4568};        // 1032x200
-constexpr QRectF ART_FIRST_START {0.0671, 0.0, 0.8658, 1.0};            // 1032x800
-constexpr int    BANNER_FADE = 56;
 constexpr int    PAGE_PLAY        = 0;
 constexpr int    PAGE_DISPLAY     = 1;
-constexpr int    PAGE_GRAPHICS    = 2;
-constexpr int    PAGE_SHADERS     = 3;
-constexpr int    PAGE_ADVANCED    = 4;
-constexpr int    PAGE_MODS        = 5;
+constexpr int    PAGE_SHADERS     = 2;
+constexpr int    PAGE_ADVANCED    = 3;
+constexpr int    PAGE_MODS        = 4;
 // v0.1.6: player guide pages (KytyPS5-Yotei-Player-Guide.pdf) of the first-start steps.
 constexpr int    GUIDE_PAGE_IMPORT_HINTS = 4;
 constexpr int    GUIDE_PAGE_PRECOMPILE   = 5;
-constexpr int    PAGE_FIRST_START = 6; // not in the sidebar: shown while no game is found
-constexpr int    PAGE_CONTROLS    = 7;
+constexpr int    PAGE_FIRST_START = 5; // not in the sidebar: shown while no game is found
+constexpr int    PAGE_CONTROLS    = 6;
 // Play background with a game selected: its picture from sce_sys (pic0.png, else pic1.png), scaled to this width
 // (enough for the page on a 1.5x screen), under an ink layer of this alpha.
 constexpr int   GAME_ART_WIDTH = 2048;
@@ -183,8 +337,8 @@ public:
 	[[nodiscard]] const QString& GetInterpreter() const { return m_interpreter; }
 	// The game's environment: KYTY_SHADER_PRECOMPILE and its threads (Shaders).
 	[[nodiscard]] QProcessEnvironment GameEnvironment(const Configuration& info) const;
-	// A new run log in _Logs with a header (launcher, emulator, command line); keeps the newest LOG_KEEP logs.
-	[[nodiscard]] QString StartRunLog(const QString& command) const;
+	// A new run log in _Logs with a header (launcher, emulator, command line, KYTY_* env); keeps the newest LOG_KEEP logs.
+	[[nodiscard]] QString StartRunLog(const QString& command, const QProcessEnvironment& env) const;
 
 	static void WriteSettings(QSettings& s);
 	static void ReadSettings(QSettings& s);
@@ -212,6 +366,8 @@ private:
 	// a change is saved into the game's patch plan (Cheats::PlanPath), which Play passes as --game-patch.
 	void BuildModsPage();
 	void SaveModsPlan();
+	[[nodiscard]] QSize EffectiveDisplayResolution(const Configuration& info) const;
+	void SyncDirect1440Plan(const Configuration& info) const;
 	void UpdatePlaySummary(const ConfigurationItem* item);
 	void UpdateChecks(const ConfigurationItem* item);
 	// Play background: starts loading the selected game's picture (the ukiyo-e art while none is shown).
@@ -221,6 +377,10 @@ private:
 	void SetPlayDark(bool dark);
 	void LoadSettingsPages();
 	void ConnectSettingsPages();
+	void UpdateDlssStatus();
+	void BrowseDlssFolder();
+	void UpdateStreamlineStatus();
+	void BrowseStreamlineFolder();
 	void UpdateCacheInfo();
 	void ChooseGameFolder();
 	void ClearCache();
@@ -246,6 +406,10 @@ private:
 	static int                                  g_precompile_threads; // 0: the emulator's setting
 	static bool                                 g_precompile_on_start;
 	static QMap<QString, QPair<qint64, qint64>> g_precompile_progress; // title id -> compiled, all
+	// READY (ASTRA-63): profile key ("<emu_ver>|<game_ver>|gpu:<idx>") last confirmed with saved=1 & exit 0.
+	static QMap<QString, QString> g_precompile_saved_key;
+	[[nodiscard]] QString PrecompileProfileKey(const ConfigurationItem* item) const;
+	[[nodiscard]] int     ConfirmedPrecompiledPercent(const ConfigurationItem* item) const;
 	// v0.1.6 first-start steps for a game version whose hints the package ships (hints\<title>_<version>.kyhints):
 	// 1 = the hints were imported, 2 = a precompile then finished. Play waits for 2, Precompile for 1.
 	static QMap<QString, int> g_shader_setup; // "<title id>_<version>" -> step
@@ -263,8 +427,21 @@ private:
 	Ui::MainDialog* m_ui             = {nullptr};
 	MainDialog*     m_main_dialog    = nullptr;
 	UpdateChecker*  m_update_checker = nullptr;
-	QButtonGroup*       m_nav            = nullptr;
+	QButtonGroup*               m_nav                     = nullptr;
+	ExperimentalGraphicsWidget* m_experimental_widget     = nullptr;
+	int                         m_experimental_page_index = -1;
 	InputMappingWidget* m_mapping_widget = nullptr;
+#ifdef KYTY_LAUNCHER_DEV_PAGE
+	NavButton*            m_nav_dev        = nullptr;
+	DevSaveManagerWidget* m_dev_saves      = nullptr;
+	int                   m_dev_page_index = -1;
+	[[nodiscard]] QString DevRuntimeDir() const {
+		if (!m_interpreter.isEmpty()) {
+			return QFileInfo(m_interpreter).absoluteDir().absolutePath();
+		}
+		return QApplication::applicationDirPath();
+	}
+#endif
 	ControllerLightbar m_lightbar;
 	QString         m_interpreter; // empty without a working emulator
 	QString         m_emulator_path; // where it was looked for last (Missing: next to the launcher)
@@ -279,6 +456,8 @@ private:
 	QProcess               m_precompile;
 	bool                   m_precompile_stop_sent = false;
 	QString                m_precompile_title; // title id of the game being precompiled
+	QString                m_precompile_profile_key;
+	std::optional<QPair<qint64, qint64>> m_precompile_saved_before;
 	int                    m_precompile_cached    = 0;
 	int                    m_precompile_old       = 0; // journal files an older emulator wrote (not read)
 	QMap<QString, QString> m_precompile_done; // the PRECOMPILE_DONE line's fields
@@ -304,6 +483,7 @@ bool       MainDialogPrivate::g_check_updates_on_startup = false;
 int        MainDialogPrivate::g_precompile_threads       = 0;
 bool       MainDialogPrivate::g_precompile_on_start      = true;
 QMap<QString, QPair<qint64, qint64>> MainDialogPrivate::g_precompile_progress;
+QMap<QString, QString>               MainDialogPrivate::g_precompile_saved_key;
 QMap<QString, int>                   MainDialogPrivate::g_shader_setup;
 QMap<QString, QString>               MainDialogPrivate::g_shader_setup_hints;
 
@@ -312,6 +492,7 @@ MainDialog::MainDialog(QWidget* parent): QDialog(parent), m_p(new MainDialogPriv
 }
 
 MainDialogPrivate::~MainDialogPrivate() {
+	RestoreSavedDisplayMode();
 	m_process.disconnect(this);
 	m_precompile.disconnect(this);
 	if (m_precompile.state() != QProcess::NotRunning) {
@@ -335,34 +516,16 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	m_ui->updates_section->setVisible(UpdateChecker::IsSupported());
 
 	LauncherTheme::ApplyTextStyles(main_dialog);
-	const auto play_art = QStringLiteral(":/images/ukiyoe-play.jpg");
-	// Launcher style v08 (design mockup): Play shows its picture without the paper scrim, the cards
-	// are paper sheets with soft shadows, the Play bar's buttons are brush-painted (forms/main_dialog.ui, "brush").
-	m_ui->play_art->SetArt(play_art, ART_PLAY_BACKGROUND);
+	// v0.3.0: clean solid palette backgrounds on all settings pages and buttons (no stock ukiyo-e or ginkgo textures).
 	m_ui->play_art->SetCardShadows();
-	m_ui->first_folder_button->SetArt(play_art, ART_GINKGO_BRANCH);
-	m_ui->display_banner->SetArt(QStringLiteral(":/images/ukiyoe-display.jpg"), ART_DISPLAY_BANNER);
-	m_ui->display_banner->SetBottomFade(BANNER_FADE);
-	m_ui->graphics_banner->SetArt(QStringLiteral(":/images/ukiyoe-graphics.jpg"), ART_GRAPHICS_BANNER);
-	m_ui->graphics_banner->SetBottomFade(BANNER_FADE);
-	m_ui->shaders_banner->SetArt(QStringLiteral(":/images/ukiyoe-shaders.jpg"), ART_SHADERS_BANNER);
-	m_ui->shaders_banner->SetBottomFade(BANNER_FADE);
-	m_ui->advanced_banner->SetArt(QStringLiteral(":/images/ukiyoe-advanced.jpg"), ART_ADVANCED_BANNER);
-	m_ui->advanced_banner->SetBottomFade(BANNER_FADE);
-	m_ui->mods_banner->SetArt(QStringLiteral(":/images/ukiyoe-graphics.jpg"), ART_GRAPHICS_BANNER);
-	m_ui->mods_banner->SetBottomFade(BANNER_FADE);
-	m_ui->controls_banner->SetArt(QStringLiteral(":/images/ukiyoe-advanced.jpg"), ART_ADVANCED_BANNER);
-	m_ui->controls_banner->SetBottomFade(BANNER_FADE);
-	m_ui->first_start_art->SetArt(QStringLiteral(":/images/ukiyoe-first-start.jpg"), ART_FIRST_START);
-	m_ui->first_start_art->SetScrim(0.85, 0.70);
-	m_ui->first_start_art->SetTopWash(0.95, 300);
 	m_ui->first_start_art->SetCardShadows();
 
 	SetCheck(m_ui->first_folder_check_status, m_ui->first_folder_check, m_ui->first_folder_check_description,
 	         {StatusIcon::Status::Error, tr("No game found"), tr("Pick the folder that contains eboot.bin and sce_sys.")});
 	m_ui->footer_version->setText(QString::fromLatin1(FORK_VERSION));
-	m_ui->label_Version->setText(QStringLiteral("KytyPS5 · Yōtei fork · ") + QString::fromLatin1(FORK_VERSION));
-	m_ui->row_version_description->setText(tr("by damaLama487"));
+	m_ui->label_Version->setText(QString::fromUtf8("KytyPS5 \xC2\xB7 Y\xC5\x8Dtei fork \xC2\xB7 ") +
+	                             QString::fromLatin1(FORK_VERSION));
+	m_ui->row_version_description->setText(tr("by %1").arg(QString::fromLatin1(FORK_AUTHOR)));
 	m_ui->source_code_button->setVisible(FORK_REPOSITORY_URL[0] != '\0');
 	connect(m_ui->source_code_button, &QPushButton::clicked, this,
 	        []() { QDesktopServices::openUrl(QUrl(QString::fromLatin1(FORK_REPOSITORY_URL))); });
@@ -370,11 +533,35 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	m_nav = new QButtonGroup(this);
 	m_nav->addButton(m_ui->nav_play, PAGE_PLAY);
 	m_nav->addButton(m_ui->nav_display, PAGE_DISPLAY);
-	m_nav->addButton(m_ui->nav_graphics, PAGE_GRAPHICS);
 	m_nav->addButton(m_ui->nav_shaders, PAGE_SHADERS);
 	m_nav->addButton(m_ui->nav_advanced, PAGE_ADVANCED);
 	m_nav->addButton(m_ui->nav_mods, PAGE_MODS);
 	m_nav->addButton(m_ui->nav_controls, PAGE_CONTROLS);
+	m_experimental_widget     = new ExperimentalGraphicsWidget(m_ui->pages);
+	m_experimental_page_index = m_ui->pages->addWidget(m_experimental_widget);
+	m_nav->addButton(m_ui->nav_experimental, m_experimental_page_index);
+	connect(m_experimental_widget, &ExperimentalGraphicsWidget::PlanChanged, this, [this]() {
+		if (m_ui->pages->currentIndex() == PAGE_MODS) BuildModsPage();
+		Update();
+	});
+#ifdef KYTY_LAUNCHER_DEV_PAGE
+	m_dev_saves      = new DevSaveManagerWidget(DevRuntimeDir(), m_ui->pages);
+	m_dev_page_index = m_ui->pages->addWidget(m_dev_saves);
+	m_nav_dev        = new NavButton(m_ui->sidebar);
+	m_nav_dev->setObjectName(QStringLiteral("nav_developer"));
+	m_nav_dev->setMinimumHeight(46);
+	m_nav_dev->setMaximumHeight(46);
+	m_nav_dev->setText(tr("Developer"));
+	m_nav_dev->setProperty("accent", true);
+	m_nav_dev->setProperty("textStyle", QStringLiteral("Label/Nav"));
+	if (const int idx = m_ui->sidebarLayout->indexOf(m_ui->nav_advanced); idx >= 0) {
+		m_ui->sidebarLayout->insertWidget(idx + 1, m_nav_dev);
+	} else {
+		m_ui->sidebarLayout->addWidget(m_nav_dev);
+	}
+	m_nav->addButton(m_nav_dev, m_dev_page_index);
+	LauncherTheme::ApplyTextStyles(m_ui->sidebar);
+#endif
 	connect(m_nav, &QButtonGroup::idClicked, this, &MainDialogPrivate::ShowPage);
 	m_mapping_widget = new InputMappingWidget(m_ui->widget->GlobalConfiguration().host_input_mapping, m_ui->controls_mapping_host);
 	m_ui->controlsMappingHostLayout->addWidget(m_mapping_widget);
@@ -459,6 +646,7 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 
 	connect(&m_process, &QProcess::stateChanged, this, [this](QProcess::ProcessState state) {
 		if (state == QProcess::NotRunning) {
+			RestoreSavedDisplayMode();
 			if (m_running_item != nullptr) {
 				m_running_item->SetRunning(false);
 			}
@@ -520,9 +708,23 @@ void MainDialogPrivate::ShowPage(int page) {
 		m_nav->setExclusive(true);
 	}
 	m_ui->pages->setCurrentIndex(page);
+#ifdef KYTY_LAUNCHER_DEV_PAGE
+	if (page == m_dev_page_index && m_dev_saves != nullptr) {
+		m_dev_saves->Refresh();
+	}
+#endif
+	if (page == m_experimental_page_index && m_experimental_widget != nullptr) {
+		const auto* item = m_ui->widget->GetSelectedItem();
+		QSize       eff;
+		if (item != nullptr) {
+			const auto info = m_ui->widget->CreateConfiguration(*item);
+			eff             = EffectiveDisplayResolution(*info);
+		}
+		m_experimental_widget->Refresh(item, eff);
+	}
 	if (page == PAGE_SHADERS) {
 		UpdateCacheInfo();
-	} else if (page == PAGE_DISPLAY || page == PAGE_GRAPHICS || page == PAGE_CONTROLS) {
+	} else if (page == PAGE_DISPLAY || page == PAGE_CONTROLS) {
 		LoadSettingsPages();
 	} else if (page == PAGE_MODS) {
 		BuildModsPage();
@@ -572,34 +774,60 @@ static QJsonObject ModsCatalog(const QString& title_id, const QString& game_vers
 	return QJsonDocument::fromJson(file.readAll()).object();
 }
 
+// Matches an existing patch-plan entry against a catalog mod (current name, key, explicit "replaces" aliases,
+// or older versioned titles of yotei_perf_pack so upgrades never leave duplicate/stale entries overriding env).
+static bool EntryMatchesCatalogMod(const QJsonObject& entry, const QJsonObject& mod) {
+	const auto entry_name = entry.value(QStringLiteral("name")).toString();
+	const auto mod_name   = mod.value(QStringLiteral("name")).toString();
+	if (!entry_name.isEmpty() && entry_name == mod_name) return true;
+	const auto mod_key   = mod.value(QStringLiteral("key")).toString();
+	const auto entry_key = entry.value(QStringLiteral("key")).toString();
+	if (!mod_key.isEmpty() && !entry_key.isEmpty() && entry_key == mod_key) return true;
+	for (const auto& alias: mod.value(QStringLiteral("replaces")).toArray()) {
+		const auto alias_str = alias.toString();
+		if (!alias_str.isEmpty() && entry_name == alias_str) return true;
+	}
+	if (mod_key == QLatin1String("yotei_perf_pack") &&
+	    entry_name.startsWith(QStringLiteral("Yotei performance & anti-hitch pack"), Qt::CaseInsensitive)) {
+		return true;
+	}
+	return false;
+}
+
+static QJsonObject MakeCatalogPlanEntry(const QJsonObject& mod, bool enabled) {
+	QJsonObject entry {{QStringLiteral("name"), mod.value(QStringLiteral("name"))}, {QStringLiteral("enabled"), enabled}};
+	const auto  key = mod.value(QStringLiteral("key")).toString();
+	if (!key.isEmpty()) entry.insert(QStringLiteral("key"), key);
+	if (mod.contains(QStringLiteral("memory"))) entry.insert(QStringLiteral("memory"), mod.value(QStringLiteral("memory")));
+	if (mod.contains(QStringLiteral("env"))) entry.insert(QStringLiteral("env"), mod.value(QStringLiteral("env")));
+	return entry;
+}
+
 // The mods that are on until the player turns them off ("default": true in the catalog) go into the patch plan
-// when the game has none yet, or are merged once (tracked via "seeded_defaults") when the catalog adds new defaults.
-// Existing user selections (including turned-off defaults) are preserved.
+// when the game has none yet, or are merged/migrated when the catalog adds or upgrades defaults.
+// Legacy versioned entries (e.g. v0.2.0 / v0.2.1 yotei_perf_pack) are deduplicated and upgraded in place so stale
+// entries at the end of _Patches/<title>.json can never override newer env vars (such as KYTY_BAR_READS=1).
+// Existing user selections (including turned-off defaults and custom cheats) are preserved.
 static void WriteDefaultMods(const QString& title_id, const QString& game_version) {
 	const auto path = Cheats::PlanPath(title_id);
 	if (path.isEmpty()) return;
 	const auto catalog = ModsCatalog(title_id, game_version);
 	if (game_version.isEmpty() || catalog.value(QStringLiteral("version")).toString() != game_version) return;
 
-	const auto make_entry = [](const QJsonObject& mod) {
-		QJsonObject entry {{QStringLiteral("name"), mod.value(QStringLiteral("name"))}, {QStringLiteral("enabled"), true}};
-		if (mod.contains(QStringLiteral("memory"))) entry.insert(QStringLiteral("memory"), mod.value(QStringLiteral("memory")));
-		if (mod.contains(QStringLiteral("env"))) entry.insert(QStringLiteral("env"), mod.value(QStringLiteral("env")));
-		return entry;
-	};
-
 	const auto default_key = [](const QJsonObject& mod) {
 		const auto key = mod.value(QStringLiteral("key")).toString();
 		return key.isEmpty() ? mod.value(QStringLiteral("name")).toString() : key;
 	};
 
+	const auto catalog_mods = catalog.value(QStringLiteral("mods")).toArray();
+
 	if (!QFileInfo::exists(path)) {
 		QJsonArray mods;
 		QJsonArray seeded_defaults;
-		for (const auto& value: catalog.value(QStringLiteral("mods")).toArray()) {
+		for (const auto& value: catalog_mods) {
 			const auto mod = value.toObject();
 			if (!mod.value(QStringLiteral("default")).toBool(false)) continue;
-			mods.append(make_entry(mod));
+			mods.append(MakeCatalogPlanEntry(mod, true));
 			seeded_defaults.append(default_key(mod));
 		}
 		if (mods.isEmpty()) return;
@@ -616,6 +844,7 @@ static void WriteDefaultMods(const QString& title_id, const QString& game_versio
 	QFile existing_file(path);
 	if (!existing_file.open(QIODevice::ReadOnly)) return;
 	const auto    existing_data = existing_file.readAll();
+	existing_file.close();
 	QJsonDocument existing_doc;
 	if (!Cheats::ParseDocument(existing_data, &existing_doc).isEmpty()) return;
 
@@ -623,11 +852,7 @@ static void WriteDefaultMods(const QString& title_id, const QString& game_versio
 	const auto existing_version = root.value(QStringLiteral("version")).toString();
 	if (!existing_version.isEmpty() && existing_version != game_version) return;
 
-	auto          mods = root.value(QStringLiteral("mods")).toArray();
-	QSet<QString> existing_names;
-	for (const auto& value: mods) {
-		existing_names.insert(value.toObject().value(QStringLiteral("name")).toString());
-	}
+	const auto existing_mods = root.value(QStringLiteral("mods")).toArray();
 
 	auto          seeded_defaults = root.value(QStringLiteral("seeded_defaults")).toArray();
 	QSet<QString> seeded_keys;
@@ -635,24 +860,66 @@ static void WriteDefaultMods(const QString& title_id, const QString& game_versio
 		seeded_keys.insert(value.toString());
 	}
 
+	QJsonArray migrated_mods;
+	QVector<bool> consumed(existing_mods.size(), false);
 	bool changed = false;
-	for (const auto& value: catalog.value(QStringLiteral("mods")).toArray()) {
-		const auto mod = value.toObject();
-		if (!mod.value(QStringLiteral("default")).toBool(false)) continue;
-		const auto key  = default_key(mod);
-		const auto name = mod.value(QStringLiteral("name")).toString();
-		if (seeded_keys.contains(key)) continue;
-		if (!existing_names.contains(name)) {
-			mods.append(make_entry(mod));
-			existing_names.insert(name);
+
+	for (const auto& cat_value: catalog_mods) {
+		const auto cat_mod = cat_value.toObject();
+		const auto key     = default_key(cat_mod);
+
+		int         match_count       = 0;
+		bool        effective_enabled = false;
+		bool        exact_match       = false;
+		QJsonObject last_matched_entry;
+		for (qsizetype i = 0; i < existing_mods.size(); ++i) {
+			if (consumed[i]) continue;
+			const auto entry = existing_mods[i].toObject();
+			if (!EntryMatchesCatalogMod(entry, cat_mod)) continue;
+			consumed[i] = true;
+			++match_count;
+			const bool en      = entry.value(QStringLiteral("enabled")).toBool(true);
+			effective_enabled  = en; // last matching entry wins (do not OR stale duplicates over user's off choice)
+			last_matched_entry = entry;
+			if (match_count == 1 && entry == MakeCatalogPlanEntry(cat_mod, en)) {
+				exact_match = true;
+			}
 		}
-		seeded_defaults.append(key);
-		seeded_keys.insert(key);
-		changed = true;
+
+		if (match_count > 0) {
+			auto upgraded = MakeCatalogPlanEntry(cat_mod, effective_enabled);
+			// Preserve any extra custom fields added by the user on the matched entry.
+			for (auto it = last_matched_entry.begin(); it != last_matched_entry.end(); ++it) {
+				if (!upgraded.contains(it.key())) {
+					upgraded.insert(it.key(), it.value());
+				}
+			}
+			migrated_mods.append(upgraded);
+			if (match_count > 1 || !exact_match) {
+				changed = true;
+			}
+			if (cat_mod.value(QStringLiteral("default")).toBool(false) && !seeded_keys.contains(key)) {
+				seeded_defaults.append(key);
+				seeded_keys.insert(key);
+				changed = true;
+			}
+		} else if (cat_mod.value(QStringLiteral("default")).toBool(false) && !seeded_keys.contains(key)) {
+			migrated_mods.append(MakeCatalogPlanEntry(cat_mod, true));
+			seeded_defaults.append(key);
+			seeded_keys.insert(key);
+			changed = true;
+		}
 	}
 
-	if (!changed) return;
-	root.insert(QStringLiteral("mods"), mods);
+	// Preserve non-catalog user cheats/entries untouched.
+	for (qsizetype i = 0; i < existing_mods.size(); ++i) {
+		if (!consumed[i]) {
+			migrated_mods.append(existing_mods[i]);
+		}
+	}
+
+	if (!changed && migrated_mods == existing_mods) return;
+	root.insert(QStringLiteral("mods"), migrated_mods);
 	root.insert(QStringLiteral("seeded_defaults"), seeded_defaults);
 	(void)Cheats::SaveDocument(path, QJsonDocument(root), existing_data);
 }
@@ -704,6 +971,7 @@ void MainDialogPrivate::BuildModsPage() {
 	// The quality ladder: one choice of its levels (they all write the same place).
 	QList<QJsonObject> ladder;
 	for (const auto& value: mods) {
+		if (value.toObject().value(QStringLiteral("surface")).toString() == QLatin1String("experimental")) continue;
 		if (value.toObject().value(QStringLiteral("group")).toString() == QLatin1String("ladder")) ladder << value.toObject();
 	}
 	if (!ladder.isEmpty()) {
@@ -727,6 +995,7 @@ void MainDialogPrivate::BuildModsPage() {
 	}
 	for (const auto& value: mods) {
 		const auto mod = value.toObject();
+		if (mod.value(QStringLiteral("surface")).toString() == QLatin1String("experimental")) continue;
 		if (mod.value(QStringLiteral("group")).toString() == QLatin1String("ladder")) continue;
 		const auto name   = mod.value(QStringLiteral("name")).toString();
 		auto*      toggle = new QCheckBox;
@@ -739,8 +1008,7 @@ void MainDialogPrivate::BuildModsPage() {
 		                          QStringLiteral("%1 \u00b7 %2").arg(mod.value(QStringLiteral("gain")).toString(),
 		                                                             mod.value(QStringLiteral("description")).toString())));
 	}
-	m_mods_status->setText(fits ? tr("Gains measured on our test route (the village, RTX 5070 Ti); yours depend on the place "
-	                                 "and your PC. Changes apply on the next Play.")
+	m_mods_status->setText(fits ? tr("Changes apply on the next Play.")
 	                            : tr("These mods are for game version %1; the selected game is %2.").arg(version, game_version));
 	layout->addWidget(m_mods_status);
 	finish();
@@ -748,27 +1016,62 @@ void MainDialogPrivate::BuildModsPage() {
 
 void MainDialogPrivate::SaveModsPlan() {
 	if (m_mods_title.isEmpty() || m_mods_catalog.isEmpty()) return;
-	const auto    path = Cheats::PlanPath(m_mods_title);
-	QSet<QString> catalog_names;
-	QJsonArray    mods;
-	for (const auto& value: m_mods_catalog.value(QStringLiteral("mods")).toArray()) {
-		const auto mod  = value.toObject();
+	const auto path         = Cheats::PlanPath(m_mods_title);
+	const auto catalog_mods = m_mods_catalog.value(QStringLiteral("mods")).toArray();
+	const auto existing_root = QJsonDocument::fromJson(m_mods_plan_data).object();
+	const auto existing_mods = existing_root.value(QStringLiteral("mods")).toArray();
+	QJsonArray mods;
+	bool       render1080_on = false;
+	for (const auto& value: catalog_mods) {
+		const auto mod = value.toObject();
+		if (mod.value(QStringLiteral("surface")).toString() == QLatin1String("experimental")) continue;
 		const auto name = mod.value(QStringLiteral("name")).toString();
-		catalog_names.insert(name);
-		const bool on = m_mod_toggles.contains(name)
-		                    ? m_mod_toggles.value(name)->isChecked()
-		                    : m_mods_ladder != nullptr && m_mods_ladder->currentData().toString() == name;
+		const auto key  = mod.value(QStringLiteral("key")).toString();
+		const bool on   = m_mod_toggles.contains(name)
+		                      ? m_mod_toggles.value(name)->isChecked()
+		                      : m_mods_ladder != nullptr && m_mods_ladder->currentData().toString() == name;
+		if (key == QLatin1String("render1080") && on) render1080_on = true;
 		if (on) {
-			QJsonObject entry {{QStringLiteral("name"), name}, {QStringLiteral("enabled"), true}};
-			if (mod.contains(QStringLiteral("memory"))) entry.insert(QStringLiteral("memory"), mod.value(QStringLiteral("memory")));
-			if (mod.contains(QStringLiteral("env"))) entry.insert(QStringLiteral("env"), mod.value(QStringLiteral("env")));
+			auto entry = MakeCatalogPlanEntry(mod, true);
+			// MOD (ASTRA-63): preserve user-defined extra fields on the latest matching existing entry.
+			QJsonObject last_matched;
+			for (const auto& ev: existing_mods) {
+				const auto eo = ev.toObject();
+				if (EntryMatchesCatalogMod(eo, mod)) {
+					last_matched = eo;
+				}
+			}
+			for (auto it = last_matched.begin(); it != last_matched.end(); ++it) {
+				if (!entry.contains(it.key())) {
+					entry.insert(it.key(), it.value());
+				}
+			}
 			mods.append(entry);
 		}
 	}
-	// Entries the catalog does not know (cheats from the Patches dialog) are kept as they are.
-	const auto existing_root = QJsonDocument::fromJson(m_mods_plan_data).object();
-	for (const auto& value: existing_root.value(QStringLiteral("mods")).toArray()) {
-		if (!catalog_names.contains(value.toObject().value(QStringLiteral("name")).toString())) mods.append(value);
+	// Entries managed by Experimental (surface == "experimental") and custom user cheats (unknown to catalog)
+	// are preserved untouched; if render1080 was just turned on in Mods, drop competing resolution overrides
+	// so offset 0x00ee01ec is never written twice.
+	for (const auto& value: existing_mods) {
+		const auto entry = value.toObject();
+		bool       is_mods_surface_mod = false;
+		bool       is_competing_res    = false;
+		for (const auto& cat_value: catalog_mods) {
+			const auto cat_obj = cat_value.toObject();
+			if (EntryMatchesCatalogMod(entry, cat_obj)) {
+				const auto key     = cat_obj.value(QStringLiteral("key")).toString();
+				const auto surface = cat_obj.value(QStringLiteral("surface")).toString();
+				if (surface != QLatin1String("experimental")) {
+					is_mods_surface_mod = true;
+				} else if (render1080_on &&
+				           (key == QLatin1String("render1440") || key == QLatin1String("render900_custom") ||
+				            key == QLatin1String("render720"))) {
+					is_competing_res = true;
+				}
+				break;
+			}
+		}
+		if (!is_mods_surface_mod && !is_competing_res) mods.append(value);
 	}
 	QJsonArray    seeded_defaults;
 	QSet<QString> seeded_keys;
@@ -789,13 +1092,19 @@ void MainDialogPrivate::SaveModsPlan() {
 			seeded_keys.insert(key);
 		}
 	}
-	const QJsonDocument document(QJsonObject {{QStringLiteral("id"), m_mods_title},
-	                                          {QStringLiteral("version"), m_mods_catalog.value(QStringLiteral("version"))},
-	                                          {QStringLiteral("process"), QStringLiteral("eboot.bin")},
-	                                          {QStringLiteral("seeded_defaults"), seeded_defaults},
-	                                          {QStringLiteral("mods"), mods}});
+	QJsonObject out_root {{QStringLiteral("id"), m_mods_title},
+	                      {QStringLiteral("version"), m_mods_catalog.value(QStringLiteral("version"))},
+	                      {QStringLiteral("process"), QStringLiteral("eboot.bin")},
+	                      {QStringLiteral("seeded_defaults"), seeded_defaults},
+	                      {QStringLiteral("mods"), mods}};
+	for (auto it = existing_root.begin(); it != existing_root.end(); ++it) {
+		if (!out_root.contains(it.key())) {
+			out_root.insert(it.key(), it.value());
+		}
+	}
+	const QJsonDocument document(out_root);
 	if (const auto error = Cheats::SaveDocument(path, document, m_mods_plan_data); !error.isEmpty()) {
-		m_mods_status->setText(error);
+		m_mods_status->setText(tr("Failed to save mods: %1").arg(error));
 		return;
 	}
 	m_mods_plan_data = document.toJson();
@@ -892,6 +1201,29 @@ static int PrecompiledPercent(const QPair<qint64, qint64>& progress) {
 	                                         : static_cast<int>(std::min<qint64>(99, progress.first * 100 / progress.second));
 }
 
+QString MainDialogPrivate::PrecompileProfileKey(const ConfigurationItem* item) const {
+	if (item == nullptr) return {};
+	const auto& game = item->GetInfo();
+	const auto* cfg  = m_ui != nullptr && m_ui->widget != nullptr ? m_ui->widget->EditableConfiguration() : nullptr;
+	const int   gpu  = cfg != nullptr ? cfg->gpu_index : -1;
+	return QStringLiteral("%1|%2|gpu:%3").arg(m_emulator_version, game.gameVersion).arg(gpu);
+}
+
+int MainDialogPrivate::ConfirmedPrecompiledPercent(const ConfigurationItem* item) const {
+	if (item == nullptr || item->GetInfo().title_id.isEmpty()) return -1;
+	const auto& title_id = item->GetInfo().title_id;
+	const int   raw      = PrecompiledPercent(g_precompile_progress.value(title_id));
+	if (raw < 0) return -1;
+	if (raw == 100) {
+		const auto saved_key = g_precompile_saved_key.value(title_id);
+		const auto cur_key   = PrecompileProfileKey(item);
+		if (saved_key.isEmpty() || saved_key != cur_key) {
+			return 99;
+		}
+	}
+	return raw;
+}
+
 struct CacheFiles {
 	QStringList files;
 	qint64      bytes = 0;
@@ -939,7 +1271,7 @@ void MainDialogPrivate::UpdateCacheInfo() {
 	const auto cache = ListCacheFiles(dir);
 	auto       text  = QLocale(QLocale::English).formattedDataSize(cache.bytes, 1, QLocale::DataSizeTraditionalFormat);
 	if (const auto* item = m_ui->widget->GetSelectedItem(); item != nullptr) {
-		if (const int percent = PrecompiledPercent(g_precompile_progress.value(item->GetInfo().title_id)); percent >= 0) {
+		if (const int percent = ConfirmedPrecompiledPercent(item); percent >= 0) {
 			text += tr(" · %1% precompiled").arg(percent);
 		}
 	}
@@ -965,6 +1297,7 @@ void MainDialogPrivate::ClearCache() {
 	}
 	const auto failed = MoveToTrash(cache.files);
 	g_precompile_progress.clear();
+	g_precompile_saved_key.clear();
 	m_ui->widget->WriteSettings();
 	if (!failed.isEmpty()) {
 		QMessageBox::warning(m_main_dialog, tr("Clear cache"),
@@ -992,14 +1325,14 @@ MainDialogPrivate::Check MainDialogPrivate::CacheCheck(const ConfigurationItem* 
 	}
 	const auto& title_id = item->GetInfo().title_id;
 	// v0.1.6: with shipped hints, the first-start steps come first.
+	const int percent = ConfirmedPrecompiledPercent(item);
 	if (const int setup = ShaderSetupStep(item); setup == 0) {
 		return {S::Warn, tr("Shader cache: hints not imported"), tr("Shaders page → Import hints… first; PLAY waits for it.")};
-	} else if (setup == 1 && PrecompiledPercent(g_precompile_progress.value(title_id)) != 100) {
+	} else if (setup == 1 && percent != 100) {
 		return {S::Warn, tr("Shader cache: precompile not finished"), tr("Let the precompile finish; PLAY waits for it.")};
 	}
-	const int   percent  = PrecompiledPercent(g_precompile_progress.value(title_id));
 	if (percent == 100) {
-		return {S::Ok, tr("Shader cache: precompiled"), tr("As of the last precompile.")};
+		return {S::Ok, tr("Shader cache: precompiled"), tr("As of the last saved precompile.")};
 	}
 	if (percent >= 0) {
 		return {S::Warn, tr("Shader cache: %1% precompiled").arg(percent),
@@ -1160,6 +1493,106 @@ void MainDialogPrivate::SetPlayDark(bool dark) {
 	m_ui->widget->SetDark(dark);
 }
 
+static bool HasNvngxDlssDll(const QString& dir_path) {
+	const auto trimmed = dir_path.trimmed();
+	if (trimmed.isEmpty()) {
+		return false;
+	}
+	const QDir dir(trimmed);
+	if (!dir.exists()) {
+		return false;
+	}
+	if (QFileInfo::exists(dir.filePath(QStringLiteral("nvngx_dlss.dll")))) {
+		return true;
+	}
+	const auto matches = dir.entryList({QStringLiteral("nvngx_dlss.dll")}, QDir::Files);
+	return !matches.isEmpty();
+}
+
+struct StreamlineCheckResult {
+	QString     resolved_bin_dir;
+	bool        dir_exists = false;
+	bool        fg_ready   = false;
+	bool        sr_ready   = false;
+	QStringList missing_fg;
+	QStringList missing_sr;
+};
+
+static StreamlineCheckResult InspectStreamlineDirUi(const QString& dir_path) {
+	static const QStringList kReqFg = {
+	    QStringLiteral("sl.interposer.dll"), QStringLiteral("sl.common.dll"),
+	    QStringLiteral("sl.dlss_g.dll"),     QStringLiteral("sl.reflex.dll"),
+	    QStringLiteral("sl.pcl.dll"),        QStringLiteral("nvngx_dlssg.dll"),
+	};
+	static const QStringList kOptSr = {
+	    QStringLiteral("sl.dlss.dll"), QStringLiteral("nvngx_dlss.dll"),
+	};
+	StreamlineCheckResult res;
+	const auto            trimmed = dir_path.trimmed();
+	if (trimmed.isEmpty()) {
+		res.missing_fg = kReqFg;
+		res.missing_sr = kOptSr;
+		return res;
+	}
+	const QDir input(trimmed);
+	if (!input.exists()) {
+		res.resolved_bin_dir = QDir::cleanPath(trimmed);
+		res.missing_fg       = kReqFg;
+		res.missing_sr       = kOptSr;
+		return res;
+	}
+	res.dir_exists = true;
+	QDir bin_dir   = input;
+	if (!QFileInfo::exists(input.filePath(QStringLiteral("sl.interposer.dll")))) {
+		const QDir nested(input.filePath(QStringLiteral("bin/x64")));
+		if (nested.exists()) {
+			bin_dir = nested;
+		}
+	}
+	res.resolved_bin_dir = QDir::cleanPath(bin_dir.absolutePath());
+	for (const auto& dll: kReqFg) {
+		if (!QFileInfo::exists(bin_dir.filePath(dll))) {
+			res.missing_fg << dll;
+		}
+	}
+	for (const auto& dll: kOptSr) {
+		if (!QFileInfo::exists(bin_dir.filePath(dll))) {
+			res.missing_sr << dll;
+		}
+	}
+	res.fg_ready = res.missing_fg.isEmpty();
+	res.sr_ready = res.fg_ready && res.missing_sr.isEmpty();
+	return res;
+}
+
+static QString DlssFgMultEnvValue(Configuration::DlssFgMode mode) {
+	switch (mode) {
+		case Configuration::DlssFgMode::X2: return QStringLiteral("2");
+		case Configuration::DlssFgMode::X3: return QStringLiteral("3");
+		case Configuration::DlssFgMode::X4: return QStringLiteral("4");
+		default: return QStringLiteral("0");
+	}
+}
+
+static QString NvidiaReflexEnvValue(Configuration::NvidiaReflexMode mode) {
+	switch (mode) {
+		case Configuration::NvidiaReflexMode::On: return QStringLiteral("on");
+		case Configuration::NvidiaReflexMode::Boost: return QStringLiteral("boost");
+		default: return QStringLiteral("off");
+	}
+}
+
+static QString DlssQualityEnvValue(Configuration::DlssQuality quality) {
+	switch (quality) {
+		case Configuration::DlssQuality::Auto:        return QStringLiteral("auto");
+		case Configuration::DlssQuality::Quality:     return QStringLiteral("quality");
+		case Configuration::DlssQuality::Balanced:    return QStringLiteral("balanced");
+		case Configuration::DlssQuality::Performance: return QStringLiteral("performance");
+		case Configuration::DlssQuality::Dlaa:        return QStringLiteral("dlaa");
+	}
+	return QStringLiteral("auto");
+}
+
 // The Play page: the selected game, its checks and the status line of the bottom bar.
 void MainDialogPrivate::UpdatePlaySummary(const ConfigurationItem* item) {
 	UpdateChecks(item);
@@ -1200,32 +1633,49 @@ void MainDialogPrivate::UpdatePlaySummary(const ConfigurationItem* item) {
 	                            ? tr("Auto (monitor)")
 	                            : EnumToText(info->screen_resolution).replace(QLatin1Char('x'), QChar(0x00D7));
 	auto       status     = resolution + QStringLiteral(" · ") + (info->fullscreen_enabled ? tr("full screen") : tr("window")) +
+#ifdef KYTY_ENABLE_DLSS_NGX
+	                 (info->upscaler_mode == Configuration::UpscalerMode::Dlss &&
+	                          ((info->dlss_fg_mode != Configuration::DlssFgMode::Off &&
+	                            InspectStreamlineDirUi(info->streamline_dir).sr_ready) ||
+	                           (info->dlss_fg_mode == Configuration::DlssFgMode::Off &&
+	                            HasNvngxDlssDll(info->dlss_dll_dir)))
+	                      ? tr(" · DLSS")
+	                      : tr(" · FSR3")) +
+#else
+	                 tr(" · FSR3") +
+#endif
 	                 (info->tessellation_enabled ? tr(" · tessellation on") : tr(" · tessellation off"));
+	if (info->dlss_fg_mode != Configuration::DlssFgMode::Off &&
+	    InspectStreamlineDirUi(info->streamline_dir).fg_ready) {
+		status += tr(" · DLSS FG %1×").arg(DlssFgMultEnvValue(info->dlss_fg_mode));
+	}
+	if (info->nvidia_reflex_mode != Configuration::NvidiaReflexMode::Off) {
+		status += tr(" · Reflex %1").arg(info->nvidia_reflex_mode == Configuration::NvidiaReflexMode::Boost
+		                                     ? tr("Boost")
+		                                     : tr("On"));
+	}
 	if (info->overlay_enabled) {
 		status += tr(" · overlay");
 	}
-	if (const int percent = PrecompiledPercent(g_precompile_progress.value(game_info.title_id)); percent >= 0) {
+	if (const int percent = ConfirmedPrecompiledPercent(item); percent >= 0) {
 		status += tr(" · cache %1%").arg(percent);
 	}
 	m_ui->play_status->setText(status);
 }
 
-// Display and Graphics: the selected game's own settings when it has them, else the global ones.
+// Display & Graphics and Controls: unified settings for the Ghost of Yōtei fork.
 void MainDialogPrivate::LoadSettingsPages() {
-	const auto* item    = m_ui->widget->GetSelectedItem();
 	const auto* info    = m_ui->widget->EditableConfiguration();
-	auto        eyebrow = tr("Settings · all games");
-	if (item != nullptr && m_ui->widget->EditsGameSettings()) {
-		const auto game = item->GetInfo().title_id.isEmpty() ? item->GetInfo().name : item->GetInfo().title_id;
-		eyebrow         = tr("Settings · %1 only").arg(game);
-	}
-	m_ui->display_eyebrow->setText(eyebrow.toUpper());
-	m_ui->graphics_eyebrow->setText(eyebrow.toUpper());
+	const auto  eyebrow = QString::fromUtf8("SETTINGS \xC2\xB7 GHOST OF Y\xC5\x8CTEI");
+	m_ui->display_eyebrow->setText(eyebrow);
 
 	const QSignalBlocker block_resolution(m_ui->display_resolution);
 	const QSignalBlocker block_fullscreen(m_ui->display_fullscreen);
 	const QSignalBlocker block_present(m_ui->display_present);
 	const QSignalBlocker block_overlay(m_ui->display_overlay);
+	const QSignalBlocker block_upscaler(m_ui->display_upscaler);
+	const QSignalBlocker block_dlss_dir(m_ui->dlss_dll_dir);
+	const QSignalBlocker block_dlss_quality(m_ui->dlss_quality);
 	const QSignalBlocker block_tessellation(m_ui->graphics_tessellation);
 	const QSignalBlocker block_gpu(m_ui->graphics_gpu);
 
@@ -1247,6 +1697,45 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->display_overlay->addItem(tr("On"), true);
 	m_ui->display_overlay->setCurrentIndex(info->overlay_enabled ? 1 : 0);
 
+	m_ui->display_upscaler->clear();
+	m_ui->display_upscaler->addItem(tr("FSR3 (default)"), QStringLiteral("Fsr3"));
+#ifdef KYTY_ENABLE_DLSS_NGX
+	m_ui->display_upscaler->addItem(tr("DLSS (NVIDIA RTX)"), QStringLiteral("Dlss"));
+	m_ui->display_upscaler->setCurrentIndex(
+	    std::max(0, m_ui->display_upscaler->findData(EnumToText(info->upscaler_mode))));
+#else
+	// This build does not provide the NGX bridge.
+	m_ui->display_upscaler->setCurrentIndex(0);
+#endif
+	m_ui->dlss_dll_dir->setText(QDir::toNativeSeparators(info->dlss_dll_dir));
+
+	m_ui->dlss_quality->clear();
+	m_ui->dlss_quality->addItem(tr("Auto"), QStringLiteral("Auto"));
+	m_ui->dlss_quality->addItem(tr("Quality"), QStringLiteral("Quality"));
+	m_ui->dlss_quality->addItem(tr("Balanced"), QStringLiteral("Balanced"));
+	m_ui->dlss_quality->addItem(tr("Performance"), QStringLiteral("Performance"));
+	m_ui->dlss_quality->addItem(tr("DLAA"), QStringLiteral("Dlaa"));
+	m_ui->dlss_quality->setCurrentIndex(
+	    std::max(0, m_ui->dlss_quality->findData(EnumToText(info->dlss_quality))));
+	UpdateDlssStatus();
+
+	m_ui->dlss_fg_mode->clear();
+	m_ui->dlss_fg_mode->addItem(tr("Off"), QStringLiteral("Off"));
+	m_ui->dlss_fg_mode->addItem(tr("2× (RTX 40/50)"), QStringLiteral("X2"));
+	m_ui->dlss_fg_mode->addItem(tr("3× (RTX 50)"), QStringLiteral("X3"));
+	m_ui->dlss_fg_mode->addItem(tr("4× (RTX 50)"), QStringLiteral("X4"));
+	m_ui->dlss_fg_mode->setCurrentIndex(
+	    std::max(0, m_ui->dlss_fg_mode->findData(EnumToText(info->dlss_fg_mode))));
+	m_ui->streamline_dir->setText(QDir::toNativeSeparators(info->streamline_dir));
+
+	m_ui->nvidia_reflex_mode->clear();
+	m_ui->nvidia_reflex_mode->addItem(tr("Off"), QStringLiteral("Off"));
+	m_ui->nvidia_reflex_mode->addItem(tr("On"), QStringLiteral("On"));
+	m_ui->nvidia_reflex_mode->addItem(tr("On + Boost"), QStringLiteral("Boost"));
+	m_ui->nvidia_reflex_mode->setCurrentIndex(
+	    std::max(0, m_ui->nvidia_reflex_mode->findData(EnumToText(info->nvidia_reflex_mode))));
+	UpdateStreamlineStatus();
+
 	m_ui->graphics_tessellation->setChecked(info->tessellation_enabled);
 	const auto& gpus = HostInfo::Gpus();
 	m_ui->graphics_gpu->clear();
@@ -1267,21 +1756,109 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->display_hide_cursor->setChecked(info->hide_cursor_enabled);
 	m_ui->display_skip_notice->setChecked(info->skip_notice_screen);
 
-	m_ui->controls_eyebrow->setText(tr("Settings · all games").toUpper());
+	m_ui->controls_eyebrow->setText(eyebrow);
 	const auto& global_cfg = m_ui->widget->GlobalConfiguration();
 	const QSignalBlocker block_vib(m_ui->controls_vibration);
+	const QSignalBlocker block_vib_spin(m_ui->controls_vibration_value);
 	const QSignalBlocker block_spk(m_ui->controls_speaker_volume);
+	const QSignalBlocker block_spk_spin(m_ui->controls_speaker_volume_value);
 	const QSignalBlocker block_lbar(m_ui->controls_lightbar_color);
 	const QSignalBlocker block_mic(m_ui->controls_mic_device);
 	m_ui->controls_vibration->setValue(global_cfg.controller.vibration_intensity);
-	m_ui->controls_vibration_value->setText(QString::number(global_cfg.controller.vibration_intensity) + QLatin1Char('%'));
+	m_ui->controls_vibration_value->setValue(global_cfg.controller.vibration_intensity);
 	m_ui->controls_speaker_volume->setValue(global_cfg.controller.speaker_volume);
-	m_ui->controls_speaker_volume_value->setText(QString::number(global_cfg.controller.speaker_volume) + QLatin1Char('%'));
+	m_ui->controls_speaker_volume_value->setValue(global_cfg.controller.speaker_volume);
 	m_ui->controls_lightbar_color->setText(global_cfg.controller.color);
 	m_ui->controls_mic_device->setText(global_cfg.audio_input_device);
 	if (m_mapping_widget != nullptr) {
 		m_mapping_widget->SetMapping(global_cfg.host_input_mapping);
 	}
+}
+
+void MainDialogPrivate::UpdateDlssStatus() {
+	const bool is_dlss = m_ui->display_upscaler->currentData().toString() == QLatin1String("Dlss");
+	m_ui->dlss_settings_container->setVisible(is_dlss);
+	if (!is_dlss) {
+		return;
+	}
+	const auto dir = m_ui->dlss_dll_dir->text().trimmed();
+	if (dir.isEmpty()) {
+		m_ui->dlss_status_icon->SetStatus(StatusIcon::Status::Warn);
+		m_ui->dlss_status_label->setText(
+		    tr("Select a DLSS folder. Until then, the game will use FSR 3."));
+	} else if (HasNvngxDlssDll(dir)) {
+		m_ui->dlss_status_icon->SetStatus(StatusIcon::Status::Ok);
+		m_ui->dlss_status_label->setText(tr("DLSS is ready."));
+	} else {
+		m_ui->dlss_status_icon->SetStatus(StatusIcon::Status::Error);
+		m_ui->dlss_status_label->setText(
+		    tr("DLSS was not found here. The game will use FSR 3."));
+	}
+}
+
+void MainDialogPrivate::BrowseDlssFolder() {
+	const auto current = m_ui->dlss_dll_dir->text().trimmed();
+	const auto start   = !current.isEmpty() && QDir(current).exists() ? current : QDir::homePath();
+	const auto dir     = QFileDialog::getExistingDirectory(m_main_dialog, tr("Choose the DLSS folder"), start);
+	if (dir.isEmpty()) {
+		return;
+	}
+	m_ui->dlss_dll_dir->setText(QDir::toNativeSeparators(dir));
+	m_ui->widget->EditableConfiguration()->dlss_dll_dir = QDir::cleanPath(dir);
+	m_ui->widget->CommitSettings();
+	UpdateDlssStatus();
+}
+
+void MainDialogPrivate::UpdateStreamlineStatus() {
+	const bool fg_on = m_ui->dlss_fg_mode->currentData().toString() != QLatin1String("Off");
+	m_ui->streamline_settings_container->setVisible(fg_on);
+	if (!fg_on) {
+		return;
+	}
+	const auto dir = m_ui->streamline_dir->text().trimmed();
+	if (dir.isEmpty()) {
+		m_ui->streamline_status_icon->SetStatus(StatusIcon::Status::Warn);
+		m_ui->streamline_status_label->setText(
+		    tr("Select your NVIDIA Streamline folder to use frame generation."));
+		return;
+	}
+	const auto sl = InspectStreamlineDirUi(dir);
+	if (!sl.dir_exists) {
+		m_ui->streamline_status_icon->SetStatus(StatusIcon::Status::Error);
+		m_ui->streamline_status_label->setText(tr("Selected folder does not exist."));
+	} else if (!sl.fg_ready) {
+		m_ui->streamline_status_icon->SetStatus(StatusIcon::Status::Error);
+		m_ui->streamline_status_label->setText(
+		    tr("Some required files are missing. Select the complete NVIDIA Streamline folder."));
+	} else if (m_ui->display_upscaler->currentData().toString() == QLatin1String("Dlss") && !sl.sr_ready) {
+		m_ui->streamline_status_icon->SetStatus(StatusIcon::Status::Warn);
+		m_ui->streamline_status_label->setText(
+		    tr("Frame generation and Reflex are ready. DLSS upscaling is unavailable, so the game will use FSR 3."));
+	} else if (sl.sr_ready) {
+		m_ui->streamline_status_icon->SetStatus(StatusIcon::Status::Ok);
+		m_ui->streamline_status_label->setText(
+		    tr("Frame generation, Reflex and DLSS upscaling are ready in %1.")
+		        .arg(QDir::toNativeSeparators(sl.resolved_bin_dir)));
+	} else {
+		m_ui->streamline_status_icon->SetStatus(StatusIcon::Status::Ok);
+		m_ui->streamline_status_label->setText(
+		    tr("Frame generation and Reflex are ready in %1.")
+		        .arg(QDir::toNativeSeparators(sl.resolved_bin_dir)));
+	}
+}
+
+void MainDialogPrivate::BrowseStreamlineFolder() {
+	const auto current = m_ui->streamline_dir->text().trimmed();
+	const auto start   = !current.isEmpty() && QDir(current).exists() ? current : QDir::homePath();
+	const auto dir     = QFileDialog::getExistingDirectory(
+	    m_main_dialog, tr("Choose the unpacked NVIDIA Streamline folder"), start);
+	if (dir.isEmpty()) {
+		return;
+	}
+	m_ui->streamline_dir->setText(QDir::toNativeSeparators(dir));
+	m_ui->widget->EditableConfiguration()->streamline_dir = QDir::cleanPath(dir);
+	m_ui->widget->CommitSettings();
+	UpdateStreamlineStatus();
 }
 
 void MainDialogPrivate::ConnectSettingsPages() {
@@ -1294,7 +1871,15 @@ void MainDialogPrivate::ConnectSettingsPages() {
 		apply([this](Configuration& info) {
 			info.screen_resolution =
 			    TextToEnum<Configuration::Resolution>(m_ui->display_resolution->currentData().toString());
+			SyncDirect1440Plan(info);
 		});
+		if (m_experimental_widget != nullptr) {
+			const auto* item = m_ui->widget->GetSelectedItem();
+			if (item != nullptr) {
+				const auto cfg = m_ui->widget->CreateConfiguration(*item);
+				m_experimental_widget->Refresh(item, EffectiveDisplayResolution(*cfg));
+			}
+		}
 	});
 	connect(m_ui->display_fullscreen, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.fullscreen_enabled = checked; }); });
@@ -1305,6 +1890,47 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	});
 	connect(m_ui->display_overlay, &QComboBox::activated, this, [this, apply](int) {
 		apply([this](Configuration& info) { info.overlay_enabled = m_ui->display_overlay->currentData().toBool(); });
+	});
+	connect(m_ui->display_upscaler, &QComboBox::activated, this, [this, apply](int) {
+		apply([this](Configuration& info) {
+			info.upscaler_mode =
+			    TextToEnum<Configuration::UpscalerMode>(m_ui->display_upscaler->currentData().toString());
+		});
+		UpdateDlssStatus();
+		UpdateStreamlineStatus();
+	});
+	connect(m_ui->dlss_dll_dir, &QLineEdit::textChanged, this, [this](const QString&) { UpdateDlssStatus(); });
+	connect(m_ui->dlss_dll_dir, &QLineEdit::editingFinished, this, [this, apply]() {
+		const auto path = QDir::cleanPath(m_ui->dlss_dll_dir->text().trimmed());
+		apply([path](Configuration& info) { info.dlss_dll_dir = path == QLatin1String(".") ? QString() : path; });
+		UpdateDlssStatus();
+	});
+	connect(m_ui->dlss_browse_button, &QPushButton::clicked, this, &MainDialogPrivate::BrowseDlssFolder);
+	connect(m_ui->dlss_quality, &QComboBox::activated, this, [this, apply](int) {
+		apply([this](Configuration& info) {
+			info.dlss_quality =
+			    TextToEnum<Configuration::DlssQuality>(m_ui->dlss_quality->currentData().toString());
+		});
+	});
+	connect(m_ui->dlss_fg_mode, &QComboBox::activated, this, [this, apply](int) {
+		apply([this](Configuration& info) {
+			info.dlss_fg_mode =
+			    TextToEnum<Configuration::DlssFgMode>(m_ui->dlss_fg_mode->currentData().toString());
+		});
+		UpdateStreamlineStatus();
+	});
+	connect(m_ui->streamline_dir, &QLineEdit::textChanged, this, [this](const QString&) { UpdateStreamlineStatus(); });
+	connect(m_ui->streamline_dir, &QLineEdit::editingFinished, this, [this, apply]() {
+		const auto path = QDir::cleanPath(m_ui->streamline_dir->text().trimmed());
+		apply([path](Configuration& info) { info.streamline_dir = path == QLatin1String(".") ? QString() : path; });
+		UpdateStreamlineStatus();
+	});
+	connect(m_ui->streamline_browse_button, &QPushButton::clicked, this, &MainDialogPrivate::BrowseStreamlineFolder);
+	connect(m_ui->nvidia_reflex_mode, &QComboBox::activated, this, [this, apply](int) {
+		apply([this](Configuration& info) {
+			info.nvidia_reflex_mode =
+			    TextToEnum<Configuration::NvidiaReflexMode>(m_ui->nvidia_reflex_mode->currentData().toString());
+		});
 	});
 	connect(m_ui->graphics_tessellation, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.tessellation_enabled = checked; }); });
@@ -1318,16 +1944,34 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	connect(m_ui->display_skip_notice, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.skip_notice_screen = checked; }); });
 
-	connect(m_ui->controls_vibration, &QSlider::valueChanged, this, [this](int value) {
-		m_ui->controls_vibration_value->setText(QString::number(value) + QLatin1Char('%'));
-		m_ui->widget->GlobalConfiguration().controller.vibration_intensity = value;
+	const auto set_vibration = [this](int value) {
+		const int clamped = std::clamp(value, 0, 100);
+		{
+			const QSignalBlocker b1(m_ui->controls_vibration);
+			const QSignalBlocker b2(m_ui->controls_vibration_value);
+			m_ui->controls_vibration->setValue(clamped);
+			m_ui->controls_vibration_value->setValue(clamped);
+		}
+		m_ui->widget->GlobalConfiguration().controller.vibration_intensity = clamped;
 		m_ui->widget->WriteSettings();
-	});
-	connect(m_ui->controls_speaker_volume, &QSlider::valueChanged, this, [this](int value) {
-		m_ui->controls_speaker_volume_value->setText(QString::number(value) + QLatin1Char('%'));
-		m_ui->widget->GlobalConfiguration().controller.speaker_volume = value;
+	};
+	connect(m_ui->controls_vibration, &QSlider::valueChanged, this, set_vibration);
+	connect(m_ui->controls_vibration_value, qOverload<int>(&QSpinBox::valueChanged), this, set_vibration);
+
+	const auto set_speaker_volume = [this](int value) {
+		const int clamped = std::clamp(value, 0, 100);
+		{
+			const QSignalBlocker b1(m_ui->controls_speaker_volume);
+			const QSignalBlocker b2(m_ui->controls_speaker_volume_value);
+			m_ui->controls_speaker_volume->setValue(clamped);
+			m_ui->controls_speaker_volume_value->setValue(clamped);
+		}
+		m_ui->widget->GlobalConfiguration().controller.speaker_volume = clamped;
 		m_ui->widget->WriteSettings();
-	});
+	};
+	connect(m_ui->controls_speaker_volume, &QSlider::valueChanged, this, set_speaker_volume);
+	connect(m_ui->controls_speaker_volume_value, qOverload<int>(&QSpinBox::valueChanged), this, set_speaker_volume);
+
 	connect(m_ui->controls_lightbar_color, &QLineEdit::editingFinished, this, [this]() {
 		const QColor c(m_ui->controls_lightbar_color->text().trimmed());
 		const QString norm = c.isValid() ? c.name(QColor::HexRgb) : QString{};
@@ -1393,8 +2037,18 @@ QList<BugReport::File> MainDialogPrivate::BugReportFiles() const {
 		s << "\nGame: " << game.name << " (" << game.title_id << "), version " << game.gameVersion << ", firmware "
 		  << game.firmwareVer << "\n";
 		s << "Game folder: " << QDir::toNativeSeparators(game.basedir) << "\n";
-		s << "Settings (" << (game.custom_settings ? "the game's own" : "global") << "): "
+		s << "Settings: "
 		  << EnumToText(info->screen_resolution) << ", " << (info->fullscreen_enabled ? "full screen" : "window")
+		  << ", upscaler " << EnumToText(info->upscaler_mode)
+		  << (info->upscaler_mode == Configuration::UpscalerMode::Dlss
+		          ? QStringLiteral(" (quality=%1, dll_found=%2)")
+		                .arg(DlssQualityEnvValue(info->dlss_quality),
+		                     HasNvngxDlssDll(info->dlss_dll_dir) ? QStringLiteral("yes") : QStringLiteral("no"))
+		          : QString())
+		  << ", dlss_fg " << EnumToText(info->dlss_fg_mode)
+		  << " (sl_fg_ready=" << (InspectStreamlineDirUi(info->streamline_dir).fg_ready ? "yes" : "no")
+		  << ", sl_sr_ready=" << (InspectStreamlineDirUi(info->streamline_dir).sr_ready ? "yes" : "no")
+		  << "), reflex " << EnumToText(info->nvidia_reflex_mode)
 		  << ", tessellation " << (info->tessellation_enabled ? "on" : "off") << ", overlay "
 		  << (info->overlay_enabled ? "on" : "off") << ", present mode " << EnumToText(info->present_mode) << ", gpu "
 		  << (info->gpu_index < 0 ? QStringLiteral("auto") : QString::number(info->gpu_index)) << "\n";
@@ -1474,7 +2128,84 @@ void MainDialogPrivate::SaveScreenshots(const QString& dir) {
 		grab(m_main_dialog, QStringLiteral("play-hover"));
 	}
 	save(PAGE_DISPLAY, QStringLiteral("display"));
-	save(PAGE_GRAPHICS, QStringLiteral("graphics"));
+	{
+		// Capture real open QComboBox popup over Display & Graphics to verify styling and downward placement.
+		ShowPage(PAGE_DISPLAY);
+		m_main_dialog->show();
+		m_main_dialog->raise();
+		m_main_dialog->activateWindow();
+		QApplication::processEvents();
+		QApplication::processEvents();
+		auto* combo = m_ui->display_resolution;
+		combo->showPopup();
+		QWidget* popup = combo->view() != nullptr ? combo->view()->window() : nullptr;
+		const bool popup_separate = (popup != nullptr && popup != m_main_dialog->window());
+		if (popup_separate) {
+			// Avoid processEvents() here: WM_ACTIVATEAPP(FALSE) in non-foreground ScheduledTask closes Qt::Popup.
+			popup->ensurePolished();
+			QCoreApplication::sendPostedEvents(popup, 0);
+			if (combo->view() != nullptr) {
+				combo->view()->ensurePolished();
+				QCoreApplication::sendPostedEvents(combo->view(), 0);
+			}
+		}
+		const bool popup_visible  = (popup_separate && popup->isVisible());
+		QImage image(m_main_dialog->size(), QImage::Format_ARGB32_Premultiplied);
+		image.setDevicePixelRatio(1.0);
+		m_main_dialog->render(&image);
+		const QPoint combo_tl = combo->mapToGlobal(QPoint(0, 0));
+		const QPoint popup_tl = popup_separate ? popup->mapToGlobal(QPoint(0, 0)) : QPoint(-1, -1);
+		const int below = popup_separate && popup_tl.y() >= combo_tl.y() + combo->height() - 4 ? 1 : 0;
+		const QString geom_line = QStringLiteral(
+		    "COMBO_POPUP_GEOM combo=(%1,%2 %3x%4) popup=(%5,%6 %7x%8) separate=%9 visible=%10 below=%11 view_obj=%12 popup_obj=%13 count=%14\n")
+		    .arg(combo_tl.x()).arg(combo_tl.y()).arg(combo->width()).arg(combo->height())
+		    .arg(popup_tl.x()).arg(popup_tl.y())
+		    .arg(popup_separate ? popup->width() : 0).arg(popup_separate ? popup->height() : 0)
+		    .arg(popup_separate ? 1 : 0).arg(popup_visible ? 1 : 0).arg(below)
+		    .arg(combo->view() != nullptr ? combo->view()->objectName() : QStringLiteral("<null>"))
+		    .arg(popup != nullptr ? popup->objectName() : QStringLiteral("<null>"))
+		    .arg(combo->count());
+		std::fprintf(stderr, "%s", geom_line.toUtf8().constData());
+		std::fflush(stderr);
+		if (QFile gf(QDir(dir).filePath(QStringLiteral("combo-popup-geom.txt"))); gf.open(QIODevice::WriteOnly | QIODevice::Text)) {
+			gf.write(geom_line.toUtf8());
+		}
+		if (popup_separate && popup->width() > 0 && popup->height() > 0) {
+			if (auto* l = popup->layout(); l != nullptr) {
+				l->activate();
+			}
+			QImage popup_img(popup->size(), QImage::Format_ARGB32_Premultiplied);
+			popup_img.fill(Qt::transparent);
+			popup_img.setDevicePixelRatio(1.0);
+			popup->render(&popup_img);
+			popup_img.save(QDir(dir).filePath(QStringLiteral("launcher-display-combo-popup.png")));
+			const QPoint rel = m_main_dialog->mapFromGlobal(popup_tl);
+			QPainter     painter(&image);
+			painter.drawImage(rel, popup_img);
+		}
+		image.save(QDir(dir).filePath(QStringLiteral("launcher-display-combo-open.png")));
+		combo->hidePopup();
+		QApplication::processEvents();
+	}
+	save(PAGE_MODS, QStringLiteral("mods"));
+	if (m_experimental_page_index >= 0 && m_experimental_widget != nullptr) {
+		m_experimental_widget->SetCurrentSubtab(0);
+		m_experimental_widget->SetFirstSpoilerExpanded(false);
+		save(m_experimental_page_index, QStringLiteral("experimental-graphics"));
+		m_experimental_widget->SetFirstSpoilerExpanded(true);
+		save(m_experimental_page_index, QStringLiteral("experimental-graphics-spoiler"));
+		m_experimental_widget->SetFirstSpoilerExpanded(false);
+		m_experimental_widget->SetCurrentSubtab(1);
+		save(m_experimental_page_index, QStringLiteral("experimental-cutscenes"));
+		m_experimental_widget->SetCurrentSubtab(2);
+		save(m_experimental_page_index, QStringLiteral("experimental-cloth"));
+		m_experimental_widget->SetCurrentSubtab(3);
+		save(m_experimental_page_index, QStringLiteral("experimental-fabric"));
+		m_experimental_widget->SetCurrentSubtab(4);
+		save(m_experimental_page_index, QStringLiteral("experimental-particles"));
+		m_experimental_widget->SetCurrentSubtab(5);
+		save(m_experimental_page_index, QStringLiteral("experimental-diagnostics"));
+	}
 	save(PAGE_SHADERS, QStringLiteral("shaders"));
 	m_ui->precompile_progress->setVisible(true);
 	m_ui->precompile_pause_button->setVisible(true);
@@ -1566,7 +2297,8 @@ void MainDialogPrivate::FindInterpreter() {
 
 		if (lines.count() >= 2) {
 			m_emulator_version = lines.at(0).startsWith("exe_name") ? lines.at(1) : lines.at(0);
-			m_ui->row_version_description->setText(tr("by damaLama487 · emulator build %1").arg(m_emulator_version));
+			m_ui->row_version_description->setText(
+			    tr("by %1 · emulator build %2").arg(QString::fromLatin1(FORK_AUTHOR), m_emulator_version));
 		} else {
 			m_emulator = Emulator::NoAnswer;
 		}
@@ -1575,7 +2307,14 @@ void MainDialogPrivate::FindInterpreter() {
 	// Without a working emulator the launcher stays open: Checks says what is wrong, PLAY and Precompile are off.
 	const bool found = m_emulator == Emulator::Found;
 	m_interpreter    = found ? m_emulator_path : QString();
-	m_ui->widget->SetRuntimeDirectory(found ? QFileInfo(m_emulator_path).absolutePath() : QApplication::applicationDirPath());
+	const QString runtime_dir =
+	    found ? QFileInfo(m_emulator_path).absolutePath() : QApplication::applicationDirPath();
+	m_ui->widget->SetRuntimeDirectory(runtime_dir);
+#ifdef KYTY_LAUNCHER_DEV_PAGE
+	if (m_dev_saves != nullptr) {
+		m_dev_saves->SetRuntimeDir(runtime_dir);
+	}
+#endif
 	m_ui->label_Interpreter->setText(found ? QDir::toNativeSeparators(m_emulator_path) : EmulatorCheck()->title);
 	m_ui->label_settings_file->setText(m_ui->widget->GetSettingsFile());
 	m_ui->label_log_folder->setText(found ? QDir::toNativeSeparators(LogDir()) : QStringLiteral("—"));
@@ -1834,8 +2573,9 @@ void MainDialog::RunInterpreter(QProcess* process, const Configuration& info) {
 	for (const auto& arg: args) {
 		command += QStringLiteral(" \"") + arg + QLatin1Char('"');
 	}
-	const auto log_file = m_p->StartRunLog(command);
-	process->setProcessEnvironment(m_p->GameEnvironment(info));
+	const auto env      = m_p->GameEnvironment(info);
+	const auto log_file = m_p->StartRunLog(command, env);
+	process->setProcessEnvironment(env);
 
 #ifdef __linux__
 	auto bash_file_name = dir.filePath(KYTY_BASH_FILE);
@@ -1902,28 +2642,263 @@ void MainDialog::RunInterpreter(QProcess* process, const Configuration& info) {
 	process->waitForFinished(100);
 }
 
-QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info) const {
-	auto env = QProcessEnvironment::systemEnvironment();
-	if (!g_precompile_on_start) {
+QSize MainDialogPrivate::EffectiveDisplayResolution(const Configuration& info) const {
+	switch (info.screen_resolution) {
+	case Configuration::Resolution::R1280X720:  return QSize(1280, 720);
+	case Configuration::Resolution::R1920X1080: return QSize(1920, 1080);
+	case Configuration::Resolution::R2560X1440: return QSize(2560, 1440);
+	case Configuration::Resolution::R3840X2160: return QSize(3840, 2160);
+	case Configuration::Resolution::Auto:
+	default:
+		if (const auto* screen = m_main_dialog != nullptr ? m_main_dialog->screen() : QGuiApplication::primaryScreen();
+		    screen != nullptr) {
+			const auto dpr = screen->devicePixelRatio();
+			const auto sz  = screen->size();
+			return QSize(qRound(sz.width() * dpr), qRound(sz.height() * dpr));
+		}
+		return QSize(3840, 2160);
+	}
+}
+
+void MainDialogPrivate::SyncDirect1440Plan(const Configuration& info) const {
+	const auto* item = m_ui->widget->GetSelectedItem();
+	if (item == nullptr) return;
+	const auto title_id = item->GetInfo().title_id.trimmed().toUpper();
+	const auto version  = item->GetInfo().gameVersion.trimmed();
+	if (title_id != QLatin1String("PPSA26344") || version != QLatin1String("02.002.000")) return;
+	const auto path = Cheats::PlanPath(title_id);
+	QByteArray existing_data;
+	if (QFile f(path); f.open(QIODevice::ReadOnly)) {
+		existing_data = f.readAll();
+	} else {
+		return;
+	}
+	const auto root    = QJsonDocument::fromJson(existing_data).object();
+	const auto catalog = ModsCatalog(title_id, version);
+	const auto updated = ExperimentalGraphicsWidget::ApplyDirect1440State(root, catalog, EffectiveDisplayResolution(info));
+	if (updated == root) return;
+	(void)Cheats::SaveDocument(path, QJsonDocument(updated), existing_data);
+}
+
+static void ClearDetailedLogs(QProcessEnvironment& env) {
+	for (const char* key: {"KYTY_TRACE_PERF", "KYTY_TRACE_FRAMETIME", "KYTY_TRACE_GPU_TIME",
+	                       "KYTY_DETAIL_RESOURCES", "KYTY_WG_R8_LOG", "KYTY_BAR_STATS", "KYTY_SHADOW_WATCH",
+	                       "KYTY_TRACE_GPU_TIME_MARKERS", "KYTY_TRACE_PERF_SAMPLE", "KYTY_SHADOW_WATCH_TEST"})
+		env.remove(QString::fromLatin1(key));
+}
+static void ApplyPrecompileEnvironment(QProcessEnvironment* precompile_env, const Configuration& info,
+                                       const QStringList& extra) {
+	if (precompile_env && info.title_id == QLatin1String("PPSA26344") && info.gameVersion == QLatin1String("02.002.000"))
+		ClearDetailedLogs(*precompile_env);
+	if (precompile_env == nullptr || extra.contains(QStringLiteral("--export-hints"))) return;
+	if (!precompile_env->contains(QStringLiteral("KYTY_PRECOMPILE_SYNTH_DEFAULT_SPEC"))) {
+		precompile_env->insert(QStringLiteral("KYTY_PRECOMPILE_SYNTH_DEFAULT_SPEC"), QStringLiteral("1"));
+	}
+	if (!precompile_env->contains(QStringLiteral("KYTY_PRECOMPILE_SOFT_FAIL"))) {
+		precompile_env->insert(QStringLiteral("KYTY_PRECOMPILE_SOFT_FAIL"), QStringLiteral("1"));
+	}
+	if (!precompile_env->contains(QStringLiteral("KYTY_PRECOMPILE_MAX_SPIRV_WORDS"))) {
+		const bool yotei = info.title_id.trimmed().toUpper() == QLatin1String("PPSA26344") &&
+		                   info.gameVersion.trimmed() == QLatin1String("02.002.000");
+		precompile_env->insert(QStringLiteral("KYTY_PRECOMPILE_MAX_SPIRV_WORDS"),
+		                       yotei ? QStringLiteral("800000") : QStringLiteral("350000"));
+	}
+	// Offline precompile builds the driver cache only: disable live game scene/hot preload.
+	precompile_env->insert(QStringLiteral("KYTY_PSO_SCENE_PRELOAD"), QStringLiteral("0"));
+	precompile_env->insert(QStringLiteral("KYTY_PSO_HOT_PRELOAD"), QStringLiteral("0"));
+}
+
+static QProcessEnvironment BuildGameEnvironmentCore(const Configuration& info, const QSize& eff_res,
+                                                    const QProcessEnvironment& base_env,
+                                                    bool precompile_on_start = true,
+                                                    int  precompile_threads  = 0) {
+	auto env = base_env;
+	if (info.title_id == QLatin1String("PPSA26344") && info.gameVersion == QLatin1String("02.002.000")) {
+		ClearDetailedLogs(env);
+		env.insert(QStringLiteral("KYTY_BASIC_FRAME_STATS"), QStringLiteral("1"));
+		env.insert(QStringLiteral("KYTY_TEST_DECAL_EMPTY"), QStringLiteral("1"));
+		env.insert(QStringLiteral("KYTY_DIAG_VRAM_ANOMALY"), QStringLiteral("1"));
+		env.insert(QStringLiteral("KYTY_DIAG_VRAM_ANOMALY_MIB"), QStringLiteral("256"));
+	}
+	if (!precompile_on_start) {
 		// Off: no background compiles and no shader journals (Common::EnvDefaults has it on).
 		env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE"), QStringLiteral("0"));
 	}
-	if (g_precompile_threads > 0) {
-		env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE_THREADS"), QString::number(g_precompile_threads));
+	if (precompile_threads > 0) {
+		env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE_THREADS"), QString::number(precompile_threads));
 	}
-	// The Mods page's emulator-setting mods: an enabled plan entry with an "env" object (no memory writes).
+	// Always clear inherited GFX Lead v3 keys so stale parent vars (especially SOFT_LIMIT) never leak.
+	env.remove(QStringLiteral("KYTY_PERF_GFX_LEAD_SOFT_LIMIT"));
+	env.remove(QStringLiteral("KYTY_PERF_GFX_LEAD_MODE"));
+	env.remove(QStringLiteral("KYTY_PERF_GFX_LEAD_LIMIT"));
+	env.remove(QStringLiteral("KYTY_PERF_PLAN_MARGIN"));
+
+	// MOD (ASTRA-63 / unified 28.12): ensure single migrated patch plan is applied consistently for both Play and Precompile.
+	WriteDefaultMods(info.title_id, info.gameVersion);
+	if (const auto title_up = info.title_id.trimmed().toUpper();
+	    title_up == QLatin1String("PPSA26344") && info.gameVersion.trimmed() == QLatin1String("02.002.000")) {
+		const auto path = Cheats::PlanPath(title_up);
+		if (QFile f(path); f.open(QIODevice::ReadOnly)) {
+			const auto existing_data = f.readAll();
+			f.close();
+			const auto root          = QJsonDocument::fromJson(existing_data).object();
+			const auto catalog       = ModsCatalog(title_up, info.gameVersion.trimmed());
+			const auto updated       = ExperimentalGraphicsWidget::ApplyDirect1440State(root, catalog, eff_res);
+			if (updated != root) {
+				(void)Cheats::SaveDocument(path, QJsonDocument(updated), existing_data);
+			}
+		}
+	}
+	const auto catalog = ModsCatalog(info.title_id, info.gameVersion);
+	QSet<QString> experimental_keys;
+	for (const auto& cv: catalog.value(QStringLiteral("mods")).toArray()) {
+		const auto co = cv.toObject();
+		if (co.value(QStringLiteral("surface")).toString() == QLatin1String("experimental")) {
+			experimental_keys.insert(co.value(QStringLiteral("key")).toString());
+		}
+	}
 	if (QFile plan(Cheats::PlanPath(info.title_id)); plan.open(QIODevice::ReadOnly)) {
+		QMap<QString, QPair<QString, QString>> applied_mod_env; // key -> (mod_key, value)
+		bool                                   direct1440_active = false;
 		for (const auto& value: QJsonDocument::fromJson(plan.readAll()).object().value(QStringLiteral("mods")).toArray()) {
 			const auto mod = value.toObject();
 			if (!mod.value(QStringLiteral("enabled")).toBool(true)) continue;
+			const auto mod_key  = mod.value(QStringLiteral("key")).toString();
+			const auto mod_name = mod.value(QStringLiteral("name")).toString();
+			if (mod_key == QLatin1String("scaling_direct1440v2") &&
+			    ExperimentalGraphicsWidget::IsDirect1440Eligible(eff_res)) {
+				direct1440_active = true;
+			}
 			const auto vars = mod.value(QStringLiteral("env")).toObject();
-			for (auto it = vars.begin(); it != vars.end(); ++it) env.insert(it.key(), it.value().toString());
+			for (auto it = vars.begin(); it != vars.end(); ++it) {
+				const auto k = it.key();
+				const auto v = it.value().toString();
+				if (k == QLatin1String("KYTY_PERF_GFX_LEAD_SOFT_LIMIT")) {
+					continue;
+				}
+				if (k == QLatin1String("KYTY_DIAG_SKIP_CS_HASHES") && applied_mod_env.contains(k)) {
+					QStringList   merged;
+					QSet<QString> seen;
+					for (const auto& raw: {applied_mod_env.value(k).second, v}) {
+						for (const auto& tok: raw.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+							const auto t = tok.trimmed();
+							if (!t.isEmpty() && !seen.contains(t)) {
+								seen.insert(t);
+								merged << t;
+							}
+						}
+					}
+					const auto union_val = merged.join(QLatin1Char(','));
+					applied_mod_env.insert(k, {mod_key, union_val});
+					env.insert(k, union_val);
+					continue;
+				}
+				const bool expected_override = applied_mod_env.contains(k) &&
+				                               applied_mod_env.value(k).first == QLatin1String("yotei_perf_pack") &&
+				                               experimental_keys.contains(mod_key);
+				if (applied_mod_env.contains(k) && applied_mod_env.value(k).second != v && !expected_override) {
+					std::fprintf(stderr, "MOD_ENV_CONFLICT key=%s prev_mod=%s prev_val=%s new_mod=%s new_val=%s\n",
+					             k.toUtf8().constData(), applied_mod_env.value(k).first.toUtf8().constData(),
+					             applied_mod_env.value(k).second.toUtf8().constData(), mod_name.toUtf8().constData(),
+					             v.toUtf8().constData());
+				}
+				applied_mod_env.insert(k, {mod_key, v});
+				env.insert(k, v);
+			}
+		}
+		if (direct1440_active) {
+			env.insert(QStringLiteral("KYTY_PERF_DIRECT_RANGES"), QStringLiteral("0x2010000000-0x2015e00000"));
+		}
+	}
+	env.remove(QStringLiteral("KYTY_PERF_GFX_LEAD_SOFT_LIMIT"));
+	return env;
+}
+
+QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info) const {
+	auto env = BuildGameEnvironmentCore(info, EffectiveDisplayResolution(info), QProcessEnvironment::systemEnvironment(),
+	                                    g_precompile_on_start, g_precompile_threads);
+	// Always reset Streamline / Reflex / DLSS SR env keys so stale parent vars never leak across launches.
+	env.remove(QStringLiteral("KYTY_DLSS_FG"));
+	env.remove(QStringLiteral("KYTY_DLSS_FG_MULT"));
+	env.remove(QStringLiteral("KYTY_STREAMLINE_DIR"));
+	env.remove(QStringLiteral("KYTY_NVIDIA_REFLEX"));
+	env.remove(QStringLiteral("KYTY_DLSS_SR"));
+	env.remove(QStringLiteral("KYTY_DLSS_SR_MODE"));
+	env.remove(QStringLiteral("KYTY_DLSS_QUALITY"));
+	env.remove(QStringLiteral("KYTY_DLSS_DLL_DIR"));
+	env.insert(QStringLiteral("KYTY_DLSS_PROBE"), QStringLiteral("0"));
+
+	if (info.nvidia_reflex_mode != Configuration::NvidiaReflexMode::Off) {
+		env.insert(QStringLiteral("KYTY_NVIDIA_REFLEX"), NvidiaReflexEnvValue(info.nvidia_reflex_mode));
+	}
+
+	// Decision 2-A routing:
+	//  - DLSS FG ON + valid 6 Streamline DLLs -> Streamline owns FG + Reflex (+ SR if sl.dlss.dll+nvngx_dlss.dll exist).
+	//  - Otherwise -> native VK_NV_low_latency2 Reflex (if requested) + existing _nvngx.dll DLSS SR bridge.
+	const auto sl_check    = InspectStreamlineDirUi(info.streamline_dir);
+	const bool use_sl_fg   = (info.dlss_fg_mode != Configuration::DlssFgMode::Off) && sl_check.fg_ready;
+	if (use_sl_fg) {
+		env.insert(QStringLiteral("KYTY_STREAMLINE_DIR"), QDir::toNativeSeparators(sl_check.resolved_bin_dir));
+		env.insert(QStringLiteral("KYTY_DLSS_FG"), QStringLiteral("1"));
+		env.insert(QStringLiteral("KYTY_DLSS_FG_MULT"), DlssFgMultEnvValue(info.dlss_fg_mode));
+#ifdef KYTY_ENABLE_DLSS_NGX
+		if (info.upscaler_mode == Configuration::UpscalerMode::Dlss && sl_check.sr_ready) {
+			const auto qval = DlssQualityEnvValue(info.dlss_quality);
+			env.insert(QStringLiteral("KYTY_DLSS_SR"), QStringLiteral("1"));
+			env.insert(QStringLiteral("KYTY_DLSS_SR_MODE"), qval);
+			env.insert(QStringLiteral("KYTY_DLSS_QUALITY"), qval);
+		} else {
+			env.insert(QStringLiteral("KYTY_DLSS_SR"), QStringLiteral("0"));
+		}
+#else
+		env.insert(QStringLiteral("KYTY_DLSS_SR"), QStringLiteral("0"));
+#endif
+	} else {
+		env.insert(QStringLiteral("KYTY_DLSS_FG"), QStringLiteral("0"));
+		// The upscaler follows build support and the selected runtime folder.
+#ifdef KYTY_ENABLE_DLSS_NGX
+		if (info.upscaler_mode == Configuration::UpscalerMode::Dlss && HasNvngxDlssDll(info.dlss_dll_dir)) {
+#else
+		if (false) {
+#endif
+			const auto native_dir = QDir::toNativeSeparators(QDir::cleanPath(info.dlss_dll_dir.trimmed()));
+			env.insert(QStringLiteral("KYTY_DLSS_SR"), QStringLiteral("1"));
+			env.insert(QStringLiteral("KYTY_DLSS_QUALITY"), DlssQualityEnvValue(info.dlss_quality));
+			env.insert(QStringLiteral("KYTY_DLSS_DLL_DIR"), native_dir);
+#if defined(_WIN32)
+			const auto normalize_win_path = [](QString p) {
+				p = p.trimmed();
+				if (p.size() >= 2 && p.startsWith(QLatin1Char('"')) && p.endsWith(QLatin1Char('"'))) {
+					p = p.mid(1, p.size() - 2).trimmed();
+				}
+				p = QDir::toNativeSeparators(QDir::cleanPath(p));
+				while (p.size() > 3 && (p.endsWith(QLatin1Char('\\')) || p.endsWith(QLatin1Char('/')))) {
+					p.chop(1);
+				}
+				return p;
+			};
+			const auto target_norm  = normalize_win_path(native_dir);
+			const auto current_path = env.value(QStringLiteral("PATH"));
+			bool       path_present = false;
+			for (const auto& entry: current_path.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+				if (normalize_win_path(entry).compare(target_norm, Qt::CaseInsensitive) == 0) {
+					path_present = true;
+					break;
+				}
+			}
+			if (!path_present) {
+				env.insert(QStringLiteral("PATH"),
+				           current_path.isEmpty() ? native_dir : (native_dir + QLatin1Char(';') + current_path));
+			}
+#endif
+		} else {
+			env.insert(QStringLiteral("KYTY_DLSS_SR"), QStringLiteral("0"));
 		}
 	}
 	return env;
 }
 
-QString MainDialogPrivate::StartRunLog(const QString& command) const {
+QString MainDialogPrivate::StartRunLog(const QString& command, const QProcessEnvironment& env) const {
 	const auto dir_path = LogDir();
 	if (dir_path.isEmpty() || !QDir().mkpath(dir_path)) {
 		return {};
@@ -1941,9 +2916,26 @@ QString MainDialogPrivate::StartRunLog(const QString& command) const {
 	if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
 		return {};
 	}
-	QTextStream(&file) << "KytyPS5 Yōtei fork " << FORK_VERSION << " launcher, " << now.toString(Qt::ISODate) << "\n"
-	                   << "Emulator build: " << m_emulator_version << "\n"
-	                   << "Command: " << command << "\n\n";
+	QStringList kyty_vars;
+	for (const auto& key: env.keys()) {
+		if (!key.startsWith(QStringLiteral("KYTY_"), Qt::CaseSensitive)) {
+			continue;
+		}
+		if (key.contains(QStringLiteral("SECRET"), Qt::CaseInsensitive) ||
+		    key.contains(QStringLiteral("TOKEN"), Qt::CaseInsensitive) ||
+		    key.contains(QStringLiteral("PASSWORD"), Qt::CaseInsensitive)) {
+			continue;
+		}
+		kyty_vars.append(key + QLatin1Char('=') + env.value(key));
+	}
+	kyty_vars.sort(Qt::CaseInsensitive);
+
+	QTextStream out(&file);
+	out << "KytyPS5 Y\xC5\x8Dtei fork " << FORK_VERSION << " launcher, " << now.toString(Qt::ISODate) << "\n"
+	    << "Emulator build: " << m_emulator_version << "\n"
+	    << "Command: " << command << "\n"
+	    << "KYTY_* env (" << kyty_vars.size() << "): "
+	    << (kyty_vars.isEmpty() ? QStringLiteral("(none)") : kyty_vars.join(QStringLiteral(" "))) << "\n\n";
 	return path;
 }
 
@@ -1975,6 +2967,12 @@ void MainDialogPrivate::WriteSettings(QSettings& s) {
 		s.setValue(it.key(), QStringLiteral("%1 %2").arg(it.value().first).arg(it.value().second));
 	}
 	s.endGroup();
+	s.remove(QStringLiteral("PrecompileSavedKey"));
+	s.beginGroup(QStringLiteral("PrecompileSavedKey"));
+	for (auto it = g_precompile_saved_key.constBegin(); it != g_precompile_saved_key.constEnd(); ++it) {
+		s.setValue(it.key(), it.value());
+	}
+	s.endGroup();
 	s.beginGroup(QStringLiteral("ShaderSetup"));
 	for (auto it = g_shader_setup.constBegin(); it != g_shader_setup.constEnd(); ++it) {
 		s.setValue(it.key(), it.value());
@@ -2003,6 +3001,12 @@ void MainDialogPrivate::ReadSettings(QSettings& s) {
 		if (parts.size() == 2) {
 			g_precompile_progress.insert(title_id, {parts.at(0).toLongLong(), parts.at(1).toLongLong()});
 		}
+	}
+	s.endGroup();
+	g_precompile_saved_key.clear();
+	s.beginGroup(QStringLiteral("PrecompileSavedKey"));
+	for (const auto& title_id: s.childKeys()) {
+		g_precompile_saved_key.insert(title_id, s.value(title_id).toString());
 	}
 	s.endGroup();
 	g_shader_setup.clear();
@@ -2040,11 +3044,31 @@ void MainDialogPrivate::Run() {
 		return;
 	}
 
+	auto info = m_ui->widget->CreateConfiguration(*m_running_item);
+	SyncDirect1440Plan(*info);
+#ifdef KYTY_ENABLE_DLSS_NGX
+	if (info->upscaler_mode == Configuration::UpscalerMode::Dlss && !HasNvngxDlssDll(info->dlss_dll_dir)) {
+		const auto answer = QMessageBox::warning(
+		    m_main_dialog, tr("DLSS unavailable"),
+		    tr("DLSS could not be found in the selected folder.\n\n"
+		       "Continue launching with FSR3 instead, or cancel and select the folder in Display & Graphics?"),
+		    QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes);
+		if (answer != QMessageBox::Yes) {
+			m_running_item = nullptr;
+			Update();
+			return;
+		}
+	}
+#endif
+
 	m_running_item->SetRunning(true);
 	m_lightbar.Stop();
 
-	auto info = m_ui->widget->CreateConfiguration(*m_running_item);
+	SwitchDisplayModeForGame(m_main_dialog, *info);
 	m_main_dialog->RunInterpreter(&m_process, *info);
+	if (m_process.state() == QProcess::NotRunning) {
+		RestoreSavedDisplayMode();
+	}
 
 	Update();
 }
@@ -2169,7 +3193,9 @@ void MainDialogPrivate::Precompile(const QStringList& extra) {
 	m_precompile.setProgram(m_interpreter);
 	m_precompile.setArguments(args);
 	m_precompile.setWorkingDirectory(runtime_dir.path());
-	m_precompile.setProcessEnvironment(GameEnvironment(*info));
+	auto precompile_env = GameEnvironment(*info);
+	ApplyPrecompileEnvironment(&precompile_env, *info, extra);
+	m_precompile.setProcessEnvironment(precompile_env);
 	m_precompile.setStandardErrorFile(runtime_dir.filePath(PRECOMPILE_LOG_FILE));
 #if defined(_WIN32)
 	m_precompile.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* process_args) {
@@ -2177,10 +3203,14 @@ void MainDialogPrivate::Precompile(const QStringList& extra) {
 	});
 #endif
 
-	m_precompile_stop_sent = false;
-	m_precompile_title     = info->title_id;
-	m_precompile_cached    = 0;
-	m_precompile_old       = 0;
+	m_precompile_stop_sent    = false;
+	m_precompile_title        = info->title_id;
+	m_precompile_profile_key  = PrecompileProfileKey(item);
+	m_precompile_saved_before = g_precompile_progress.contains(info->title_id)
+	                                ? std::optional<QPair<qint64, qint64>>(g_precompile_progress.value(info->title_id))
+	                                : std::nullopt;
+	m_precompile_cached       = 0;
+	m_precompile_old          = 0;
 	m_precompile_done.clear();
 	m_ui->precompile_progress->setRange(0, 0); // busy until PRECOMPILE_START
 	m_ui->precompile_progress->setVisible(true);
@@ -2194,7 +3224,7 @@ void MainDialogPrivate::Precompile(const QStringList& extra) {
 	    : extra.contains(QStringLiteral("--import-hints"))
 	        ? tr("Importing hints: looking for their shaders in the game files (can take a few minutes)...")
 	    : extra.contains(QStringLiteral("--export-hints")) ? tr("Exporting hints...")
-	                                                       : tr("Starting: loading the pipeline cache and the shader journals..."));
+	                                                       : tr("Loading previously prepared effects..."));
 	m_ui->precompile_pause_button->setText(tr("Pause"));
 	m_precompile.start();
 	Update();
@@ -2247,12 +3277,14 @@ void MainDialogPrivate::PrecompileLine(const QString& line) {
 		m_ui->precompile_count->setVisible(true);
 		m_ui->precompile_eta->setText(EtaText(eta));
 		m_ui->precompile_eta->setVisible(phase == QLatin1String("compile"));
-		g_precompile_progress[m_precompile_title] = {m_precompile_cached + done, m_precompile_cached + total};
+		// READY (ASTRA-63): never commit 100% (done == total) to persistent progress before PRECOMPILE_DONE saved=1.
+		const qint64 uncommitted_done = (total > 0) ? std::min<qint64>(done, total - 1) : 0;
+		g_precompile_progress[m_precompile_title] = {m_precompile_cached + uncommitted_done, m_precompile_cached + total};
 		QStringList notes;
 		if (phase == QLatin1String("stopping")) {
 			notes << tr("Pausing: finishing the shaders being compiled (up to about a minute), then saving...");
 		} else if (phase == QLatin1String("save")) {
-			notes << tr("Saving the pipeline cache...");
+			notes << tr("Saving prepared effects...");
 		}
 		if (m_precompile_cached > 0) {
 			notes << tr("%1 compiled before.").arg(GroupDigits(m_precompile_cached));
@@ -2298,12 +3330,13 @@ static QString HintsText(const QMap<QString, QString>& hints) {
 
 void MainDialogPrivate::PrecompileFinished(int exit_code, QProcess::ExitStatus exit_status) {
 	PrecompileOutput();
-	const auto status   = m_precompile_done.value(QStringLiteral("status"));
-	const auto done     = m_precompile_done.value(QStringLiteral("done")).toInt();
-	const auto total    = m_precompile_done.value(QStringLiteral("total")).toInt();
-	const auto elapsed  = m_precompile_done.value(QStringLiteral("elapsed_s")).toLongLong();
-	const bool save_bad = m_precompile_done.value(QStringLiteral("saved")) == QLatin1String("0");
-	const auto log_path = QFileInfo(m_interpreter).absoluteDir().filePath(PRECOMPILE_LOG_FILE);
+	const auto status         = m_precompile_done.value(QStringLiteral("status"));
+	const auto done           = m_precompile_done.value(QStringLiteral("done")).toInt();
+	const auto total          = m_precompile_done.value(QStringLiteral("total")).toInt();
+	const auto elapsed        = m_precompile_done.value(QStringLiteral("elapsed_s")).toLongLong();
+	const bool save_confirmed = m_precompile_done.value(QStringLiteral("saved")) == QLatin1String("1");
+	const bool save_bad       = !save_confirmed;
+	const auto log_path       = QFileInfo(m_interpreter).absoluteDir().filePath(PRECOMPILE_LOG_FILE);
 	QString    text;
 	m_ui->precompile_eta->setVisible(false);
 	if (status == QLatin1String("exported") || status == QLatin1String("export_failed")) {
@@ -2325,55 +3358,93 @@ void MainDialogPrivate::PrecompileFinished(int exit_code, QProcess::ExitStatus e
 		Update();
 		return;
 	}
-	if (status == QLatin1String("complete")) {
+	const bool save_ok             = save_confirmed && exit_status == QProcess::NormalExit && exit_code == 0;
+	const bool completed_and_saved = (status == QLatin1String("complete")) && save_ok;
+	const bool stopped_and_saved   = (status == QLatin1String("stopped")) && save_confirmed &&
+	                                 exit_status == QProcess::NormalExit && (exit_code == 0 || exit_code == 3);
+	const auto revert_unsaved_progress = [&]() {
+		if (m_precompile_saved_before.has_value()) {
+			g_precompile_progress[m_precompile_title] = *m_precompile_saved_before;
+		} else {
+			g_precompile_progress.remove(m_precompile_title);
+		}
+		g_precompile_saved_key.remove(m_precompile_title);
+	};
+	if (completed_and_saved) {
 		text = total == 0 ? tr("Shaders ready: nothing new to compile (%1 compiled before).").arg(m_precompile_cached)
 		                  : tr("Shaders ready: %1 compiled in %2.").arg(total).arg(FormatDuration(elapsed));
 		m_ui->precompile_progress->setRange(0, 1);
 		m_ui->precompile_progress->setValue(1);
-		g_precompile_progress[m_precompile_title] = {m_precompile_cached + total, m_precompile_cached + total};
+		g_precompile_progress[m_precompile_title]  = {m_precompile_cached + total, m_precompile_cached + total};
+		g_precompile_saved_key[m_precompile_title] = m_precompile_profile_key;
+	} else if (status == QLatin1String("complete") && !save_ok) {
+		// READY (ASTRA-63): never report 100% ready, keep unsaved progress, or auto-launch when save was not confirmed.
+		revert_unsaved_progress();
+		text = tr("Shaders compiled (%1), but saving prepared effects was not confirmed (exit code %2). Log: %3")
+		           .arg(total)
+		           .arg(exit_code)
+		           .arg(log_path);
+		m_ui->precompile_progress->setVisible(false);
 	} else if (status == QLatin1String("stopped")) {
-		text = tr("Paused: %1 of %2 done and saved. Continue precompiling goes on from there.").arg(done).arg(total);
-		g_precompile_progress[m_precompile_title] = {m_precompile_cached + done, m_precompile_cached + total};
+		if (stopped_and_saved) {
+			text = tr("Paused: %1 of %2 done and saved. Continue precompiling goes on from there.").arg(done).arg(total);
+			const qint64 capped_done = (total > 0) ? std::min<qint64>(done, total - 1) : done;
+			g_precompile_progress[m_precompile_title] = {m_precompile_cached + capped_done, m_precompile_cached + total};
+			g_precompile_saved_key.remove(m_precompile_title);
+		} else {
+			revert_unsaved_progress();
+			text = tr("Paused at %1 of %2, but saving prepared effects failed. Log: %3")
+			           .arg(done)
+			           .arg(total)
+			           .arg(log_path);
+		}
 	} else if (status == QLatin1String("unavailable")) {
+		revert_unsaved_progress();
 		text = m_precompile_done.value(QStringLiteral("reason")) == QLatin1String("precompile_off")
-		           ? tr("Not available: shader precompile is off (KYTY_SHADER_PRECOMPILE=0).")
-		           : tr("Not available: this emulator build keeps no pipeline cache (a debug or uncommitted build, "
-		                "or the game has no title id).");
+		           ? tr("Turn on shader preparation to use this option.")
+		           : tr("Effect preparation is unavailable for this game or emulator version.");
 		m_ui->precompile_progress->setVisible(false);
 		m_ui->precompile_count->setVisible(false);
 	} else {
+		revert_unsaved_progress();
 		text = exit_status == QProcess::CrashExit || m_precompile_stop_sent
 		           ? tr("Precompile ended early; what was saved is kept. Log: %1").arg(log_path)
 		           : tr("Precompile ended without finishing (exit code %1). Log: %2").arg(exit_code).arg(log_path);
 	}
-	if (save_bad) {
-		text += tr(" Saving the pipeline cache failed. Log: %1").arg(log_path);
+	if (save_bad && status != QLatin1String("complete") && status != QLatin1String("stopped")) {
+		text += tr(" Saving prepared effects failed. Log: %1").arg(log_path);
 	}
 	if (const auto hints = HintsText(m_precompile_hints); !hints.isEmpty()) {
 		text = hints + QLatin1Char(' ') + text;
 	}
 	m_ui->precompile_status->setText(text);
 	m_ui->precompile_status->setVisible(true);
-	// v0.1.6 first-start steps: an import that found the hints usable, then a precompile that finished.
+	// v0.1.6 first-start steps: an import that found the hints usable, then a precompile that finished AND saved.
 	if (const auto key = ShippedHintsKey(m_ui->widget->GetSelectedItem()); !key.isEmpty()) {
 		int step = ShaderSetupStep(m_ui->widget->GetSelectedItem()); // 0 when the steps were for another hints file
 		if (m_precompile_hints.value(QStringLiteral("kind")) == QLatin1String("import") &&
 		    m_precompile_hints.value(QStringLiteral("status")) == QLatin1String("ok")) {
 			step = std::max(step, 1);
 		}
-		if (step >= 1 && status == QLatin1String("complete")) step = 2;
+		if (step >= 1 && completed_and_saved) step = 2;
 		g_shader_setup[key]       = step;
 		g_shader_setup_hints[key] = ShippedHintsId(key);
 	}
 	m_ui->widget->WriteSettings();
 	Update();
-	// Play on a first start: the game now, once its shaders are ready (not after a pause or a failure).
-	if (std::exchange(m_play_after_precompile, false) && status == QLatin1String("complete")) {
+	// Play on a first start: ONLY when shaders finished AND saved successfully (never after saved=0 / exit 4).
+	if (std::exchange(m_play_after_precompile, false) && completed_and_saved) {
 		Run();
 	}
 }
 
 void MainDialogPrivate::Update() {
+#ifdef KYTY_LAUNCHER_DEV_PAGE
+	if (m_dev_saves != nullptr) {
+		m_dev_saves->SetEmulatorRunning(m_process.state() != QProcess::NotRunning ||
+		                                m_precompile.state() != QProcess::NotRunning);
+	}
+#endif
 	const auto* item = m_ui->widget->GetSelectedItem();
 
 	bool run_enabled = (m_process.state() == QProcess::NotRunning && item != nullptr && !m_interpreter.isEmpty());
@@ -2418,7 +3489,7 @@ void MainDialogPrivate::Update() {
 	UpdatePlaySummary(item);
 	if (const int page = m_ui->pages->currentIndex(); page == PAGE_SHADERS) {
 		UpdateCacheInfo();
-	} else if (page == PAGE_DISPLAY || page == PAGE_GRAPHICS || page == PAGE_CONTROLS) {
+	} else if (page == PAGE_DISPLAY || page == PAGE_CONTROLS) {
 		LoadSettingsPages();
 	}
 	if (m_process.state() != QProcess::NotRunning) {
@@ -2426,6 +3497,319 @@ void MainDialogPrivate::Update() {
 		return;
 	}
 	m_lightbar.SetColor(m_ui->widget->GetGlobalControllerColor());
+}
+
+int MainDialog::MigrateProfileOnly(const QString& title_id, const QString& game_version) {
+	WriteDefaultMods(title_id.trimmed().toUpper(), game_version.trimmed());
+	return QFileInfo::exists(Cheats::PlanPath(title_id)) ? 0 : 1;
+}
+
+int MainDialog::VerifyExperimentalDryRun(const QString& report_path, const QString& old_profile_path) {
+	QJsonObject report;
+	QJsonArray  checks;
+	int         failed = 0;
+
+	auto record = [&](const QString& name, bool ok, const QString& detail = {}) {
+		checks.append(QJsonObject {
+		    {QStringLiteral("name"), name},
+		    {QStringLiteral("ok"), ok},
+		    {QStringLiteral("detail"), detail},
+		});
+		if (!ok) ++failed;
+	};
+
+	QTemporaryDir tmp;
+	if (!tmp.isValid()) return 2;
+	Cheats::SetPlanDirOverride(tmp.path());
+
+    // Exercise the shipped dialog without touching the player's profile or loading a library.
+    {
+        MainDialog shell;
+        auto* version = shell.findChild<QLabel*>(QStringLiteral("footer_version"));
+        auto* about = shell.findChild<QLabel*>(QStringLiteral("label_Version"));
+        record(QStringLiteral("release_version"), version && about &&
+               version->text() == QString::fromLatin1(FORK_VERSION) &&
+               about->text().endsWith(QString::fromLatin1(FORK_VERSION)), version ? version->text() : QString());
+#ifndef KYTY_LAUNCHER_DEV_PAGE
+        record(QStringLiteral("public_navigation"), !shell.findChild<QWidget*>(QStringLiteral("nav_developer")));
+#endif
+#ifdef KYTY_ENABLE_DLSS_NGX
+        Configuration screen;
+        screen.title_id = QStringLiteral("PPSA26344");
+        screen.gameVersion = QStringLiteral("02.002.000");
+        screen.screen_resolution = Configuration::Resolution::R1920X1080;
+        screen.upscaler_mode = Configuration::UpscalerMode::Dlss;
+        screen.dlss_dll_dir = tmp.path();
+        auto sr = [&]() {return shell.m_p->GameEnvironment(screen).value(QStringLiteral("KYTY_DLSS_SR"));};
+        bool fallback = sr() == QLatin1String("0");
+        QFile marker(tmp.filePath(QStringLiteral("nvngx_dlss.dll")));
+        bool ok = marker.open(QIODevice::WriteOnly);
+        marker.close();
+        bool dlss = ok && sr() == QLatin1String("1");
+        screen.upscaler_mode = Configuration::UpscalerMode::Fsr3;
+        record(QStringLiteral("public_upscaler_selection"), fallback && dlss && sr() == QLatin1String("0"));
+#endif
+    }
+
+    QTreeWidget dummy_tree;
+	auto make_item = [&](const QString& title, const QString& ver) {
+		auto cfg = std::make_unique<Configuration>();
+		cfg->title_id    = title;
+		cfg->gameVersion = ver;
+		cfg->name        = title;
+		cfg->basedir     = tmp.path();
+		cfg->game_path   = tmp.path();
+		cfg->elf         = QStringLiteral("eboot.bin");
+		cfg->screen_resolution = Configuration::Resolution::R1920X1080;
+		return std::make_unique<ConfigurationItem>(std::move(cfg), &dummy_tree);
+	};
+
+	ExperimentalGraphicsWidget widget;
+	widget.SetSuppressConfirmForTest(true);
+	const QStringList subtabs = widget.SubtabIds();
+	record(QStringLiteral("six_subtabs"),
+	       subtabs == QStringList({QStringLiteral("graphics"), QStringLiteral("cutscenes"),
+	                               QStringLiteral("diagnostics"), QStringLiteral("cloth"),
+	                               QStringLiteral("fabric"), QStringLiteral("particles")}),
+	       subtabs.join(QLatin1Char(',')));
+
+	// 1. Clean profile (no _Patches/PPSA26344.json)
+	const QString clean_plan = Cheats::PlanPath(QStringLiteral("PPSA26344"));
+	QFile::remove(clean_plan);
+	auto yotei_item = make_item(QStringLiteral("PPSA26344"), QStringLiteral("02.002.000"));
+	auto base_env = QProcessEnvironment::systemEnvironment();
+	base_env.insert(QStringLiteral("KYTY_PERF_GFX_LEAD_SOFT_LIMIT"), QStringLiteral("128"));
+	base_env.insert(QStringLiteral("KYTY_PERF_GFX_LEAD_MODE"), QStringLiteral("hybrid"));
+	base_env.insert(QStringLiteral("KYTY_PERF_GFX_LEAD_LIMIT"), QStringLiteral("512"));
+	base_env.insert(QStringLiteral("KYTY_PERF_PLAN_MARGIN"), QStringLiteral("16"));
+
+	const auto clean_env = BuildGameEnvironmentCore(yotei_item->GetInfo(), QSize(2560, 1440), base_env);
+	widget.Refresh(yotei_item.get(), QSize(2560, 1440));
+	record(QStringLiteral("clean_default_mode_a"),
+	       widget.ControlValueForTest(QStringLiteral("gfx_lead_queue")) == QLatin1String("a") &&
+	           clean_env.value(QStringLiteral("KYTY_PERF_GFX_LEAD_MODE")) == QLatin1String("hard") &&
+	           clean_env.value(QStringLiteral("KYTY_PERF_GFX_LEAD_LIMIT")) == QLatin1String("256") &&
+	           clean_env.value(QStringLiteral("KYTY_PERF_PLAN_MARGIN")) == QLatin1String("32") &&
+	           !clean_env.contains(QStringLiteral("KYTY_PERF_GFX_LEAD_SOFT_LIMIT")),
+	       QStringLiteral("ui=%1 mode=%2 limit=%3 pm=%4 soft_present=%5")
+	           .arg(widget.ControlValueForTest(QStringLiteral("gfx_lead_queue")),
+	                clean_env.value(QStringLiteral("KYTY_PERF_GFX_LEAD_MODE")),
+	                clean_env.value(QStringLiteral("KYTY_PERF_GFX_LEAD_LIMIT")),
+	                clean_env.value(QStringLiteral("KYTY_PERF_PLAN_MARGIN")),
+	                clean_env.contains(QStringLiteral("KYTY_PERF_GFX_LEAD_SOFT_LIMIT")) ? QStringLiteral("1") : QStringLiteral("0")));
+	record(QStringLiteral("clean_new_defaults_off"),
+	       widget.ControlValueForTest(QStringLiteral("cut_economy")) == QLatin1String("false") &&
+	           widget.ControlValueForTest(QStringLiteral("shadow_watch")) == QLatin1String("false") &&
+	           widget.ControlValueForTest(QStringLiteral("cloth_disable_all_collisions")) == QLatin1String("false") &&
+	           widget.ControlValueForTest(QStringLiteral("particle_density")) == QLatin1String("stock") &&
+	           widget.ControlValueForTest(QStringLiteral("particle_limit")) == QLatin1String("stock") &&
+	           clean_env.value(QStringLiteral("KYTY_BDA_AC")) == QLatin1String("4") &&
+	           clean_env.value(QStringLiteral("KYTY_BAR_MIN_BLOCKS")) == QLatin1String("6") &&
+	           clean_env.value(QStringLiteral("KYTY_PF28_VILLAGE")) == QLatin1String("1") &&
+	           clean_env.value(QStringLiteral("KYTY_DIAG_VRAM_ANOMALY")) == QLatin1String("1"));
+
+	// 2. Transitions D -> A -> 0 + persistence across WriteDefaultMods
+	const bool d_ok = widget.SelectControlOptionForTest(QStringLiteral("gfx_lead_queue"), QStringLiteral("d"));
+	const auto env_d = BuildGameEnvironmentCore(yotei_item->GetInfo(), QSize(2560, 1440), base_env);
+	widget.Refresh(yotei_item.get(), QSize(2560, 1440));
+	record(QStringLiteral("queue_d_128_8"),
+	       d_ok && widget.ControlValueForTest(QStringLiteral("gfx_lead_queue")) == QLatin1String("d") &&
+	           env_d.value(QStringLiteral("KYTY_PERF_GFX_LEAD_LIMIT")) == QLatin1String("128") &&
+	           env_d.value(QStringLiteral("KYTY_PERF_PLAN_MARGIN")) == QLatin1String("8") &&
+	           !env_d.contains(QStringLiteral("KYTY_PERF_GFX_LEAD_SOFT_LIMIT")));
+
+	const bool a_ok = widget.SelectControlOptionForTest(QStringLiteral("gfx_lead_queue"), QStringLiteral("a"));
+	const auto env_a = BuildGameEnvironmentCore(yotei_item->GetInfo(), QSize(2560, 1440), base_env);
+	record(QStringLiteral("queue_d_to_a_resets_pm8"),
+	       a_ok && env_a.value(QStringLiteral("KYTY_PERF_GFX_LEAD_LIMIT")) == QLatin1String("256") &&
+	           env_a.value(QStringLiteral("KYTY_PERF_PLAN_MARGIN")) == QLatin1String("32") &&
+	           !env_a.contains(QStringLiteral("KYTY_PERF_GFX_LEAD_SOFT_LIMIT")));
+
+	const bool z_ok = widget.SelectControlOptionForTest(QStringLiteral("gfx_lead_queue"), QStringLiteral("0"));
+	WriteDefaultMods(QStringLiteral("PPSA26344"), QStringLiteral("02.002.000"));
+	const auto env_0 = BuildGameEnvironmentCore(yotei_item->GetInfo(), QSize(2560, 1440), base_env);
+	widget.Refresh(yotei_item.get(), QSize(2560, 1440));
+	record(QStringLiteral("queue_a_to_0_persists"),
+	       z_ok && widget.ControlValueForTest(QStringLiteral("gfx_lead_queue")) == QLatin1String("0") &&
+	           env_0.value(QStringLiteral("KYTY_PERF_GFX_LEAD_LIMIT")) == QLatin1String("0") &&
+	           env_0.value(QStringLiteral("KYTY_PERF_PLAN_MARGIN")) == QLatin1String("32") &&
+	           !env_0.contains(QStringLiteral("KYTY_PERF_GFX_LEAD_SOFT_LIMIT")),
+	       QStringLiteral("z=%1 ui=%2 lim=%3 pm=%4")
+	           .arg(int(z_ok))
+	           .arg(widget.ControlValueForTest(QStringLiteral("gfx_lead_queue")),
+	                env_0.value(QStringLiteral("KYTY_PERF_GFX_LEAD_LIMIT")),
+	                env_0.value(QStringLiteral("KYTY_PERF_PLAN_MARGIN"))));
+
+	// 3. Emulator launch args check (no actual game start)
+	const auto emu_args = CreateEmulatorArgs(yotei_item->GetInfo());
+	record(QStringLiteral("emulator_args_nonempty"), !emu_args.isEmpty(), emu_args.join(QLatin1Char(' ')));
+
+	// Check the actual widgets and the environment after saving and reopening.
+	auto* tabs = widget.findChild<QTabWidget*>(QStringLiteral("experimental_tabs"));
+	QStringList copy;
+	if (tabs) {
+		for (int i=0; i<tabs->count(); ++i) {
+			tabs->setCurrentIndex(i);
+			copy << tabs->tabText(i);
+		}
+	}
+	for (auto* lbl : widget.findChildren<QLabel*>()) copy << lbl->text();
+	for (auto* box : widget.findChildren<QComboBox*>())
+		for (int i=0; i<box->count(); ++i) copy << box->itemText(i);
+	for (auto* btn : widget.findChildren<QAbstractButton*>()) copy << btn->text();
+	for (auto* txt : widget.findChildren<QPlainTextEdit*>()) copy << txt->toPlainText();
+	auto corpus = copy.join(QLatin1Char('\n'));
+	record(QStringLiteral("english_effects"),
+	       tabs && tabs->count()==6 && tabs->tabText(5)==QLatin1String("Debug") &&
+	       corpus.contains(QStringLiteral("New particle density")) && corpus.contains(QStringLiteral("Sun shadow detail")) &&
+	       !corpus.contains(QRegularExpression(QStringLiteral("[\\x{0400}-\\x{04ff}]|KYTY_|0x[0-9a-fA-F]+|[0-9a-fA-F]{12}|CLOTH_|_Patches|GFX Lead"))),corpus);
+	for (const auto& pair: {qMakePair("debug_frame","KYTY_TRACE_FRAMETIME"),qMakePair("debug_cpu","KYTY_TRACE_PERF"),
+	                       qMakePair("debug_gpu","KYTY_TRACE_GPU_TIME"),qMakePair("debug_resources","KYTY_DETAIL_RESOURCES"),
+	                       qMakePair("shadow_watch","KYTY_SHADOW_WATCH")}) {
+		auto id=QString::fromLatin1(pair.first), k=QString::fromLatin1(pair.second);
+		auto polluted=base_env;
+		polluted.insert(k,QStringLiteral("1"));
+		bool ok = clean_env.value(k)!=QLatin1String("1") && widget.SetToggleForTest(id,true);
+		widget.Refresh(yotei_item.get(),QSize(2560,1440));
+		auto enabled=BuildGameEnvironmentCore(yotei_item->GetInfo(),QSize(2560,1440),base_env);
+		ok = ok && widget.ControlValueForTest(id)==QLatin1String("true") && enabled.value(k)==QLatin1String("1");
+		ApplyPrecompileEnvironment(&enabled,yotei_item->GetInfo(),{});
+		ok = ok && !enabled.contains(k);
+		widget.SetToggleForTest(id,false);
+		widget.Refresh(yotei_item.get(),QSize(2560,1440));
+		auto disabled=BuildGameEnvironmentCore(yotei_item->GetInfo(),QSize(2560,1440),polluted);
+		record(id,ok && disabled.value(k)!=QLatin1String("1") && disabled.value(QStringLiteral("KYTY_BASIC_FRAME_STATS"))==QLatin1String("1") &&
+		       disabled.value(QStringLiteral("KYTY_DIAG_VRAM_ANOMALY"))==QLatin1String("1"));
+	}
+	// 4. Dependent control locking + ui_state preservation + isolated tab resets
+	widget.SetToggleForTest(QStringLiteral("cloth_contacts"), true);
+	widget.SetToggleForTest(QStringLiteral("cloth_no_edge_collisions"), true);
+	widget.SelectControlOptionForTest(QStringLiteral("fabric_plane_offset"), QStringLiteral("0"));
+	widget.SetToggleForTest(QStringLiteral("cloth_disable_all_collisions"), true);
+	const bool locks_ok = !widget.ControlEnabledForTest(QStringLiteral("cloth_contacts")) &&
+	                      !widget.ControlEnabledForTest(QStringLiteral("cloth_no_edge_collisions")) &&
+	                      !widget.ControlEnabledForTest(QStringLiteral("fabric_plane_offset"));
+	widget.Refresh(yotei_item.get(), QSize(2560, 1440));
+	widget.SetToggleForTest(QStringLiteral("cloth_disable_all_collisions"), false);
+	const bool restored_ok = widget.ControlEnabledForTest(QStringLiteral("cloth_contacts")) &&
+	                         widget.ControlValueForTest(QStringLiteral("cloth_contacts")) == QLatin1String("true") &&
+	                         widget.ControlValueForTest(QStringLiteral("cloth_no_edge_collisions")) == QLatin1String("true") &&
+	                         widget.ControlValueForTest(QStringLiteral("fabric_plane_offset")) == QLatin1String("0");
+	record(QStringLiteral("collision_dependent_lock_and_restore"), locks_ok && restored_ok);
+
+	widget.SelectControlOptionForTest(QStringLiteral("cloth_solver_iterations"), QStringLiteral("cap_2"));
+	const bool iter_locks_override = !widget.ControlEnabledForTest(QStringLiteral("cloth_ignore_actor_overrides"));
+	const bool pdens_locks_cut = !widget.ControlEnabledForTest(QStringLiteral("particle_density_cut"));
+	widget.SelectControlOptionForTest(QStringLiteral("particle_density"), QStringLiteral("50"));
+	const bool pdens_unlocks_cut = widget.ControlEnabledForTest(QStringLiteral("particle_density_cut"));
+	widget.SetToggleForTest(QStringLiteral("particle_density_cut"), true);
+	widget.ResetSubtabForTest(QStringLiteral("cloth"));
+	const bool reset_cloth_isolated =
+	    widget.ControlValueForTest(QStringLiteral("cloth_solver_iterations")) == QLatin1String("stock") &&
+	    widget.ControlValueForTest(QStringLiteral("particle_density")) == QLatin1String("50") &&
+	    widget.ControlValueForTest(QStringLiteral("fabric_plane_offset")) == QLatin1String("0");
+	record(QStringLiteral("dependent_locks_and_isolated_reset"),
+	       iter_locks_override && pdens_locks_cut && pdens_unlocks_cut && reset_cloth_isolated);
+
+	// 5. Cloth preset Physics Off applies both global zero and skip extra colliders
+	widget.ApplyClothPresetForTest(QStringLiteral("physics_off"));
+	record(QStringLiteral("cloth_preset_physics_off"),
+	       widget.ControlValueForTest(QStringLiteral("cloth_simulation")) == QLatin1String("zero") &&
+	           widget.ControlValueForTest(QStringLiteral("cloth_contacts")) == QLatin1String("true"));
+
+	// 6. Diagnostic override mod (disable_pf28) changes env cleanly
+	widget.SetToggleForTest(QStringLiteral("disable_pf28"), true);
+	const auto env_pf0 = BuildGameEnvironmentCore(yotei_item->GetInfo(), QSize(2560, 1440), base_env);
+	record(QStringLiteral("disable_pf28_override"),
+	       env_pf0.value(QStringLiteral("KYTY_PF28_VILLAGE")) == QLatin1String("0"));
+
+	// 7. Old profile migration (with custom cheat preserved)
+	if (!old_profile_path.isEmpty() && QFileInfo::exists(old_profile_path)) {
+		QFile src(old_profile_path);
+		if (src.open(QIODevice::ReadOnly)) {
+			auto root = QJsonDocument::fromJson(src.readAll()).object();
+			auto mods = root.value(QStringLiteral("mods")).toArray();
+			mods.append(QJsonObject {
+			    {QStringLiteral("name"), QStringLiteral("Custom User Cheat Test")},
+			    {QStringLiteral("enabled"), true},
+			});
+			root.insert(QStringLiteral("mods"), mods);
+			const QString dst = Cheats::PlanPath(QStringLiteral("PPSA26344"));
+			QDir().mkpath(QFileInfo(dst).absolutePath());
+			QFile out(dst);
+			if (out.open(QIODevice::WriteOnly)) {
+				out.write(QJsonDocument(root).toJson());
+				out.close();
+			}
+			const auto mig_env = BuildGameEnvironmentCore(yotei_item->GetInfo(), QSize(2560, 1440), base_env);
+			widget.Refresh(yotei_item.get(), QSize(2560, 1440));
+			QFile verify_f(dst);
+			verify_f.open(QIODevice::ReadOnly);
+			const auto mig_root = QJsonDocument::fromJson(verify_f.readAll()).object();
+			bool has_custom = false;
+			bool has_direct = false;
+			for (const auto& mv: mig_root.value(QStringLiteral("mods")).toArray()) {
+				const auto mo = mv.toObject();
+				if (mo.value(QStringLiteral("name")).toString() == QLatin1String("Custom User Cheat Test")) has_custom = true;
+				if (mo.value(QStringLiteral("key")).toString() == QLatin1String("scaling_direct1440v2")) has_direct = true;
+			}
+			record(QStringLiteral("old_profile_migration"),
+			       has_custom && has_direct &&
+			           widget.ControlValueForTest(QStringLiteral("cloth_simulation")) == QLatin1String("npc") &&
+			           widget.ControlValueForTest(QStringLiteral("cloth_solver_iterations")) == QLatin1String("cap_2") &&
+			           widget.ControlValueForTest(QStringLiteral("gfx_lead_queue")) == QLatin1String("a") &&
+			           mig_env.value(QStringLiteral("KYTY_PERF_GFX_LEAD_LIMIT")) == QLatin1String("256") &&
+			           mig_root.value(QStringLiteral("ui_state")).toObject().value(QStringLiteral("scaling_direct1440v2_wanted")).toBool(false),
+			       QStringLiteral("custom=%1 direct=%2 cloth=%3 iter=%4 q=%5")
+			           .arg(int(has_custom))
+			           .arg(int(has_direct))
+			           .arg(widget.ControlValueForTest(QStringLiteral("cloth_simulation")),
+			                widget.ControlValueForTest(QStringLiteral("cloth_solver_iterations")),
+			                widget.ControlValueForTest(QStringLiteral("gfx_lead_queue"))));
+		}
+	}
+
+	// 8. Other game isolation + precompile word limits (800000 vs 350000 vs user override)
+	auto other_item = make_item(QStringLiteral("CUSA00000"), QStringLiteral("01.00"));
+	widget.Refresh(other_item.get(), QSize(1920, 1080));
+	const auto other_env = BuildGameEnvironmentCore(other_item->GetInfo(), QSize(1920, 1080), base_env);
+	record(QStringLiteral("other_game_isolated"),
+	       !widget.ControlEnabledForTest(QStringLiteral("gfx_lead_queue")) &&
+	           !other_env.contains(QStringLiteral("KYTY_PERF_GFX_LEAD_LIMIT")) &&
+	           !other_env.contains(QStringLiteral("KYTY_BDA_AC")));
+
+	auto p_yotei = QProcessEnvironment::systemEnvironment();
+	p_yotei.remove(QStringLiteral("KYTY_PRECOMPILE_MAX_SPIRV_WORDS"));
+	ApplyPrecompileEnvironment(&p_yotei, yotei_item->GetInfo(), {});
+
+	auto p_other = QProcessEnvironment::systemEnvironment();
+	p_other.remove(QStringLiteral("KYTY_PRECOMPILE_MAX_SPIRV_WORDS"));
+	ApplyPrecompileEnvironment(&p_other, other_item->GetInfo(), {});
+
+	auto p_user = QProcessEnvironment::systemEnvironment();
+	p_user.insert(QStringLiteral("KYTY_PRECOMPILE_MAX_SPIRV_WORDS"), QStringLiteral("500000"));
+	ApplyPrecompileEnvironment(&p_user, yotei_item->GetInfo(), {});
+
+	record(QStringLiteral("precompile_word_limits"),
+	       p_yotei.value(QStringLiteral("KYTY_PRECOMPILE_MAX_SPIRV_WORDS")) == QLatin1String("800000") &&
+	           p_other.value(QStringLiteral("KYTY_PRECOMPILE_MAX_SPIRV_WORDS")) == QLatin1String("350000") &&
+	           p_user.value(QStringLiteral("KYTY_PRECOMPILE_MAX_SPIRV_WORDS")) == QLatin1String("500000"),
+	       QStringLiteral("yotei=%1 other=%2 user=%3")
+	           .arg(p_yotei.value(QStringLiteral("KYTY_PRECOMPILE_MAX_SPIRV_WORDS")),
+	                p_other.value(QStringLiteral("KYTY_PRECOMPILE_MAX_SPIRV_WORDS")),
+	                p_user.value(QStringLiteral("KYTY_PRECOMPILE_MAX_SPIRV_WORDS"))));
+
+	Cheats::SetPlanDirOverride({});
+	report.insert(QStringLiteral("passed"), checks.size() - failed);
+	report.insert(QStringLiteral("failed"), failed);
+	report.insert(QStringLiteral("checks"), checks);
+
+	QFile rf(report_path);
+	if (rf.open(QIODevice::WriteOnly)) {
+		rf.write(QJsonDocument(report).toJson(QJsonDocument::Indented));
+		rf.close();
+	}
+	return failed == 0 ? 0 : 1;
 }
 
 #include "mainDialog.moc"

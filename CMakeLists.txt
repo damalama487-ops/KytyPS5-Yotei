@@ -147,7 +147,7 @@ if (KYTY_LINKER STREQUAL LD AND NOT LINUX)
 	set(KYTY_LD_OPTIONS "-Wl,--image-base=0x100000000000")
 endif()
 
-project(Kyty${KYTY_PROJECT_NAME}${CMAKE_BUILD_TYPE}${KYTY_COMPILER} VERSION 0.3.0)
+project(Kyty${KYTY_PROJECT_NAME}${CMAKE_BUILD_TYPE}${KYTY_COMPILER} VERSION 0.5.0)
 
 include_directories(
 	${KYTY_THIRD_PARTY_DIR}/gtest/include
@@ -167,12 +167,23 @@ configure_file(
 
 find_package(Git)
 
+# Persist KYTY_SOURCE_BUNDLE_SHA256 in CMakeCache so incremental rebuilds (e.g. ninja without
+# re-exporting the environment variable) never lose the source identity and reset KYTY_GIT_HASH to "unknown".
+set(KYTY_SOURCE_BUNDLE_SHA256 "$ENV{KYTY_SOURCE_BUNDLE_SHA256}" CACHE STRING
+	"Verified lowercase SHA-256 of the source bundle when built outside a git checkout")
+if(KYTY_SOURCE_BUNDLE_SHA256 STREQUAL "" AND DEFINED ENV{KYTY_SOURCE_BUNDLE_SHA256} AND NOT "$ENV{KYTY_SOURCE_BUNDLE_SHA256}" STREQUAL "")
+	set(KYTY_SOURCE_BUNDLE_SHA256 "$ENV{KYTY_SOURCE_BUNDLE_SHA256}" CACHE STRING
+		"Verified lowercase SHA-256 of the source bundle when built outside a git checkout" FORCE)
+endif()
+
 add_custom_target(KytyGitVersion
 	COMMAND ${CMAKE_COMMAND}
 		-D INPUT_FILE=${KYTY_SOURCE_DIR}/kytyGitVersion.h.in
 		-D OUTPUT_FILE=${PROJECT_BINARY_DIR}/kytyGitVersion.h
 		-D GIT_EXECUTABLE=${GIT_EXECUTABLE}
 		-D GIT_WORKING_DIRECTORY=${CMAKE_CURRENT_SOURCE_DIR}
+		-D KYTY_SOURCE_BUNDLE_SHA256=${KYTY_SOURCE_BUNDLE_SHA256}
+		-D KYTY_VERSION=${KYTY_VERSION}
 		-P ${KYTY_SOURCE_DIR}/generate_version.cmake
 	BYPRODUCTS ${PROJECT_BINARY_DIR}/kytyGitVersion.h
 	COMMENT "Generate kytyGitVersion.h"
@@ -196,6 +207,7 @@ endif()
 
 option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
 option(KYTY_EMULATOR_IPO "Enable IPO/ThinLTO for Release emulator target" OFF)
+option(KYTY_ENABLE_DLSS_NGX "Enable optional runtime dynamic loading of NVIDIA NGX DLSS SR (GPL-2.0 clean, no SDK linked)" OFF)
 set(KYTY_MARCH "" CACHE STRING "Optional target CPU architecture for -march (e.g. znver5 or native)")
 
 config_compiler_and_linker()
@@ -218,6 +230,7 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/*.h"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/dlss/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/*.cpp"
@@ -250,6 +263,11 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/loader/*.cpp"
 	"${KYTY_SOURCE_DIR}/loader/*.h"
 )
+
+if(KYTY_ENABLE_DLSS_NGX)
+	list(APPEND kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/dlss/dlssNgxBridge.cpp")
+	add_compile_definitions(KYTY_ENABLE_DLSS_NGX=1)
+endif()
 
 find_program(KYTY_GLSLANG_VALIDATOR NAMES glslangValidator glslang REQUIRED)
 set(gpu_tiler_shader_dir "${KYTY_SOURCE_DIR}/graphics/host_gpu/shaders")

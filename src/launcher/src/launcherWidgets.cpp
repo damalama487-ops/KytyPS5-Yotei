@@ -186,30 +186,6 @@ void ArtBackground::paintEvent(QPaintEvent* /*event*/) {
 	}
 	const auto page = LauncherTheme::Color(QStringLiteral("bg/page"));
 	p.fillRect(rect(), page);
-	if (!m_art.isNull()) {
-		p.setRenderHint(QPainter::SmoothPixmapTransform);
-		p.drawPixmap(QRectF(rect()), m_art, CoverSource(m_art, m_crop, size()));
-	}
-	if (m_scrim_alpha > 0.0 && m_scrim_stop > 0.0) {
-		QLinearGradient scrim(0, 0, width(), 0);
-		scrim.setColorAt(0.0, WithAlpha(page, m_scrim_alpha));
-		scrim.setColorAt(m_scrim_stop, WithAlpha(page, 0.0));
-		p.fillRect(rect(), scrim);
-	}
-	if (m_top_wash_alpha > 0.0 && m_top_wash_height > 0) {
-		const QRect     band(0, 0, width(), m_top_wash_height);
-		QLinearGradient wash(band.topLeft(), band.bottomLeft());
-		wash.setColorAt(0.0, WithAlpha(page, m_top_wash_alpha));
-		wash.setColorAt(1.0, WithAlpha(page, 0.0));
-		p.fillRect(band, wash);
-	}
-	if (m_bottom_fade > 0) {
-		const QRect     band(0, height() - m_bottom_fade, width(), m_bottom_fade);
-		QLinearGradient fade(band.topLeft(), band.bottomLeft());
-		fade.setColorAt(0.0, WithAlpha(page, 0.0));
-		fade.setColorAt(1.0, page);
-		p.fillRect(band, fade);
-	}
 	PaintCardShadows(p);
 }
 
@@ -276,14 +252,11 @@ void ArtButton::paintEvent(QPaintEvent* /*event*/) {
 	shape.addRoundedRect(QRectF(rect()), RADIUS, RADIUS);
 	p.save();
 	p.setClipPath(shape);
-	const auto ink = LauncherTheme::Color(QStringLiteral("bg/bar"));
-	if (!m_art.isNull()) {
-		// Figma stretches the same image region into every button size.
-		const QRectF source(m_crop.x() * m_art.width(), m_crop.y() * m_art.height(), m_crop.width() * m_art.width(),
-		                    m_crop.height() * m_art.height());
-		p.drawPixmap(QRectF(rect()), m_art, source);
-	}
-	p.fillRect(rect(), WithAlpha(ink, pressed ? 0.70 : (hover ? 0.48 : 0.60)));
+	// v0.3.0: solid warm-ink primary button without raster/ginkgo texture.
+	const QColor fill = pressed ? QColor(0x0f, 0x0d, 0x0c)
+	                            : (hover ? LauncherTheme::Color(QStringLiteral("bg/sidebar-active"))
+	                                     : LauncherTheme::Color(QStringLiteral("bg/bar")));
+	p.fillRect(rect(), fill);
 	p.restore();
 
 	const auto frame = LauncherTheme::Color(hover || pressed ? QStringLiteral("accent/default") : QStringLiteral("accent/hover"));

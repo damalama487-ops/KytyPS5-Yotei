@@ -13,6 +13,8 @@ namespace Cheats {
 
 namespace {
 
+QString g_plan_dir_override;
+
 QString Tr(const char* text) {
 	return QCoreApplication::translate("Cheats", text);
 }
@@ -44,11 +46,16 @@ bool IsSupportedTitleId(const QString& title_id) {
 	return pattern.match(title_id.trimmed().toUpper()).hasMatch();
 }
 
+void SetPlanDirOverride(const QString& dir) {
+	g_plan_dir_override = dir;
+}
+
 QString PlanPath(const QString& title_id) {
 	if (!IsSupportedTitleId(title_id)) {
 		return {};
 	}
-	return QDir(QCoreApplication::applicationDirPath())
+	const QString base = g_plan_dir_override.isEmpty() ? QCoreApplication::applicationDirPath() : g_plan_dir_override;
+	return QDir(base)
 	    .filePath(QStringLiteral("_Patches/%1.json").arg(title_id.trimmed().toUpper()));
 }
 

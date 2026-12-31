@@ -8,16 +8,28 @@ file(GLOB launcher_src CONFIGURE_DEPENDS
 	"include/*.h"
 	"src/*.cpp"
 )
+# Exclude internal Developer Save Manager sources from public builds (enabled only by KYTY_LAUNCHER_DEV_PAGE=ON).
+list(FILTER launcher_src EXCLUDE REGEX "devSaveManagerWidget\\.(h|cpp)$")
 
 file(GLOB launcher_forms CONFIGURE_DEPENDS
 	"forms/*.ui"
 )
+
+option(KYTY_LAUNCHER_DEV_PAGE "Include internal Developer Save Manager tab in launcher (local dev builds only)" OFF)
 
 add_executable(launcher WIN32
 	${launcher_src}
 	${launcher_forms}
 	resources.qrc
 )
+
+if(KYTY_LAUNCHER_DEV_PAGE)
+	target_sources(launcher PRIVATE
+		"${CMAKE_CURRENT_SOURCE_DIR}/include/devSaveManagerWidget.h"
+		"${CMAKE_CURRENT_SOURCE_DIR}/src/devSaveManagerWidget.cpp"
+	)
+	target_compile_definitions(launcher PRIVATE KYTY_LAUNCHER_DEV_PAGE=1)
+endif()
 
 
 target_link_libraries(launcher Qt6::Concurrent Qt6::Network Qt6::Widgets Vulkan::Headers SDL3::SDL3-static kyty_git_version common)
@@ -26,6 +38,7 @@ if(LINUX)
 	target_link_libraries(launcher Qt6::DBus)
 endif()
 if(WIN32)
+target_sources(launcher PRIVATE launcher.rc)
 target_link_libraries(launcher setupapi)
 endif()
 if (CLANG AND NOT KYTY_CLANG_CL)

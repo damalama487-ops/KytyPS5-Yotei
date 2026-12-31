@@ -6,7 +6,7 @@
 // Full commit identity used for compatibility checks.
 #define KYTY_GIT_REVISION "@KYTY_GIT_REVISION@"
 // The last commit that changed the shader translator (generate_version.cmake): the shader caches' identity.
-#define KYTY_SHADER_REVISION "@KYTY_SHADER_REVISION@"
+#define KYTY_SHADER_REVISION "source-b4381d1442c6a90a69d1331e3e3c29d95133620e28166408eaf54ccfdb8090c2"
 
 /* Build provenance, shown in the window title and in crash reports. */
 #if defined(KYTY_OFFICIAL_BUILD)

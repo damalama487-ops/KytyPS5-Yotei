@@ -92,6 +92,18 @@ public:
 	enum class PresentMode { Fifo, Mailbox, Immediate };
 	Q_ENUM(PresentMode)
 
+	enum class UpscalerMode { Fsr3, Dlss };
+	Q_ENUM(UpscalerMode)
+
+	enum class DlssQuality { Auto, Quality, Balanced, Performance, Dlaa };
+	Q_ENUM(DlssQuality)
+
+	enum class DlssFgMode { Off, X2, X3, X4 };
+	Q_ENUM(DlssFgMode)
+
+	enum class NvidiaReflexMode { Off, On, Boost };
+	Q_ENUM(NvidiaReflexMode)
+
 	enum class LogDirection { Silent, Console, File };
 	Q_ENUM(LogDirection)
 
@@ -123,6 +135,12 @@ public:
 	bool                   hide_cursor_enabled         = false;
 	bool                   hdr_enabled                 = false;
 	bool                   skip_notice_screen          = false;
+	UpscalerMode           upscaler_mode               = UpscalerMode::Fsr3;
+	QString                dlss_dll_dir;
+	DlssQuality            dlss_quality                = DlssQuality::Auto;
+	DlssFgMode             dlss_fg_mode                = DlssFgMode::Off;
+	QString                streamline_dir;
+	NvidiaReflexMode       nvidia_reflex_mode          = NvidiaReflexMode::Off;
 	bool                   readback_linear_images      = true; // v0.1.6: on by default (see ReadSettings)
 	bool                   tessellation_enabled        = true;
 	// --perf-overlay for the game: the performance panel shown from the start (F2 hides or shows it, Shift+F2 its
@@ -161,6 +179,12 @@ public:
 		hide_cursor_enabled         = other.hide_cursor_enabled;
 		hdr_enabled                 = other.hdr_enabled;
 		skip_notice_screen          = other.skip_notice_screen;
+		upscaler_mode               = other.upscaler_mode;
+		dlss_dll_dir                = other.dlss_dll_dir;
+		dlss_quality                = other.dlss_quality;
+		dlss_fg_mode                = other.dlss_fg_mode;
+		streamline_dir              = other.streamline_dir;
+		nvidia_reflex_mode          = other.nvidia_reflex_mode;
 		readback_linear_images      = other.readback_linear_images;
 		tessellation_enabled        = other.tessellation_enabled;
 		overlay_enabled             = other.overlay_enabled;
@@ -212,6 +236,12 @@ public:
 		KYTY_CFG_SET(hide_cursor_enabled);
 		KYTY_CFG_SET(hdr_enabled);
 		KYTY_CFG_SET(skip_notice_screen);
+		KYTY_CFG_SET(upscaler_mode);
+		KYTY_CFG_SET(dlss_dll_dir);
+		KYTY_CFG_SET(dlss_quality);
+		KYTY_CFG_SET(dlss_fg_mode);
+		KYTY_CFG_SET(streamline_dir);
+		KYTY_CFG_SET(nvidia_reflex_mode);
 		KYTY_CFG_SET(readback_linear_images);
 		s->setValue("readback_default_v016", true); // the one-time switch below is done
 		KYTY_CFG_SET(tessellation_enabled);
@@ -274,6 +304,40 @@ public:
 		KYTY_CFG_GET(hide_cursor_enabled);
 		hdr_enabled        = s->value("hdr_enabled", hdr_enabled).toBool();
 		skip_notice_screen = s->value("skip_notice_screen", skip_notice_screen).toBool();
+		if (s->contains("upscaler_mode")) {
+			KYTY_CFG_GET(upscaler_mode);
+			if (EnumToText(upscaler_mode).isEmpty()) {
+				upscaler_mode = UpscalerMode::Fsr3;
+			}
+		} else {
+			upscaler_mode = UpscalerMode::Fsr3;
+		}
+		dlss_dll_dir = s->value("dlss_dll_dir", dlss_dll_dir).toString().trimmed();
+		if (s->contains("dlss_quality")) {
+			KYTY_CFG_GET(dlss_quality);
+			if (EnumToText(dlss_quality).isEmpty()) {
+				dlss_quality = DlssQuality::Auto;
+			}
+		} else {
+			dlss_quality = DlssQuality::Auto;
+		}
+		if (s->contains("dlss_fg_mode")) {
+			KYTY_CFG_GET(dlss_fg_mode);
+			if (EnumToText(dlss_fg_mode).isEmpty()) {
+				dlss_fg_mode = DlssFgMode::Off;
+			}
+		} else {
+			dlss_fg_mode = DlssFgMode::Off;
+		}
+		streamline_dir = s->value("streamline_dir", streamline_dir).toString().trimmed();
+		if (s->contains("nvidia_reflex_mode")) {
+			KYTY_CFG_GET(nvidia_reflex_mode);
+			if (EnumToText(nvidia_reflex_mode).isEmpty()) {
+				nvidia_reflex_mode = NvidiaReflexMode::Off;
+			}
+		} else {
+			nvidia_reflex_mode = NvidiaReflexMode::Off;
+		}
 		KYTY_CFG_GET(readback_linear_images);
 		// v0.1.6: the read-back of GPU-written linear images is on by default (players: faces that stayed missing appear with
 		// it; the town walk costs ~1.7% fps). Settings saved before keep the old default "false", so it is switched on once;
